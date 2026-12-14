@@ -1,3 +1,6 @@
 [submodule "third_party/spdk"]
 	path = third_party/spdk
 	url = https://github.com/spdk/spdk.git
+[submodule "third_party/fio"]
+	path = third_party/fio
+	url = https://github.com/axboe/fio.git

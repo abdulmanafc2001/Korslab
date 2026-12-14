@@ -10,16 +10,32 @@ Specification: `docs/Low-Level Architecture_ Custom C_SPDK Distributed Storage S
 | `controlplane/` | Go control plane (agent, etcd schema, placement, CSI) |
 | `tests/` | unit tests, crash simulator, fio profiles |
 | `third_party/spdk` | SPDK, pinned to the v26.01 LTS release (git submodule) |
+| `third_party/fio` | fio 3.43 (git submodule), for the SPDK fio plugin |
 | `scripts/` | developer setup and helper scripts |
 | `ci/` | CI entry points |
 
 ## Quick start (Ubuntu 24.04 / WSL2)
 ```sh
-scripts/setup-dev.sh     # local tools (meson, ninja) in .tools/, checks system packages
-make spdk                # build SPDK once (~10-15 min)
-make                     # build the data plane
-make smoke               # run the smoke test (no hugepages needed)
+scripts/setup-dev.sh     # local tools (meson, ninja, etcd) in .tools/, checks system packages
+make fio spdk            # build fio + SPDK once (~10-15 min)
+make                     # build data plane (C) and control plane (Go)
+make smoke               # SPDK smoke test (no hugepages needed)
+make test                # unit tests, 10,000-cycle crash tests, Go tests (incl. real etcd)
+make bench               # standard benchmark profiles -> build/bench/*.json
 ```
+Requires Go 1.26+ for the control plane.
+
+## Tools
+| Command | What |
+|---|---|
+| `build/sds_dataplane -r sock` | storage node daemon (SPDK target + crash-sim bdev for now) |
+| `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
+| `build/sds_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
+| `build/sds-agent` | node agent: registers the node in etcd, keeps a liveness lease |
+| `build/sds-ctl node list` | cluster membership and liveness |
+| `build/sds-ctl placement show --size 1TiB` | dry run of Jump Hash + HRW placement |
+| `scripts/demo-cluster.sh start` | local etcd + 6 agents in 3 racks |
+| `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`SDS_BENCH_TOOL=fio`, needs hugepages) |
 
 ## Rules for the I/O hot path (spec Section 2)
 - No mutexes, blocking syscalls or `malloc()` on the I/O path; use SPDK mempools and message passing.

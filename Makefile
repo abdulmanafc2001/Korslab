@@ -6,18 +6,37 @@ JOBS      ?= $(shell nproc)
 ENV       := PATH=$(ROOT)/.tools/bin:$$PATH \
              PKG_CONFIG_PATH=$(SPDK_DIR)/build/lib/pkgconfig:$(SPDK_DIR)/dpdk/build/lib/pkgconfig
 
-# Shared libraries keep link lines simple; tests/examples off to cut build time.
-SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests --disable-examples \
-                  --without-fio --without-crypto
+# Shared libraries keep link lines simple; tests off to cut build time.
+# (Examples stay on: the SPDK fio plugin is built as an example.)
+FIO_DIR   := $(ROOT)/third_party/fio
+SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
+                  --with-fio=$(FIO_DIR) --without-crypto
 
-.PHONY: all spdk dataplane smoke test clean distclean
-all: dataplane
+.PHONY: all fio spdk dataplane controlplane smoke test bench clean distclean FORCE
+all: dataplane controlplane
 
-$(SPDK_DIR)/mk/config.mk: $(SPDK_DIR)/configure
+# fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
+$(FIO_DIR)/fio:
+	cd $(FIO_DIR) && ./configure --disable-native >/dev/null && $(MAKE) -j$(JOBS)
+
+fio: $(FIO_DIR)/fio
+
+# Re-run SPDK configure only when SPDK_CONFIGURE itself changes (not on every
+# Makefile edit): the flags are kept in a stamp file that is rewritten only on change.
+SPDK_STAMP := $(ROOT)/.tools/spdk-configure.flags
+$(SPDK_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(SPDK_CONFIGURE)' | cmp -s - $@ || echo '$(SPDK_CONFIGURE)' > $@
+
+$(SPDK_DIR)/mk/config.mk: $(SPDK_DIR)/configure $(SPDK_STAMP) | $(FIO_DIR)/fio
 	cd $(SPDK_DIR) && $(ENV) ./configure $(SPDK_CONFIGURE)
 
 spdk: $(SPDK_DIR)/mk/config.mk
 	$(ENV) $(MAKE) -C $(SPDK_DIR) -j$(JOBS)
+
+controlplane:
+	cd controlplane && go vet ./... && \
+	go build -ldflags "-X main.version=$$(git describe --always --dirty)" -o $(BUILD_DIR)/ ./cmd/...
 
 $(BUILD_DIR)/build.ninja:
 	$(ENV) meson setup $(BUILD_DIR) dataplane
@@ -28,8 +47,12 @@ dataplane: $(BUILD_DIR)/build.ninja
 smoke: dataplane
 	$(BUILD_DIR)/sds_smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
 
-test: dataplane
+test: dataplane controlplane
 	$(ENV) meson test -C $(BUILD_DIR) --print-errorlogs
+	cd controlplane && SDS_ETCD_BIN=$(ROOT)/.tools/bin/etcd go test -count=1 ./...
+
+bench: spdk
+	scripts/bench.sh
 
 clean:
 	rm -rf $(BUILD_DIR)
