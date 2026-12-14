@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# CI entry point: run the same steps on any CI system (GitHub Actions, GitLab, Jenkins).
+# Usage: ci/run.sh            -> build everything and run the smoke test
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "== setup";     scripts/setup-dev.sh
+echo "== spdk";      make spdk  > build-spdk.log 2>&1 || { tail -50 build-spdk.log; exit 1; }
+echo "== dataplane"; make dataplane
+echo "== smoke";     make smoke
+echo "CI PASSED"

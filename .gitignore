@@ -1,0 +1,14 @@
+# local toolchain + build output
+/.tools/
+/build/
+/dataplane/build/
+*.o
+*.a
+*.so
+*.d
+__pycache__/
+# runtime
+*.log
+/tmp/
+# docs: generated PDFs are rebuilt from docs/src (keep latest committed explicitly)
+build-*.log
