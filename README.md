@@ -30,6 +30,7 @@ Requires Go 1.26+ for the control plane.
 |---|---|
 | `build/sds_dataplane -r sock` | storage node daemon (SPDK target + crash-sim bdev for now) |
 | `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
+| `build/sds_disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
 | `build/sds_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
 | `build/sds-agent` | node agent: registers the node in etcd, keeps a liveness lease |
 | `build/sds-ctl node list` | cluster membership and liveness |

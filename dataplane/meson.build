@@ -38,11 +38,22 @@ crashsim_lib = static_library('sds_crashsim',
 crashsim_dep = declare_dependency(link_with : crashsim_lib, include_directories : sds_inc,
   dependencies : spdk_util)
 
+format_lib = static_library('sds_format',
+  'src/format/format.c', 'src/format/slabmap.c', 'src/format/blkdev.c',
+  include_directories : sds_inc,
+  dependencies : [crashsim_dep])
+format_dep = declare_dependency(link_with : format_lib, dependencies : crashsim_dep)
+
 cunit = dependency('cunit')
 test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
   dependencies : [crashsim_dep, cunit],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('crashsim', test_crashsim, timeout : 300)
+
+test_format = executable('test_format', '../tests/unit/test_format.c',
+  dependencies : [format_dep, cunit],
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+test('format', test_format, timeout : 300)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
@@ -69,4 +80,8 @@ test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_paralle
 # ---------------------------------------------------------------- node daemon
 executable('sds_dataplane', 'app/sds_dataplane.c',
   dependencies : bdev_crashsim_dep,
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+
+executable('sds_disk', 'app/sds_disk.c',
+  dependencies : format_dep,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
