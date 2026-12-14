@@ -89,11 +89,22 @@ test('crashsim-spdk', crashsim_stress, timeout : 600, is_parallel : false,
 test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_parallel : false,
   args : ['--no-huge', '-s', '512', '--json', crashsim_json, '--cycles', '200', '--tear'])
 
+# ---------------------------------------------------------------- pool volumes as SPDK bdevs (Week 13)
+bdev_sdsvol_lib = static_library('sds_bdev_sdsvol',
+  'src/bdev_sdsvol/bdev_sdsvol.c', 'src/bdev_sdsvol/bdev_sdsvol_rpc.c',
+  include_directories : sds_inc,
+  dependencies : [pool_dep, spdk_bdev_deps])
+bdev_sdsvol_dep = declare_dependency(link_whole : bdev_sdsvol_lib,
+  dependencies : [pool_dep, spdk_bdev_deps])
+
 # ---------------------------------------------------------------- node daemon
+# NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.
+spdk_nvmf_deps = [dependency('spdk_event_nvmf'), dependency('spdk_nvmf'), dependency('spdk_sock_posix'),
+  dependency('spdk_event_sock'), dependency('spdk_sock')]
 executable('sds_dataplane', 'app/sds_dataplane.c',
-  dependencies : bdev_crashsim_dep,
+  dependencies : [bdev_crashsim_dep, bdev_sdsvol_dep, spdk_nvmf_deps],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 
 executable('sds_disk', 'app/sds_disk.c',
-  dependencies : format_dep,
+  dependencies : pool_dep,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))

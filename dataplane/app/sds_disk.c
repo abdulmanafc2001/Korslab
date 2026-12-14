@@ -2,8 +2,10 @@
  * sds_disk: offline disk tool for on-disk format v1.
  *
  *   sds_disk format  <dev> [--size 10G] [--disk-id N] [--tier nvme|ssd|hdd] [--tier0]
- *                          [--reactors N] [--label TEXT] [--yes]
+ *                          [--reactors N] [--ring-mb N] [--meta-mb N] [--label TEXT] [--yes]
  *   sds_disk inspect <dev>
+ *   sds_disk pool-create <dev>          initialise an empty pool (Tier 0 disk)
+ *   sds_disk pool-info   <dev>          open the pool (runs recovery), list volumes
  *   sds_disk alloc   <dev> [count]      allocate slabs (testing)
  *   sds_disk free    <dev> <slab>
  *
@@ -12,6 +14,7 @@
  */
 #include "sds/blkdev.h"
 #include "sds/format.h"
+#include "sds/pool.h"
 #include "sds/slabmap.h"
 
 #include <errno.h>
@@ -132,6 +135,7 @@ cmd_format(int argc, char **argv)
 		{"size", required_argument, NULL, 's'}, {"disk-id", required_argument, NULL, 'd'},
 		{"tier", required_argument, NULL, 't'}, {"tier0", no_argument, NULL, '0'},
 		{"reactors", required_argument, NULL, 'r'}, {"label", required_argument, NULL, 'l'},
+		{"ring-mb", required_argument, NULL, 'j'}, {"meta-mb", required_argument, NULL, 'm'},
 		{"yes", no_argument, NULL, 'y'}, {NULL, 0, NULL, 0},
 	};
 	struct sds_format_opts o = { .media_tier = SDS_TIER_NVME };
@@ -151,6 +155,8 @@ cmd_format(int argc, char **argv)
 		case '0': o.tier0 = 1; break;
 		case 'r': o.reactors = (uint32_t)atoi(optarg); break;
 		case 'l': o.label = optarg; break;
+		case 'j': o.ring_blocks = strtoull(optarg, NULL, 0) * (1u << 20) / SDS_BLOCK_SIZE; break;
+		case 'm': o.meta_blocks = strtoull(optarg, NULL, 0) * (1u << 20) / SDS_BLOCK_SIZE; break;
 		case 'y': yes = 1; break;
 		default: return 2;
 		}
@@ -180,6 +186,52 @@ cmd_format(int argc, char **argv)
 	return rc ? 1 : 0;
 }
 
+static int
+cmd_pool(const char *cmd, const char *path)
+{
+	struct sds_recovery_stats rs;
+	struct sds_pool_stats st;
+	struct sds_vol_info vi[64];
+	struct sds_blkdev dev;
+	struct sds_pool *p;
+	int rc = sds_blkdev_open_file(&dev, path, 0, 0), n;
+
+	if (rc) {
+		fprintf(stderr, "open %s: %s\n", path, strerror(-rc));
+		return 1;
+	}
+	if (!strcmp(cmd, "pool-create")) {
+		rc = sds_pool_create(&dev);
+		if (rc) {
+			fprintf(stderr, "pool-create: %s\n", rc == -EMEDIUMTYPE ? "disk was not formatted with --tier0"
+					: strerror(-rc));
+			sds_blkdev_close_file(&dev);
+			return 1;
+		}
+	}
+	rc = sds_pool_open(&dev, NULL, &p, &rs);
+	if (rc) {
+		fprintf(stderr, "pool open: %s\n", rc == -ENOENT ? "no pool on this disk (run pool-create)" : strerror(-rc));
+		sds_blkdev_close_file(&dev);
+		return 1;
+	}
+	sds_pool_get_stats(p, &st);
+	printf("pool generation %" PRIu64 "   slabs %u/%u used   extents %u/%u used   journal ring %" PRIu64 " blocks\n",
+	       st.generation, st.slabs_used, st.slabs_total, st.extents_used, st.extents_total, st.journal_ring_blocks);
+	printf("recovery: checkpoint %" PRIu64 ", replayed %" PRIu64 " records in %" PRIu64 " blocks, rescanned %" PRIu64
+	       " grains, %" PRIu64 " ms\n", rs.checkpoint_generation, rs.journal_records, rs.journal_blocks,
+	       rs.grains_rescanned, rs.ms);
+	n = sds_vol_list(p, vi, 64);
+	printf("%d volume%s\n", n, n == 1 ? "" : "s");
+	for (int i = 0; i < n && i < 64; i++) {
+		printf("  %-20s id %-4" PRIu64 " size %8" PRIu64 " MiB   allocated %8" PRIu64 " MiB\n", vi[i].name, vi[i].id,
+		       vi[i].size_blocks * SDS_BLOCK_SIZE >> 20, vi[i].mapped_extents * 4);
+	}
+	rc = sds_pool_close(p);
+	sds_blkdev_close_file(&dev);
+	return rc ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -191,11 +243,14 @@ main(int argc, char **argv)
 	int rc;
 
 	if (argc < 3) {
-		fprintf(stderr, "usage: sds_disk format|inspect|alloc|free <dev> ...\n");
+		fprintf(stderr, "usage: sds_disk format|inspect|alloc|free|pool-create|pool-info <dev> ...\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "format")) {
 		return cmd_format(argc - 1, argv + 1);
+	}
+	if (!strcmp(argv[1], "pool-create") || !strcmp(argv[1], "pool-info")) {
+		return cmd_pool(argv[1], argv[2]);
 	}
 	if (open_mounted(argv[2], &dev, &sb, &mi, &l, &m)) {
 		return 1;

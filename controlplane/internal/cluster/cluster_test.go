@@ -86,7 +86,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 func TestNodeLifecycle(t *testing.T) {
-	c, err := Dial([]string{startEtcd(t)}, 5*time.Second)
+	c, err := Dial([]string{startEtcd(t)}, 30*time.Second) // generous: etcd is slow to elect right after heavy tests
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,11 +140,11 @@ func TestNodeLifecycle(t *testing.T) {
 
 func TestCrashedAgentExpiresAfterTTL(t *testing.T) {
 	ep := startEtcd(t)
-	agent, err := Dial([]string{ep}, 5*time.Second)
+	agent, err := Dial([]string{ep}, 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	obs, _ := Dial([]string{ep}, 5*time.Second)
+	obs, _ := Dial([]string{ep}, 30*time.Second)
 	defer obs.Close()
 	ctx := context.Background()
 	if _, err := agent.RegisterNode(ctx, schema.Node{ID: "node-b", Rack: "r1", WeightTB: 1}); err != nil {

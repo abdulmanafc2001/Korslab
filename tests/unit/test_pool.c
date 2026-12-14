@@ -548,7 +548,7 @@ struct tvol {
 
 struct crash_result {
 	uint64_t cycles, ops, writes, flushes, checkpoints, reads_checked, read_mismatch;
-	uint64_t violations, eio, grains_rescanned, records_replayed, recreates;
+	uint64_t violations, eio, grains_rescanned, records_replayed, recreates, batches;
 	uint64_t recovery_ms_max;
 };
 
@@ -597,12 +597,23 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 
 	for (uint64_t c = 0; c < cycles; c++) {
 		int nops = 1 + (int)(sds_rng_next(&r) % 40);
+		/* Half the cycles use server-style group commit, as the bdev_sdsvol worker does. */
+		int batch = (int)(sds_rng_next(&r) % 2);
 
+		if (batch) {
+			sds_pool_batch_begin(p);
+			res->batches++;
+		}
 		for (int op = 0; op < nops; op++) {
 			unsigned k = (unsigned)(sds_rng_next(&r) % 100);
 			struct tvol *t = &tv[sds_rng_next(&r) % NTV];
 
 			res->ops++;
+			if (batch && sds_rng_next(&r) % 8 == 0) {
+				/* Batch boundary: OWN records of the batch's first writes go to the journal. */
+				CU_ASSERT_EQUAL_FATAL(sds_pool_batch_end(p), 0);
+				sds_pool_batch_begin(p);
+			}
 			if (k < 72 || k >= 97) {
 				/* Write: mostly small and unaligned, some large; 5% FUA. */
 				uint32_t n = k >= 97 ? 64 + (uint32_t)(sds_rng_next(&r) % 193)
@@ -614,6 +625,12 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 					lba &= ~(uint64_t)(SDS_GRAIN_BLOCKS - 1);
 				}
 				fill_random(&r, w, (size_t)n * BS);
+				if (batch) {
+					CU_ASSERT_EQUAL_FATAL(sds_vol_prepare_write(p, t->id, lba, n), 0);
+					if (sds_rng_next(&r) % 2) {
+						CU_ASSERT_EQUAL_FATAL(sds_pool_sync_marks(p), 0);
+					}
+				}
 				CU_ASSERT_EQUAL_FATAL(sds_vol_write(p, t->id, lba, n, w, fl), 0);
 				CU_ASSERT_EQUAL_FATAL(sds_ackcheck_on_write_ack(t->ac, lba, n, w, fl != 0), 0);
 				for (uint32_t b = 0; b < n; b++) {
@@ -672,6 +689,10 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 			}
 		}
 
+		/* Sometimes the power fails in the middle of a batch. */
+		if (batch && sds_rng_next(&r) % 2) {
+			CU_ASSERT_EQUAL_FATAL(sds_pool_batch_end(p), 0);
+		}
 		/* Power cut: each pending 4 KB unit survives or not, in any combination. */
 		sds_pool_abandon(p);
 		sds_crashsim_crash(cs, sds_rng_next(&r), (unsigned)(sds_rng_next(&r) % 101), crash_flags);
@@ -721,11 +742,12 @@ test_pool_crash_torture(void)
 
 	run_crash_cycles(cycles, 0x5d5c0ffee, 0, &res);
 	printf("\n    %lu power cuts, %lu ops (%lu writes, %lu flushes, %lu checkpoints, %lu volume delete+recreate)"
+	       "\n    %lu cycles in group-commit batches"
 	       "\n    recovery: %lu journal records replayed, %lu grains rescanned, slowest %lu ms"
 	       "\n    reads checked while running: %lu blocks, %lu mismatches"
 	       "\n    after recovery: %lu violations, %lu CRC errors  (%ld s) ",
 	       (unsigned long)res.cycles, (unsigned long)res.ops, (unsigned long)res.writes,
-	       (unsigned long)res.flushes, (unsigned long)res.checkpoints, (unsigned long)res.recreates, (unsigned long)res.records_replayed,
+	       (unsigned long)res.flushes, (unsigned long)res.checkpoints, (unsigned long)res.recreates, (unsigned long)res.batches, (unsigned long)res.records_replayed,
 	       (unsigned long)res.grains_rescanned, (unsigned long)res.recovery_ms_max,
 	       (unsigned long)res.reads_checked, (unsigned long)res.read_mismatch, (unsigned long)res.violations,
 	       (unsigned long)res.eio, (long)(time(NULL) - t0));

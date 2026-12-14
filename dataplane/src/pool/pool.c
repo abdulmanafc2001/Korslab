@@ -74,6 +74,10 @@ struct sds_pool {
 	uint64_t area_blocks;
 	uint64_t ckpt_thresh;
 	uint8_t *grain;           /* 64 KB scratch */
+	struct { uint64_t extent_id; uint16_t grain; } *pend; /* first writes awaiting OWN */
+	uint32_t npend, cappend;
+	int batch;                /* inside sds_pool_batch_begin/end */
+	int marks_unsynced;       /* DIRTY records appended but not yet flushed */
 	int failed;
 	struct sds_pool_stats st;
 };
@@ -349,6 +353,8 @@ sds_pool_checkpoint(struct sds_pool *p)
 	}
 	p->generation++;
 	p->cur_slot = slot;
+	p->npend = 0;          /* the image records those grains as owned */
+	p->marks_unsynced = 0; /* step 1 flushed them */
 	sds_journal_reset(&p->j, p->generation, jstart);
 	memset(p->dirty, 0, (size_t)p->ett.n * sizeof(uint64_t));
 	memset(p->bir_dirty, 0, div_up(p->l.bir_blocks, 8));
@@ -745,6 +751,7 @@ sds_pool_abandon(struct sds_pool *p)
 	free(p->bir);
 	free(p->bir_dirty);
 	free(p->grain);
+	free(p->pend);
 	free(p);
 }
 
@@ -755,6 +762,12 @@ sds_pool_close(struct sds_pool *p)
 
 	sds_pool_abandon(p);
 	return rc;
+}
+
+void
+sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16])
+{
+	memcpy(uuid, p->sb.pool_uuid, 16);
 }
 
 void
@@ -1023,14 +1036,134 @@ sync_journal(struct sds_pool *p)
 	if (rc) {
 		p->failed = 1;
 	}
+	p->marks_unsynced = 0;
 	return rc;
+}
+
+/*
+ * First writes to grains are issued as plain writes and queued here. One device flush
+ * then makes all of them durable, and only after it are their OWN records journaled.
+ * The in-memory owned bit is set at once (reads and later writes see the data); if the
+ * power fails before the OWN record is durable the grain reverts to "never written",
+ * which is allowed because no flush was acknowledged in between.
+ */
+static int
+finalize_owned(struct sds_pool *p)
+{
+	int rc;
+
+	if (p->npend == 0) {
+		return 0;
+	}
+	rc = p->dev->flush(p->dev->ctx);
+	if (rc) {
+		p->failed = 1;
+		return rc;
+	}
+	/* A checkpoint inside jappend clears the list: its image already covers the rest. */
+	for (uint32_t i = 0; i < p->npend; i++) {
+		rc = jappend(p, J_OWN, p->pend[i].extent_id, 0, p->pend[i].grain, 0);
+		if (rc) {
+			return rc;
+		}
+	}
+	p->npend = 0;
+	return 0;
+}
+
+static int
+pend_owned(struct sds_pool *p, uint64_t extent_id, uint16_t g)
+{
+	if (p->npend == p->cappend) {
+		uint32_t cap = p->cappend ? p->cappend * 2 : 256;
+		void *n = realloc(p->pend, cap * sizeof(*p->pend));
+
+		if (!n) {
+			return -ENOMEM;
+		}
+		p->pend = n;
+		p->cappend = cap;
+	}
+	p->pend[p->npend].extent_id = extent_id;
+	p->pend[p->npend].grain = g;
+	p->npend++;
+	return 0;
+}
+
+void
+sds_pool_batch_begin(struct sds_pool *p)
+{
+	p->batch = 1;
+}
+
+int
+sds_pool_batch_end(struct sds_pool *p)
+{
+	p->batch = 0;
+	return p->failed ? -EIO : finalize_owned(p);
+}
+
+/* Pass 1 of a write: allocate extents, journal DIRTY marks (not yet synced). */
+static int
+prepare(struct sds_pool *p, struct vol *v, uint64_t lba, uint64_t n)
+{
+	while (n) {
+		uint64_t off = lba % SDS_EXTENT_BLOCKS;
+		uint32_t cnt = SDS_GRAIN_BLOCKS - (uint32_t)(off % SDS_GRAIN_BLOCKS);
+		sds_ett_entry_t *e;
+		int rc;
+
+		if (cnt > n) {
+			cnt = (uint32_t)n;
+		}
+		rc = map_extent(p, v, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &e);
+		if (rc) {
+			return rc;
+		}
+		rc = mark_dirty(p, e, (uint32_t)(off / SDS_GRAIN_BLOCKS));
+		if (rc < 0) {
+			return rc;
+		}
+		p->marks_unsynced |= rc;
+		lba += cnt;
+		n -= cnt;
+	}
+	return 0;
+}
+
+int
+sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n)
+{
+	struct vol *v;
+	int rc = check_io(p, vol_id, lba, n, &v);
+
+	if (rc) {
+		return rc;
+	}
+	if (sds_journal_used(&p->j) >= p->ckpt_thresh) {
+		rc = sds_pool_checkpoint(p);
+		if (rc) {
+			return rc;
+		}
+	}
+	return prepare(p, v, lba, n);
+}
+
+int
+sds_pool_sync_marks(struct sds_pool *p)
+{
+	if (p->failed) {
+		return -EIO;
+	}
+	return p->marks_unsynced ? sync_journal(p) : 0;
 }
 
 int
 sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, const void *buf, unsigned flags)
 {
+	const uint8_t *in = buf;
 	struct vol *v;
-	int rc = check_io(p, vol_id, lba0, n0, &v), marked = 0;
+	int rc = check_io(p, vol_id, lba0, n0, &v);
 
 	if (rc) {
 		return rc;
@@ -1044,35 +1177,15 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	}
 
 	/* Pass 1: allocate extents and mark owned grains dirty; one journal flush for all marks. */
-	for (uint64_t lba = lba0, n = n0; n;) {
-		uint64_t off = lba % SDS_EXTENT_BLOCKS;
-		uint32_t cnt = SDS_GRAIN_BLOCKS - (uint32_t)(off % SDS_GRAIN_BLOCKS);
-		sds_ett_entry_t *e;
-
-		if (cnt > n) {
-			cnt = (uint32_t)n;
-		}
-		rc = map_extent(p, v, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &e);
-		if (rc) {
-			return rc;
-		}
-		rc = mark_dirty(p, e, (uint32_t)(off / SDS_GRAIN_BLOCKS));
-		if (rc < 0) {
-			return rc;
-		}
-		marked |= rc;
-		lba += cnt;
-		n -= cnt;
+	rc = prepare(p, v, lba0, n0);
+	if (!rc) {
+		rc = sds_pool_sync_marks(p);
 	}
-	if (marked) {
-		rc = sync_journal(p);
-		if (rc) {
-			return rc;
-		}
+	if (rc) {
+		return rc;
 	}
 
 	/* Pass 2: data. */
-	const uint8_t *in = buf;
 	for (uint64_t lba = lba0, n = n0; n;) {
 		uint64_t off = lba % SDS_EXTENT_BLOCKS, extent_id;
 		uint32_t g = (uint32_t)(off / SDS_GRAIN_BLOCKS), boff = (uint32_t)(off % SDS_GRAIN_BLOCKS);
@@ -1089,26 +1202,29 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			return -EUCLEAN;
 		}
 		if (!(e->owned_grains & bit)) {
-			/* First write: whole grain, durable before the OWN record exists. */
+			/* First write: the whole grain (zero-filled around the data); OWN after the flush. */
 			uint64_t glba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
+			const uint8_t *src = in;
 
-			memset(p->grain, 0, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
-			memcpy(p->grain + (size_t)boff * SDS_BLOCK_SIZE, in, (size_t)cnt * SDS_BLOCK_SIZE);
-			rc = sds_blkdev_write_fua(p->dev, glba, SDS_GRAIN_BLOCKS, p->grain);
+			if (cnt != SDS_GRAIN_BLOCKS) {
+				memset(p->grain, 0, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
+				memcpy(p->grain + (size_t)boff * SDS_BLOCK_SIZE, in, (size_t)cnt * SDS_BLOCK_SIZE);
+				src = p->grain;
+			}
+			rc = p->dev->write(p->dev->ctx, glba, SDS_GRAIN_BLOCKS, src);
+			if (!rc) {
+				rc = pend_owned(p, extent_id, (uint16_t)g);
+			}
 			if (rc) {
 				p->failed = 1;
 				return rc;
 			}
 			for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
-				bir_set(p, glba + b, sds_crc32c(p->grain + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+				bir_set(p, glba + b, sds_crc32c(src + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
 			}
 			e->owned_grains |= bit;
 			p->dirty[extent_id - 1] |= bit;
 			p->st.grain_first_writes++;
-			rc = jappend(p, J_OWN, extent_id, 0, (uint16_t)g, 0);
-			if (rc) {
-				return rc;
-			}
 		} else {
 			uint64_t phys = e->phys_ref + off;
 
@@ -1133,17 +1249,20 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	if (flags & SDS_IO_FUA) {
 		return sds_vol_flush(p);
 	}
-	return 0;
+	return p->batch ? 0 : finalize_owned(p);
 }
 
 int
 sds_vol_flush(struct sds_pool *p)
 {
+	int rc;
+
 	if (p->failed) {
 		return -EIO;
 	}
 	p->st.flushes++;
-	return sync_journal(p);
+	rc = finalize_owned(p);
+	return rc ? rc : sync_journal(p);
 }
 
 /* ---------------------------------------------------------------- self-check */

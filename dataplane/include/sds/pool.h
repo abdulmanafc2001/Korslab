@@ -14,8 +14,9 @@
  *             B+ tree pages) to the inactive slot, flush, write its header, flush.
  *             The journal then starts a new epoch.
  *   First write to a 64 KB grain  The whole grain (new data merged with zeroes) is
- *             written durably (FUA) before its OWN record is journaled, so a recovered
+ *             written and flushed before its OWN record is journaled, so a recovered
  *             OWN record always points at real data, never at a previous owner's blocks.
+ *             One flush covers all first writes of a request (or of a batch).
  *   Overwrite of an owned grain  The first overwrite of a grain in each checkpoint
  *             epoch journals a DIRTY mark and makes it durable before the data write.
  *             Recovery re-reads every dirty grain and recomputes its block CRCs.
@@ -92,6 +93,7 @@ void sds_pool_abandon(struct sds_pool *p);
 
 int sds_pool_checkpoint(struct sds_pool *p);
 void sds_pool_get_stats(const struct sds_pool *p, struct sds_pool_stats *st);
+void sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16]);
 
 /* Volumes. size is rounded up to a whole number of 4 KB blocks. */
 int sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id);
@@ -107,6 +109,23 @@ int sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nb
 		  unsigned flags);
 /* Everything acknowledged before this call is durable when it returns 0. */
 int sds_vol_flush(struct sds_pool *p);
+
+/*
+ * Group commit for a server that has many requests at once (bdev_sdsvol worker):
+ *
+ *   sds_pool_batch_begin(p);
+ *   for each queued write: sds_vol_prepare_write(...)   allocate + DIRTY marks
+ *   sds_pool_sync_marks(p);                             one journal flush for all marks
+ *   run the requests in order (reads, writes, flushes)
+ *   sds_pool_batch_end(p);                              one flush, then OWN records
+ *
+ * Without a batch every write does this on its own. A write acknowledged inside a batch
+ * is durable after the next sds_vol_flush, as always.
+ */
+void sds_pool_batch_begin(struct sds_pool *p);
+int sds_pool_batch_end(struct sds_pool *p);
+int sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nblocks);
+int sds_pool_sync_marks(struct sds_pool *p);
 
 /* Structural self-check (tests): maps reference valid extents, no extent mapped twice. */
 int sds_pool_check(struct sds_pool *p);

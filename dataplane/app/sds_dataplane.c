@@ -1,7 +1,8 @@
 /*
- * sds_dataplane: the storage node daemon. For now it is an SPDK target with the
- * standard bdev modules plus the crash-simulator bdev (development builds), driven
- * entirely over JSON-RPC. Later phases add the pool, volume engine and Nexus.
+ * sds_dataplane: the storage node daemon. An SPDK target with the standard bdev
+ * modules, the pool/volume module (sds_pool_open, sds_vol_*), the NVMe-oF target
+ * (nvmf_* RPCs, TCP transport) and the crash-simulator bdev (development builds),
+ * driven entirely over JSON-RPC. Later phases add replication and the Nexus.
  *
  *   sds_dataplane [SPDK options] -r /path/to/rpc.sock
  */

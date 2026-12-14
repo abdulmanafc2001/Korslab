@@ -10,4 +10,6 @@ echo "== dataplane"; make dataplane
 echo "== controlplane"; make controlplane
 echo "== smoke";     make smoke
 echo "== unit";      make test
+echo "== e2e";       make e2e > build-e2e.log 2>&1 || { tail -40 build-e2e.log; exit 1; }
+grep -E "image:|files:|recovery replayed|IOPS" build-e2e.log
 echo "CI PASSED"
