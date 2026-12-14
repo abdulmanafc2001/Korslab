@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Week 13 end-to-end test: a thin volume served over NVMe/TCP survives a target crash.
+# End-to-end test: a thin volume on a two-disk pool, served over NVMe/TCP, survives a
+# target crash.
 #
-#   1. format a sparse pool image, create the pool
-#   2. start sds_dataplane, open the pool, create a thin volume, export it over NVMe/TCP
+#   1. format a sparse Tier 0 (NVMe) pool image, create the pool
+#   2. start sds_dataplane, open the pool, add a second (HDD) disk image, create a thin
+#      volume (its extents spread over both disks), export it over NVMe/TCP
 #   3. build an ext4 filesystem image with test files (mkfs.ext4 -d, no root needed)
 #   4. copy it onto the volume through the network with an SPDK NVMe/TCP initiator (spdk_dd)
 #   5. kill -9 the target (no clean shutdown, no final checkpoint)
-#   6. restart, reopen the pool (journal replay), export again
+#   6. restart; opening without the HDD must fail; reopen with both disks, passed in the
+#      other order (journal replay), export again
 #   7. read the volume back over NVMe/TCP, fsck it, and compare every file's checksum
 #   8. quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
 #
@@ -57,7 +60,7 @@ export_volume() {
 
 mkdir -p "$WORK"
 cd "$WORK"
-rm -f -- pool.img fs.img readback.img target.log "$SOCK"
+rm -f -- pool.img hdd.img fs.img readback.img target.log "$SOCK"
 rm -rf -- files out
 cat >initiator.json <<EOF
 {"subsystems":[{"subsystem":"bdev","config":[{"method":"bdev_nvme_attach_controller",
@@ -68,10 +71,25 @@ step "1. format a 4 GiB sparse pool image and create the pool"
 "$BUILD/sds_disk" format pool.img --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label nvmf-test --yes | tail -2
 "$BUILD/sds_disk" pool-create pool.img | head -1
 
-step "2. start the target, open the pool, create a 1 GiB thin volume, export it"
+disks() {
+  "${RPC[@]}" sds_pool_info | python3 -c "$(cat <<'PY'
+import json, sys
+d = json.load(sys.stdin)
+for k in d["disks"]:
+    t0 = "[Tier 0]" if k["tier0"] else ""
+    name = k["path"].rsplit("/", 1)[-1]
+    print(f"  disk {k['disk_id']} {k['tier']:<4} {t0:<8} {name:<9} extents {k['extents_used']:>4}/{k['extents_total']:<4}"
+          f"  write I/Os {k['write_ios']:>7}  read I/Os {k['read_ios']:>7}")
+PY
+)"
+}
+
+step "2. start the target, open the pool, add a 2 GiB HDD disk, create a 1 GiB thin volume, export it"
 start_target
 # Periodic checkpoints off (1 hour) so the crash in step 5 really leaves a journal to replay.
 "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\",\"checkpoint_interval_ms\":3600000}" | tr -d '\n ' ; echo
+truncate -s 2G hdd.img
+"${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 "${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
 export_volume
 
@@ -92,6 +110,8 @@ t1=$(date +%s.%N)
 grep -o "Copying: .*" dd-write.log | tail -1 || true
 echo "write: $(python3 -c "print(f'{256/($t1-$t0):.0f}')") MiB/s end to end (includes initiator start-up)"
 "${RPC[@]}" sds_vol_list | tr -d '\n ' ; echo
+echo "vol1's extents over the two disks:"
+disks
 
 step "5. kill -9 the target (no clean shutdown, no final checkpoint)"
 kill -9 "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
@@ -100,7 +120,12 @@ echo "killed"
 
 step "6. restart and reopen the pool (journal replay)"
 start_target
-"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\"}" | tr -d '\n ' ; echo
+if "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\"}" >open-missing.log 2>&1; then
+  echo "opening without the HDD member succeeded: WRONG"; exit 1
+fi
+echo "open without the HDD refused: $(grep -o 'disk [0-9]* is missing' target.log | tail -1)"
+# Members in the other order: the Tier 0 disk is found by its superblock, not its position.
+"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\"]}" | tr -d '\n ' ; echo
 export_volume
 
 step "7. read vol1 back over NVMe/TCP and verify"
@@ -132,7 +157,8 @@ for line in open(path, errors="replace"):
         print(f"{wl:<10} {float(f[0]):>10,.0f} IOPS  {float(f[1]):8.2f} MiB/s  avg latency {float(f[4]) / 1000:8.2f} ms")
 PY
 done
-"${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool:", ", ".join(f"{k}={d[k]}" for k in ("extents_used","checkpoints","journal_records","dirty_marks","grain_first_writes","crc_errors")))'
+"${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool:", ", ".join(f"{k}={d[k]}" for k in ("ndisks","extents_used","checkpoints","journal_records","dirty_marks","grain_first_writes","crc_errors")))'
+disks
 
 step "clean shutdown"
 kill -INT "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""

@@ -5,7 +5,11 @@
  *                          [--reactors N] [--ring-mb N] [--meta-mb N] [--label TEXT] [--yes]
  *   sds_disk inspect <dev>
  *   sds_disk pool-create <dev>          initialise an empty pool (Tier 0 disk)
- *   sds_disk pool-info   <dev>          open the pool (runs recovery), list volumes
+ *   sds_disk pool-info   <dev> [dev...] open the pool (all members, any order; runs recovery),
+ *                                       list disks and volumes
+ *   sds_disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd [--label TEXT]
+ *                          [--size 10G] [--yes]
+ *                                       format <new-dev> as a data disk of the pool and add it
  *   sds_disk alloc   <dev> [count]      allocate slabs (testing)
  *   sds_disk free    <dev> <slab>
  *
@@ -186,49 +190,188 @@ cmd_format(int argc, char **argv)
 	return rc ? 1 : 0;
 }
 
-static int
-cmd_pool(const char *cmd, const char *path)
+static void
+close_all(struct sds_blkdev *devs, int n)
 {
-	struct sds_recovery_stats rs;
+	for (int i = 0; i < n; i++) {
+		sds_blkdev_close_file(&devs[i]);
+	}
+}
+
+static int
+open_all(char **paths, int n, struct sds_blkdev *devs, struct sds_blkdev **pdevs)
+{
+	for (int i = 0; i < n; i++) {
+		int rc = sds_blkdev_open_file(&devs[i], paths[i], 0, 0);
+
+		if (rc) {
+			fprintf(stderr, "open %s: %s\n", paths[i], strerror(-rc));
+			close_all(devs, i);
+			return rc;
+		}
+		pdevs[i] = &devs[i];
+	}
+	return 0;
+}
+
+static const char *
+open_err(int rc)
+{
+	switch (rc) {
+	case -ENOENT: return "no pool on the Tier 0 disk (run pool-create)";
+	case -ENODEV: return "a pool member is missing: pass every disk of the pool";
+	case -EINVAL: return "disks from different pools (or two Tier 0 disks with checkpoints)";
+	case -EMEDIUMTYPE: return "no Tier 0 disk among the devices";
+	default: return strerror(-rc);
+	}
+}
+
+static void
+print_pool(struct sds_pool *p, const struct sds_recovery_stats *rs)
+{
+	struct sds_disk_info di[SDS_POOL_MAX_DISKS];
 	struct sds_pool_stats st;
 	struct sds_vol_info vi[64];
-	struct sds_blkdev dev;
-	struct sds_pool *p;
-	int rc = sds_blkdev_open_file(&dev, path, 0, 0), n;
+	int n, nd;
 
-	if (rc) {
-		fprintf(stderr, "open %s: %s\n", path, strerror(-rc));
-		return 1;
-	}
-	if (!strcmp(cmd, "pool-create")) {
-		rc = sds_pool_create(&dev);
-		if (rc) {
-			fprintf(stderr, "pool-create: %s\n", rc == -EMEDIUMTYPE ? "disk was not formatted with --tier0"
-					: strerror(-rc));
-			sds_blkdev_close_file(&dev);
-			return 1;
-		}
-	}
-	rc = sds_pool_open(&dev, NULL, &p, &rs);
-	if (rc) {
-		fprintf(stderr, "pool open: %s\n", rc == -ENOENT ? "no pool on this disk (run pool-create)" : strerror(-rc));
-		sds_blkdev_close_file(&dev);
-		return 1;
-	}
 	sds_pool_get_stats(p, &st);
-	printf("pool generation %" PRIu64 "   slabs %u/%u used   extents %u/%u used   journal ring %" PRIu64 " blocks\n",
-	       st.generation, st.slabs_used, st.slabs_total, st.extents_used, st.extents_total, st.journal_ring_blocks);
-	printf("recovery: checkpoint %" PRIu64 ", replayed %" PRIu64 " records in %" PRIu64 " blocks, rescanned %" PRIu64
-	       " grains, %" PRIu64 " ms\n", rs.checkpoint_generation, rs.journal_records, rs.journal_blocks,
-	       rs.grains_rescanned, rs.ms);
+	printf("pool generation %" PRIu64 "   %u disk%s   slabs %u/%u used   extents %u/%u used   journal ring %" PRIu64
+	       " blocks\n", st.generation, st.disks, st.disks == 1 ? "" : "s", st.slabs_used, st.slabs_total,
+	       st.extents_used, st.extents_total, st.journal_ring_blocks);
+	if (rs) {
+		printf("recovery: checkpoint %" PRIu64 ", replayed %" PRIu64 " records in %" PRIu64 " blocks, rescanned %" PRIu64
+		       " grains, %" PRIu64 " ms%s\n", rs->checkpoint_generation, rs->journal_records, rs->journal_blocks,
+		       rs->grains_rescanned, rs->ms, rs->disks_ignored ? "   (some devices are not members: ignored)" : "");
+	}
+	nd = sds_pool_list_disks(p, di, SDS_POOL_MAX_DISKS);
+	for (int i = 0; i < nd; i++) {
+		char du[37];
+
+		uuid_str(di[i].disk_uuid, du);
+		printf("  disk %-3u %-4s %-8s %s  extents %6u/%-6u used  %s\n", di[i].disk_id,
+		       di[i].media_tier < 3 ? tier_name[di[i].media_tier] : "?", di[i].tier0 ? "[Tier 0]" : "", du,
+		       di[i].extents_used, di[i].extents_total, di[i].label);
+	}
 	n = sds_vol_list(p, vi, 64);
 	printf("%d volume%s\n", n, n == 1 ? "" : "s");
 	for (int i = 0; i < n && i < 64; i++) {
-		printf("  %-20s id %-4" PRIu64 " size %8" PRIu64 " MiB   allocated %8" PRIu64 " MiB\n", vi[i].name, vi[i].id,
-		       vi[i].size_blocks * SDS_BLOCK_SIZE >> 20, vi[i].mapped_extents * 4);
+		printf("  %-20s id %-4" PRIu64 " size %8" PRIu64 " MiB   allocated %8" PRIu64 " MiB   tier %s\n", vi[i].name,
+		       vi[i].id, vi[i].size_blocks * SDS_BLOCK_SIZE >> 20, vi[i].mapped_extents * 4,
+		       vi[i].tier < 3 ? tier_name[vi[i].tier] : "any");
 	}
+}
+
+/* pool-create <tier0-dev> | pool-info <dev> [dev...] */
+static int
+cmd_pool(const char *cmd, char **paths, int npaths)
+{
+	struct sds_blkdev devs[SDS_POOL_MAX_DISKS], *pdevs[SDS_POOL_MAX_DISKS];
+	struct sds_recovery_stats rs;
+	struct sds_pool *p;
+	int rc;
+
+	if (npaths < 1 || npaths > (int)SDS_POOL_MAX_DISKS || (!strcmp(cmd, "pool-create") && npaths != 1)) {
+		fprintf(stderr, "usage: sds_disk pool-create <tier0-dev> | pool-info <dev> [dev...]\n");
+		return 2;
+	}
+	if (open_all(paths, npaths, devs, pdevs)) {
+		return 1;
+	}
+	if (!strcmp(cmd, "pool-create")) {
+		rc = sds_pool_create(&devs[0]);
+		if (rc) {
+			fprintf(stderr, "pool-create: %s\n", rc == -EMEDIUMTYPE ? "disk was not formatted with --tier0"
+					: strerror(-rc));
+			close_all(devs, npaths);
+			return 1;
+		}
+	}
+	rc = sds_pool_open(pdevs, (uint32_t)npaths, NULL, &p, &rs);
+	if (rc) {
+		fprintf(stderr, "pool open: %s\n", open_err(rc));
+		if (rc == -ENODEV) {
+			fprintf(stderr, "missing: disk id %u\n", rs.missing_disk_id);
+		}
+		close_all(devs, npaths);
+		return 1;
+	}
+	print_pool(p, &rs);
 	rc = sds_pool_close(p);
-	sds_blkdev_close_file(&dev);
+	close_all(devs, npaths);
+	return rc ? 1 : 0;
+}
+
+/* pool-add-disk <member devs...> --add <new-dev> --tier nvme|ssd|hdd [--label TEXT] [--size 10G] [--yes] */
+static int
+cmd_pool_add(int argc, char **argv)
+{
+	static const struct option lo[] = {
+		{"add", required_argument, NULL, 'a'}, {"tier", required_argument, NULL, 't'},
+		{"label", required_argument, NULL, 'l'}, {"size", required_argument, NULL, 's'},
+		{"yes", no_argument, NULL, 'y'}, {NULL, 0, NULL, 0},
+	};
+	struct sds_blkdev devs[SDS_POOL_MAX_DISKS], *pdevs[SDS_POOL_MAX_DISKS], nd;
+	const char *add = NULL, *label = NULL;
+	struct sds_recovery_stats rs;
+	sds_superblock_t sb;
+	struct sds_pool *p;
+	uint64_t size = 0;
+	int tier = -1, yes = 0, c, n, rc;
+	uint16_t id;
+
+	optind = 1;
+	while ((c = getopt_long(argc, argv, "", lo, NULL)) != -1) {
+		switch (c) {
+		case 'a': add = optarg; break;
+		case 't':
+			tier = !strcmp(optarg, "nvme") ? SDS_TIER_NVME : !strcmp(optarg, "ssd") ? SDS_TIER_SSD
+			       : !strcmp(optarg, "hdd") ? SDS_TIER_HDD : -1;
+			break;
+		case 'l': label = optarg; break;
+		case 's': if (parse_size(optarg, &size)) { fprintf(stderr, "bad --size\n"); return 2; } break;
+		case 'y': yes = 1; break;
+		default: return 2;
+		}
+	}
+	n = argc - optind;
+	if (!add || tier < 0 || n < 1 || n >= (int)SDS_POOL_MAX_DISKS) {
+		fprintf(stderr, "usage: sds_disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd "
+			"[--label TEXT] [--size 10G] [--yes]\n");
+		return 2;
+	}
+	rc = sds_blkdev_open_file(&nd, add, size != 0, size);
+	if (rc) {
+		fprintf(stderr, "open %s: %s\n", add, strerror(-rc));
+		return 1;
+	}
+	if (!yes && sds_mount(&nd, &sb, NULL) == 0) {
+		fprintf(stderr, "%s already holds pool data (label \"%s\"); add --yes to destroy it\n", add, sb.label);
+		sds_blkdev_close_file(&nd);
+		return 1;
+	}
+	if (open_all(argv + optind, n, devs, pdevs)) {
+		sds_blkdev_close_file(&nd);
+		return 1;
+	}
+	rc = sds_pool_open(pdevs, (uint32_t)n, NULL, &p, &rs);
+	if (rc) {
+		fprintf(stderr, "pool open: %s\n", open_err(rc));
+		goto out;
+	}
+	rc = sds_pool_add_disk(p, &nd, (uint8_t)tier, label ? label : add, &id);
+	if (rc) {
+		fprintf(stderr, "add %s: %s\n", add, rc == -EBUSY ? "already a member of this pool"
+				: rc == -ENOSPC ? "disk too small, or the Tier 0 metadata area cannot index more extents"
+				: strerror(-rc));
+		sds_pool_abandon(p);
+		goto out;
+	}
+	printf("added %s as disk %u\n", add, id);
+	print_pool(p, NULL);
+	rc = sds_pool_close(p);
+out:
+	close_all(devs, n);
+	sds_blkdev_close_file(&nd);
 	return rc ? 1 : 0;
 }
 
@@ -243,14 +386,17 @@ main(int argc, char **argv)
 	int rc;
 
 	if (argc < 3) {
-		fprintf(stderr, "usage: sds_disk format|inspect|alloc|free|pool-create|pool-info <dev> ...\n");
+		fprintf(stderr, "usage: sds_disk format|inspect|alloc|free|pool-create|pool-info|pool-add-disk <dev> ...\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "format")) {
 		return cmd_format(argc - 1, argv + 1);
 	}
 	if (!strcmp(argv[1], "pool-create") || !strcmp(argv[1], "pool-info")) {
-		return cmd_pool(argv[1], argv[2]);
+		return cmd_pool(argv[1], argv + 2, argc - 2);
+	}
+	if (!strcmp(argv[1], "pool-add-disk")) {
+		return cmd_pool_add(argc - 1, argv + 1);
 	}
 	if (open_mounted(argv[2], &dev, &sb, &mi, &l, &m)) {
 		return 1;

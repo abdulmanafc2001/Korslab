@@ -7,10 +7,14 @@
  * allocation) and receive completions by spdk_thread_send_msg. Reactors never block.
  *
  * JSON-RPC (all runtime):
- *   sds_pool_open   {path, create?, checkpoint_interval_ms?}
- *                                       open (recover) the pool; registers one bdev per volume
- *   sds_pool_info   {}                  pool statistics
- *   sds_vol_create  {name, size_mb}     new thin volume -> bdev <name>
+ *   sds_pool_open   {path, data_paths?, create?, checkpoint_interval_ms?}
+ *                                       open (recover) the pool: path = Tier 0 disk, data_paths =
+ *                                       the other members (any order); registers one bdev per volume
+ *   sds_pool_add_disk {path, tier: nvme|ssd|hdd, label?}
+ *                                       format path as a data disk and add it to the pool
+ *   sds_pool_info   {}                  pool statistics, per-disk usage
+ *   sds_vol_create  {name, size_mb, tier?}  new thin volume -> bdev <name>; tier = preferred
+ *                                       media (default: any disk)
  *   sds_vol_delete  {name}              unregister the bdev, delete the volume
  *   sds_vol_list    {}
  */
@@ -23,10 +27,13 @@ struct spdk_jsonrpc_request;
 
 typedef void (*bdev_sdsvol_cb)(void *arg, int rc);
 
-int bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms,
-			  struct spdk_jsonrpc_request *req);
+int bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, bool create,
+			  uint32_t ckpt_interval_ms, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_pool_info(struct spdk_jsonrpc_request *req);
-void bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, struct spdk_jsonrpc_request *req);
+/* "nvme" / "ssd" / "hdd" -> enum sds_media_tier, "any" or NULL -> SDS_TIER_ANY; -1 if unknown. */
+int bdev_sdsvol_parse_tier(const char *s);
 void bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_list(struct spdk_jsonrpc_request *req);
 

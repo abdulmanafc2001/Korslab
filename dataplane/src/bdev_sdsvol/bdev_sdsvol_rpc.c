@@ -1,4 +1,6 @@
 #include "sds/bdev_sdsvol.h"
+#include "sds/ett.h"
+#include "sds/pool.h"
 
 #include "spdk/json.h"
 #include "spdk/jsonrpc.h"
@@ -13,14 +15,30 @@ invalid(struct spdk_jsonrpc_request *req)
 }
 
 /* ---------------------------------------------------------------- sds_pool_open */
+struct rpc_paths {
+	size_t num;
+	char *paths[SDS_POOL_MAX_DISKS - 1];
+};
+
+static int
+decode_paths(const struct spdk_json_val *val, void *out)
+{
+	struct rpc_paths *p = out;
+
+	return spdk_json_decode_array(val, spdk_json_decode_string, p->paths, SDS_POOL_MAX_DISKS - 1, &p->num,
+				      sizeof(char *));
+}
+
 struct rpc_open {
 	char *path;
+	struct rpc_paths data;
 	bool create;
 	uint32_t checkpoint_interval_ms;
 };
 
 static const struct spdk_json_object_decoder rpc_open_dec[] = {
 	{"path", offsetof(struct rpc_open, path), spdk_json_decode_string, false},
+	{"data_paths", offsetof(struct rpc_open, data), decode_paths, true},
 	{"create", offsetof(struct rpc_open, create), spdk_json_decode_bool, true},
 	{"checkpoint_interval_ms", offsetof(struct rpc_open, checkpoint_interval_ms), spdk_json_decode_uint32, true},
 };
@@ -33,12 +51,48 @@ rpc_sds_pool_open(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 
 	if (spdk_json_decode_object(params, rpc_open_dec, SPDK_COUNTOF(rpc_open_dec), &r)) {
 		invalid(req);
-	} else if ((rc = bdev_sdsvol_pool_open(r.path, r.create, r.checkpoint_interval_ms, req)) != 0) {
+	} else if ((rc = bdev_sdsvol_pool_open(r.path, r.data.paths, r.data.num, r.create, r.checkpoint_interval_ms,
+						 req)) != 0) {
 		spdk_jsonrpc_send_error_response(req, rc, spdk_strerror(-rc));
 	}
 	free(r.path);
+	for (size_t i = 0; i < r.data.num; i++) {
+		free(r.data.paths[i]);
+	}
 }
 SPDK_RPC_REGISTER("sds_pool_open", rpc_sds_pool_open, SPDK_RPC_RUNTIME)
+
+/* ---------------------------------------------------------------- sds_pool_add_disk */
+struct rpc_add {
+	char *path;
+	char *tier;
+	char *label;
+};
+
+static const struct spdk_json_object_decoder rpc_add_dec[] = {
+	{"path", offsetof(struct rpc_add, path), spdk_json_decode_string, false},
+	{"tier", offsetof(struct rpc_add, tier), spdk_json_decode_string, false},
+	{"label", offsetof(struct rpc_add, label), spdk_json_decode_string, true},
+};
+
+static void
+rpc_sds_pool_add_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_add r = {};
+	int tier;
+
+	if (spdk_json_decode_object(params, rpc_add_dec, SPDK_COUNTOF(rpc_add_dec), &r) ||
+	    (tier = bdev_sdsvol_parse_tier(r.tier)) < 0 || tier == (int)SDS_TIER_ANY ||
+	    (r.label && strlen(r.label) > 63)) {
+		invalid(req);
+	} else {
+		bdev_sdsvol_pool_add_disk(r.path, (uint8_t)tier, r.label, req);
+	}
+	free(r.path);
+	free(r.tier);
+	free(r.label);
+}
+SPDK_RPC_REGISTER("sds_pool_add_disk", rpc_sds_pool_add_disk, SPDK_RPC_RUNTIME)
 
 static void
 rpc_sds_pool_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
@@ -55,25 +109,29 @@ SPDK_RPC_REGISTER("sds_pool_info", rpc_sds_pool_info, SPDK_RPC_RUNTIME)
 struct rpc_vcreate {
 	char *name;
 	uint64_t size_mb;
+	char *tier;
 };
 
 static const struct spdk_json_object_decoder rpc_vcreate_dec[] = {
 	{"name", offsetof(struct rpc_vcreate, name), spdk_json_decode_string, false},
 	{"size_mb", offsetof(struct rpc_vcreate, size_mb), spdk_json_decode_uint64, false},
+	{"tier", offsetof(struct rpc_vcreate, tier), spdk_json_decode_string, true},
 };
 
 static void
 rpc_sds_vol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {
 	struct rpc_vcreate r = {};
+	int tier = -1;
 
 	if (spdk_json_decode_object(params, rpc_vcreate_dec, SPDK_COUNTOF(rpc_vcreate_dec), &r) ||
-	    r.size_mb == 0 || r.size_mb > (1ull << 40)) {
+	    r.size_mb == 0 || r.size_mb > (1ull << 40) || (tier = bdev_sdsvol_parse_tier(r.tier)) < 0) {
 		invalid(req);
 	} else {
-		bdev_sdsvol_vol_create(r.name, r.size_mb << 20, req);
+		bdev_sdsvol_vol_create(r.name, r.size_mb << 20, (uint8_t)tier, req);
 	}
 	free(r.name);
+	free(r.tier);
 }
 SPDK_RPC_REGISTER("sds_vol_create", rpc_sds_vol_create, SPDK_RPC_RUNTIME)
 

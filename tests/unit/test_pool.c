@@ -1,5 +1,5 @@
 /*
- * Weeks 7-12: intent journal, B+ tree volume map, ETT, pool engine, and the
+ * Pool engine: intent journal, B+ tree volume map, ETT, multi-disk pools, and the
  * crash-recovery torture test (acceptance: 10,000 random power cuts, zero lost
  * acknowledged-and-flushed data). Cycle count: SDS_POOL_CRASH_CYCLES (default 10000).
  */
@@ -29,6 +29,13 @@ static const struct sds_format_opts g_fmt = {
 	.disk_id = 1, .media_tier = SDS_TIER_NVME, .tier0 = 1, .reactors = 1,
 	.ring_blocks = 64, .meta_blocks = 256, .label = "pooltest",
 };
+
+/* Open a single-disk pool. */
+static int
+open1(struct sds_blkdev *dev, const struct sds_pool_opts *o, struct sds_pool **p, struct sds_recovery_stats *rs)
+{
+	return sds_pool_open(&dev, 1, o, p, rs);
+}
 
 static struct sds_crashsim *
 new_pool_disk(struct sds_blkdev *dev)
@@ -297,8 +304,9 @@ test_ett(void)
 	struct sds_ett t;
 	uint64_t id, ids[40];
 
-	CU_ASSERT_EQUAL_FATAL(sds_ett_init(&t, 32, 16384, 1, SDS_TIER_NVME), 0);
-	CU_ASSERT_EQUAL(sds_ett_alloc(&t, &id), 0);
+	sds_ett_init(&t);
+	CU_ASSERT_EQUAL_FATAL(sds_ett_add_disk(&t, 32, 16384, 1, SDS_TIER_NVME), 0);
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 0, &id), 0);
 	CU_ASSERT_EQUAL(id, 1); /* lowest first */
 	CU_ASSERT_EQUAL(sds_ett_get(&t, 1)->phys_ref, 16384);
 	CU_ASSERT_EQUAL(sds_ett_home_lba(&t, 17), 16384 + 16 * SDS_EXTENT_BLOCKS);
@@ -308,15 +316,37 @@ test_ett(void)
 	CU_ASSERT_EQUAL(sds_ett_free(&t, 1), -EINVAL);
 	/* Deferred: slot 1 is not handed out again before the checkpoint. */
 	for (int i = 0; i < 31; i++) {
-		CU_ASSERT_EQUAL(sds_ett_alloc(&t, &ids[i]), 0);
+		CU_ASSERT_EQUAL(sds_ett_alloc(&t, 0, &ids[i]), 0);
 		CU_ASSERT_NOT_EQUAL(ids[i], 1);
 	}
-	CU_ASSERT_EQUAL(sds_ett_alloc(&t, &id), -ENOSPC);
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 0, &id), -ENOSPC);
 	sds_ett_release_deferred(&t);
-	CU_ASSERT_EQUAL(sds_ett_alloc(&t, &id), 0);
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 0, &id), 0);
 	CU_ASSERT_EQUAL(id, 1);
 	CU_ASSERT_EQUAL(t.nvalid, 32);
 	CU_ASSERT_EQUAL(sds_ett_slabs_used(&t), 2);
+
+	/* A second disk appends slots 33..48 with its own HOME locations; ids 1..32 are unchanged. */
+	CU_ASSERT_EQUAL_FATAL(sds_ett_add_disk(&t, 16, 16384, 7, SDS_TIER_HDD), 1);
+	CU_ASSERT_EQUAL(t.n, 48);
+	CU_ASSERT_EQUAL(sds_ett_get(&t, 1)->phys_ref, 16384);
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 1, &id), 0);
+	CU_ASSERT_EQUAL(id, 33);
+	CU_ASSERT_EQUAL(sds_ett_get(&t, 33)->disk_id, 7);
+	CU_ASSERT_EQUAL(sds_ett_get(&t, 33)->media_tier, SDS_TIER_HDD);
+	CU_ASSERT_EQUAL(sds_ett_get(&t, 33)->phys_ref, 16384);
+	CU_ASSERT_EQUAL(sds_ett_home_lba(&t, 48), 16384 + 15 * SDS_EXTENT_BLOCKS);
+	CU_ASSERT_EQUAL(sds_ett_slot_disk(&t, 31), 0);
+	CU_ASSERT_EQUAL(sds_ett_slot_disk(&t, 32), 1);
+	CU_ASSERT(sds_ett_entry_consistent(&t, 32));
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 0, &id), -ENOSPC); /* disk 0 is full */
+	CU_ASSERT_EQUAL(sds_ett_alloc(&t, 2, &id), -ENOSPC); /* no such disk */
+	CU_ASSERT_EQUAL(t.d[1].nvalid, 1);
+	CU_ASSERT_EQUAL(sds_ett_disk_slabs_used(&t, 1), 1);
+	CU_ASSERT_EQUAL(sds_ett_slabs_used(&t), 3);
+	sds_ett_rebuild_free(&t);
+	CU_ASSERT_EQUAL(t.d[1].nfree, 15);
+	CU_ASSERT_EQUAL(t.nvalid, 33);
 	sds_ett_fini(&t);
 }
 
@@ -335,7 +365,7 @@ test_pool_basic(void)
 	uint8_t *w = aligned_alloc(BS, 64 * BS), *rd = aligned_alloc(BS, 64 * BS);
 
 	sds_rng_seed(&r, 11);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
 	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
 	CU_ASSERT_EQUAL(sds_vol_create(p, "alpha", 100ull << 20, &a), 0);
 	CU_ASSERT_EQUAL(sds_vol_create(p, "beta", 8ull << 20, &b), 0);
@@ -378,7 +408,7 @@ test_pool_basic(void)
 
 	/* Clean close and reopen: everything is there, nothing to replay. */
 	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
 	CU_ASSERT_EQUAL(rs.journal_records, 0);
 	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
 	CU_ASSERT_EQUAL(sds_vol_read(p, a, 1020, 64, rd), 0);
@@ -409,7 +439,7 @@ test_pool_enospc_and_crc(void)
 	int rc = 0;
 
 	memset(w, 0x5a, BS);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
 	/* Thin over-provisioning: 1 GiB volume on a 256 MB pool. */
 	CU_ASSERT_EQUAL(sds_vol_create(p, "big", 1ull << 30, &big), 0);
 	CU_ASSERT_EQUAL(sds_vol_create(p, "small", 4ull << 20, &small), 0);
@@ -436,7 +466,7 @@ test_pool_enospc_and_crc(void)
 	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
 
 	/* Silent corruption of a data block is caught on read (single replica: -EIO). */
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
 	CU_ASSERT_EQUAL(sds_vol_read(p, big, 7, 1, rd), 0);
 	CU_ASSERT_EQUAL(memcmp(rd, w, BS), 0);
 	{
@@ -478,7 +508,7 @@ test_pool_journal_wrap(void)
 	uint32_t *crc = calloc(32768, sizeof(uint32_t));
 
 	sds_rng_seed(&r, 3);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, &o, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, &o, &p, NULL), 0);
 	CU_ASSERT_EQUAL(sds_vol_create(p, "v", 128ull << 20, &v), 0);
 	/* 20,000 single-block writes: many DIRTY/OWN records, many epochs, ring wraps. */
 	for (int i = 0; i < 20000; i++) {
@@ -494,7 +524,7 @@ test_pool_journal_wrap(void)
 	CU_ASSERT_EQUAL(sds_vol_flush(p), 0);
 	sds_pool_abandon(p);       /* power cut right after the flush */
 	sds_crashsim_crash(cs, 1, 0, 0);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, &o, &p, &rs), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, &o, &p, &rs), 0);
 	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
 	for (uint64_t lba = 0; lba < 32768; lba++) {
 		CU_ASSERT_EQUAL_FATAL(sds_vol_read(p, v, lba, 1, rd), 0);
@@ -511,6 +541,247 @@ test_pool_journal_wrap(void)
 	free(w);
 	free(rd);
 	sds_crashsim_destroy(cs);
+}
+
+/* ================================================================ pool: multiple disks */
+static void
+disk_used(struct sds_pool *p, uint32_t used[4])
+{
+	struct sds_disk_info di[4];
+	int n = sds_pool_list_disks(p, di, 4);
+
+	for (int i = 0; i < 4; i++) {
+		used[i] = i < n ? di[i].extents_used : 0;
+	}
+}
+
+/* Write one block into each of the first n logical extents of a volume. */
+static void
+touch_extents(struct sds_pool *p, uint64_t vol, uint32_t n, uint8_t *w, uint32_t *crc)
+{
+	for (uint32_t x = 0; x < n; x++) {
+		memset(w, (int)(x * 7 + 3), BS);
+		((uint64_t *)w)[0] = vol * 1000 + x;
+		CU_ASSERT_EQUAL_FATAL(sds_vol_write(p, vol, (uint64_t)x * SDS_EXTENT_BLOCKS + 5, 1, w, 0), 0);
+		crc[x] = sds_crc32c_block(w);
+	}
+}
+
+static void
+verify_extents(struct sds_pool *p, uint64_t vol, uint32_t n, uint8_t *rd, const uint32_t *crc)
+{
+	for (uint32_t x = 0; x < n; x++) {
+		CU_ASSERT_EQUAL_FATAL(sds_vol_read(p, vol, (uint64_t)x * SDS_EXTENT_BLOCKS + 5, 1, rd), 0);
+		CU_ASSERT_EQUAL_FATAL(sds_crc32c_block(rd), crc[x]);
+	}
+}
+
+static void
+test_pool_multidisk(void)
+{
+	/* Tier 0 NVMe: 4 slabs = 64 extents; SSD: 1 slab = 16; HDD: 2 slabs = 32. Total 112. */
+	struct sds_crashsim *cs[6];
+	struct sds_blkdev dev[6], *devs[6];
+	struct sds_recovery_stats rs;
+	struct sds_pool_stats st;
+	struct sds_disk_info di[4];
+	struct sds_format_opts fo = g_fmt;
+	struct sds_pool *p;
+	uint64_t any, fast, cold, late, id;
+	uint32_t used[4], crc_any[16], crc_fast[10], crc_cold[40], crc_late[4];
+	uint16_t did;
+	uint8_t *w = aligned_alloc(BS, BS), *rd = aligned_alloc(BS, BS);
+	static const uint64_t blocks[6] = { DISK_BLOCKS, 2ull * SDS_SLAB_BLOCKS + 1, 3ull * SDS_SLAB_BLOCKS + 1,
+					    2ull * SDS_SLAB_BLOCKS + 1, 2ull * SDS_SLAB_BLOCKS + 1, 100 };
+
+	for (int i = 0; i < 6; i++) {
+		cs[i] = sds_crashsim_create(blocks[i]);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(cs[i]);
+		sds_blkdev_from_crashsim(&dev[i], cs[i]);
+	}
+	CU_ASSERT_EQUAL_FATAL(sds_format(&dev[0], &g_fmt, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_create(&dev[0]), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev[0], NULL, &p, NULL), 0);
+
+	/* Add an SSD and an HDD: ids continue after the Tier 0 disk's id 1. */
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[1], SDS_TIER_SSD, "ssd0", &did), 0);
+	CU_ASSERT_EQUAL(did, 2);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[2], SDS_TIER_HDD, "hdd0", &did), 0);
+	CU_ASSERT_EQUAL(did, 3);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[1], SDS_TIER_SSD, "again", NULL), -EBUSY);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[0], SDS_TIER_SSD, "tier0", NULL), -EBUSY);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[3], 9, "badtier", NULL), -EINVAL);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[5], SDS_TIER_SSD, "tiny", NULL), -ENOSPC);
+	CU_ASSERT_EQUAL(sds_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT_EQUAL(di[0].tier0, 1);
+	CU_ASSERT_EQUAL(di[0].extents_total, 64);
+	CU_ASSERT_EQUAL(di[1].extents_total, 16);
+	CU_ASSERT_EQUAL(di[1].media_tier, SDS_TIER_SSD);
+	CU_ASSERT_EQUAL(di[2].extents_total, 32);
+	CU_ASSERT_STRING_EQUAL(di[2].label, "hdd0");
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 3);
+	CU_ASSERT_EQUAL(st.extents_total, 112);
+	CU_ASSERT_EQUAL(st.slabs_total, 7);
+
+	/* No preference: 16 extents spread by free fraction (64:16:32 -> about 9:2:5). */
+	CU_ASSERT_EQUAL(sds_vol_create(p, "any", 64ull << 20, &any), 0);
+	touch_extents(p, any, 16, w, crc_any);
+	disk_used(p, used);
+	printf("\n    no tier preference, 16 extents over 64/16/32-extent disks: %u / %u / %u ", used[0], used[1],
+	       used[2]);
+	CU_ASSERT(used[0] >= 8 && used[0] <= 10);
+	CU_ASSERT(used[1] >= 1 && used[1] <= 3);
+	CU_ASSERT(used[2] >= 4 && used[2] <= 6);
+	/* Consecutive extents of one volume land on different disks (I/O spreads). */
+	{
+		uint32_t before[4], after[4], hit[4] = { 0 }, distinct = 0;
+
+		CU_ASSERT_EQUAL(sds_vol_create(p, "spread", 16ull << 20, &id), 0);
+		disk_used(p, before);
+		for (uint32_t x = 0; x < 4; x++) {
+			CU_ASSERT_EQUAL(sds_vol_write(p, id, (uint64_t)x * SDS_EXTENT_BLOCKS, 1, w, 0), 0);
+			disk_used(p, after);
+			for (int k = 0; k < 3; k++) {
+				if (after[k] != before[k]) {
+					hit[k] = 1;
+				}
+			}
+			memcpy(before, after, sizeof(before));
+		}
+		for (int k = 0; k < 3; k++) {
+			distinct += hit[k];
+		}
+		CU_ASSERT(distinct >= 2);
+		CU_ASSERT_EQUAL(sds_vol_delete(p, id), 0);
+	}
+
+	/* Tier preference: NVMe volume stays on Tier 0; HDD volume fills the HDD, then falls back. */
+	disk_used(p, used);
+	{
+		uint32_t base0 = used[0], base1 = used[1], base2 = used[2];
+
+		CU_ASSERT_EQUAL(sds_vol_create_tier(p, "fast", 40ull << 20, SDS_TIER_NVME, &fast), 0);
+		touch_extents(p, fast, 10, w, crc_fast);
+		disk_used(p, used);
+		CU_ASSERT_EQUAL(used[0], base0 + 10);
+		CU_ASSERT_EQUAL(used[1], base1);
+		CU_ASSERT_EQUAL(used[2], base2);
+		CU_ASSERT_EQUAL(sds_vol_create_tier(p, "cold", 160ull << 20, SDS_TIER_HDD, &cold), 0);
+		touch_extents(p, cold, 40, w, crc_cold);
+		disk_used(p, used);
+		CU_ASSERT_EQUAL(used[2], 32); /* HDD full */
+		sds_pool_get_stats(p, &st);
+		CU_ASSERT_EQUAL(st.tier_fallbacks, 40 - (32 - base2));
+		CU_ASSERT_EQUAL(used[0] + used[1], base0 + 10 + base1 + st.tier_fallbacks);
+	}
+	CU_ASSERT_EQUAL(sds_vol_info(p, cold, &(struct sds_vol_info){ 0 }), 0);
+	{
+		struct sds_vol_info vi;
+
+		CU_ASSERT_EQUAL(sds_vol_info(p, cold, &vi), 0);
+		CU_ASSERT_EQUAL(vi.tier, SDS_TIER_HDD);
+	}
+	CU_ASSERT_EQUAL(sds_vol_create_tier(p, "bad", 1 << 20, 7, &id), -EINVAL);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[1].write_ios > 0 && di[2].write_ios > 0 && di[2].flushes > 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+
+	/* Reopen with the members in another order: everything is where it was. */
+	devs[0] = &dev[2];
+	devs[1] = &dev[0];
+	devs[2] = &dev[1];
+	CU_ASSERT_EQUAL_FATAL(sds_pool_open(devs, 3, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_ignored, 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	verify_extents(p, any, 16, rd, crc_any);
+	verify_extents(p, fast, 10, rd, crc_fast);
+	verify_extents(p, cold, 40, rd, crc_cold);
+	CU_ASSERT_EQUAL(sds_vol_info(p, cold, &(struct sds_vol_info){ 0 }), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+
+	/* A missing member is an error, never a silent hole in the volumes. */
+	devs[0] = &dev[0];
+	devs[1] = &dev[1];
+	CU_ASSERT_EQUAL(sds_pool_open(devs, 2, NULL, &p, &rs), -ENODEV);
+	CU_ASSERT_EQUAL(rs.missing_disk_id, 3);
+	/* Only data disks, no Tier 0 disk. */
+	devs[0] = &dev[1];
+	devs[1] = &dev[2];
+	CU_ASSERT_EQUAL(sds_pool_open(devs, 2, NULL, &p, &rs), -EMEDIUMTYPE);
+	/* A disk of another pool mixed in. */
+	CU_ASSERT_EQUAL_FATAL(sds_format(&dev[4], &g_fmt, NULL), 0);
+	devs[0] = &dev[0];
+	devs[1] = &dev[1];
+	devs[2] = &dev[2];
+	devs[3] = &dev[4];
+	CU_ASSERT_EQUAL(sds_pool_open(devs, 4, NULL, &p, &rs), -EINVAL);
+	/* A disk formatted for this pool whose add never reached a checkpoint (crash mid-add): ignored. */
+	{
+		uint8_t uuid[16];
+
+		CU_ASSERT_EQUAL_FATAL(sds_pool_open(devs, 3, NULL, &p, NULL), 0);
+		sds_pool_get_uuid(p, uuid);
+		sds_pool_abandon(p);
+		memcpy(fo.pool_uuid, uuid, 16);
+		fo.tier0 = 0;
+		fo.disk_id = 4;
+		CU_ASSERT_EQUAL_FATAL(sds_format(&dev[3], &fo, NULL), 0);
+	}
+	devs[3] = &dev[3];
+	CU_ASSERT_EQUAL_FATAL(sds_pool_open(devs, 4, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_ignored, 1);
+
+	/* Adding it for real works; new extents go there; a power cut after flush keeps them. */
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, &dev[3], SDS_TIER_SSD, "ssd1", &did), 0);
+	CU_ASSERT_EQUAL(did, 4);
+	CU_ASSERT_EQUAL(sds_vol_create_tier(p, "late", 16ull << 20, SDS_TIER_SSD, &late), 0);
+	touch_extents(p, late, 4, w, crc_late);
+	disk_used(p, used);
+	CU_ASSERT_EQUAL(used[3], 4); /* the old SSD is full, the new one is empty */
+	CU_ASSERT_EQUAL(sds_vol_flush(p), 0);
+	sds_pool_abandon(p);
+	for (int i = 0; i < 4; i++) {
+		sds_crashsim_crash(cs[i], 100 + (uint64_t)i, 0, 0);
+	}
+	devs[0] = &dev[3];
+	devs[1] = &dev[1];
+	devs[2] = &dev[0];
+	devs[3] = &dev[2];
+	CU_ASSERT_EQUAL_FATAL(sds_pool_open(devs, 4, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 4);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	verify_extents(p, late, 4, rd, crc_late);
+	verify_extents(p, cold, 40, rd, crc_cold);
+
+	/* Silent corruption on a data disk (the HDD) is caught by that disk's CRCs. */
+	{
+		uint8_t junk[BS];
+		uint64_t lba = 0;
+
+		memset(w, (int)(0 * 7 + 3), BS);
+		((uint64_t *)w)[0] = cold * 1000 + 0;
+		for (uint64_t x = SDS_SLAB_BLOCKS; x < 3ull * SDS_SLAB_BLOCKS && !lba; x += SDS_EXTENT_BLOCKS) {
+			CU_ASSERT_EQUAL(dev[2].read(dev[2].ctx, x + 5, 1, junk), 0);
+			if (memcmp(junk, w, BS) == 0) {
+				lba = x + 5;
+			}
+		}
+		CU_ASSERT_FATAL(lba != 0);
+		junk[7] ^= 0x80;
+		CU_ASSERT_EQUAL(dev[2].write(dev[2].ctx, lba, 1, junk), 0);
+		CU_ASSERT_EQUAL(sds_vol_read(p, cold, 5, 1, rd), -EIO);
+		verify_extents(p, fast, 10, rd, crc_fast);
+	}
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	for (int i = 0; i < 6; i++) {
+		sds_crashsim_destroy(cs[i]);
+	}
+	free(w);
+	free(rd);
 }
 
 /* ================================================================ pool: crash torture */
@@ -542,6 +813,7 @@ vread_fn(void *ctx, uint64_t lba, void *buf)
 struct tvol {
 	char name[8];
 	uint64_t blocks, id;
+	uint8_t tier;
 	struct sds_ackcheck *ac;
 	uint32_t *shadow;
 };
@@ -555,6 +827,79 @@ struct crash_result {
 #define NTV 3
 /* 3 x 80 MB = 60 of the pool's 64 extents: recreated volumes reuse freed extents that still hold old data. */
 #define TV_BLOCKS (80ull * MB_BLOCKS)
+
+/*
+ * Test pool on 1 disk (4 slabs) or 3 disks: NVMe Tier 0 (2 slabs) + SSD (1 slab) +
+ * HDD (1 slab), 64 extents either way. All disks lose power together; each drops its
+ * own unflushed writes.
+ */
+struct tpool {
+	int nd;
+	struct sds_crashsim *cs[3];
+	struct sds_blkdev dev[3];
+};
+
+static void
+tpool_make(struct tpool *t, int nd)
+{
+	static const uint64_t blocks[3] = { 3ull * SDS_SLAB_BLOCKS + 1, 2ull * SDS_SLAB_BLOCKS + 1,
+					    2ull * SDS_SLAB_BLOCKS + 1 };
+	struct sds_pool *p;
+
+	memset(t, 0, sizeof(*t));
+	t->nd = nd;
+	if (nd == 1) {
+		t->cs[0] = new_pool_disk(&t->dev[0]);
+		return;
+	}
+	for (int i = 0; i < nd; i++) {
+		t->cs[i] = sds_crashsim_create(blocks[i]);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(t->cs[i]);
+		sds_blkdev_from_crashsim(&t->dev[i], t->cs[i]);
+	}
+	CU_ASSERT_EQUAL_FATAL(sds_format(&t->dev[0], &g_fmt, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_create(&t->dev[0]), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&t->dev[0], NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_add_disk(p, &t->dev[1], SDS_TIER_SSD, "ssd", NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_add_disk(p, &t->dev[2], SDS_TIER_HDD, "hdd", NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_close(p), 0);
+}
+
+/* Open with the members in a random order. */
+static int
+tpool_open(struct tpool *t, struct sds_rng *r, const struct sds_pool_opts *o, struct sds_pool **p,
+	   struct sds_recovery_stats *rs)
+{
+	struct sds_blkdev *devs[3];
+
+	for (int i = 0; i < t->nd; i++) {
+		devs[i] = &t->dev[i];
+	}
+	for (int i = t->nd - 1; i > 0; i--) {
+		int k = (int)(sds_rng_next(r) % (uint64_t)(i + 1));
+		struct sds_blkdev *x = devs[i];
+
+		devs[i] = devs[k];
+		devs[k] = x;
+	}
+	return sds_pool_open(devs, (uint32_t)t->nd, o, p, rs);
+}
+
+static void
+tpool_crash(struct tpool *t, struct sds_rng *r, unsigned flags)
+{
+	for (int i = 0; i < t->nd; i++) {
+		sds_crashsim_crash(t->cs[i], sds_rng_next(r), (unsigned)(sds_rng_next(r) % 101), flags);
+	}
+}
+
+static void
+tpool_destroy(struct tpool *t)
+{
+	for (int i = 0; i < t->nd; i++) {
+		sds_crashsim_destroy(t->cs[i]);
+	}
+}
 
 static void
 tvol_reset(struct tvol *t)
@@ -571,10 +916,9 @@ tvol_reset(struct tvol *t)
 }
 
 static void
-run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct crash_result *res)
+run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, struct crash_result *res)
 {
-	struct sds_blkdev dev;
-	struct sds_crashsim *cs = new_pool_disk(&dev);
+	struct tpool tp;
 	struct sds_pool_opts o = { .ckpt_journal_blocks = 24 };
 	struct tvol tv[NTV];
 	uint8_t *w = aligned_alloc(BS, 256 * BS), *rd = aligned_alloc(BS, 256 * BS);
@@ -585,14 +929,17 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 	memset(res, 0, sizeof(*res));
 	memset(tv, 0, sizeof(tv));
 	sds_rng_seed(&r, seed);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_open(&dev, &o, &p, NULL), 0);
+	tpool_make(&tp, ndisks);
+	CU_ASSERT_EQUAL_FATAL(tpool_open(&tp, &r, &o, &p, NULL), 0);
 	for (int i = 0; i < NTV; i++) {
 		snprintf(tv[i].name, sizeof(tv[i].name), "v%d", i);
 		tv[i].blocks = TV_BLOCKS;
+		/* Multi-disk: v1 prefers HDD (20 extents > the HDD's 16: placement falls back). */
+		tv[i].tier = (ndisks > 1 && i == 1) ? SDS_TIER_HDD : SDS_TIER_ANY;
 		tv[i].shadow = calloc(tv[i].blocks, sizeof(uint32_t));
 		CU_ASSERT_PTR_NOT_NULL_FATAL(tv[i].shadow);
 		tvol_reset(&tv[i]);
-		CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, tv[i].name, tv[i].blocks * BS, &tv[i].id), 0);
+		CU_ASSERT_EQUAL_FATAL(sds_vol_create_tier(p, tv[i].name, tv[i].blocks * BS, tv[i].tier, &tv[i].id), 0);
 	}
 
 	for (uint64_t c = 0; c < cycles; c++) {
@@ -669,7 +1016,7 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 				 * checkpoint, so the new, empty volume is the durable baseline.
 				 */
 				CU_ASSERT_EQUAL_FATAL(sds_vol_delete(p, t->id), 0);
-				CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, t->name, t->blocks * BS, &t->id), 0);
+				CU_ASSERT_EQUAL_FATAL(sds_vol_create_tier(p, t->name, t->blocks * BS, t->tier, &t->id), 0);
 				tvol_reset(t);
 				for (int i = 0; i < NTV; i++) {
 					sds_ackcheck_on_flush_ack(tv[i].ac);
@@ -695,8 +1042,8 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 		}
 		/* Power cut: each pending 4 KB unit survives or not, in any combination. */
 		sds_pool_abandon(p);
-		sds_crashsim_crash(cs, sds_rng_next(&r), (unsigned)(sds_rng_next(&r) % 101), crash_flags);
-		if (sds_pool_open(&dev, &o, &p, &rs) != 0) {
+		tpool_crash(&tp, &r, crash_flags);
+		if (tpool_open(&tp, &r, &o, &p, &rs) != 0 || rs.disks != (uint32_t)ndisks) {
 			CU_FAIL_FATAL("pool failed to recover");
 		}
 		CU_ASSERT_EQUAL_FATAL(sds_pool_check(p), 0);
@@ -729,24 +1076,24 @@ run_crash_cycles(uint64_t cycles, uint64_t seed, unsigned crash_flags, struct cr
 	}
 	free(w);
 	free(rd);
-	sds_crashsim_destroy(cs);
+	tpool_destroy(&tp);
 }
 
 static void
-test_pool_crash_torture(void)
+crash_torture(int ndisks, uint64_t seed)
 {
 	const char *env = getenv("SDS_POOL_CRASH_CYCLES");
 	uint64_t cycles = env ? strtoull(env, NULL, 10) : 10000;
 	struct crash_result res;
 	time_t t0 = time(NULL);
 
-	run_crash_cycles(cycles, 0x5d5c0ffee, 0, &res);
-	printf("\n    %lu power cuts, %lu ops (%lu writes, %lu flushes, %lu checkpoints, %lu volume delete+recreate)"
+	run_crash_cycles(ndisks, cycles, seed, 0, &res);
+	printf("\n    %d disk%s, %lu power cuts, %lu ops (%lu writes, %lu flushes, %lu checkpoints, %lu volume delete+recreate)"
 	       "\n    %lu cycles in group-commit batches"
 	       "\n    recovery: %lu journal records replayed, %lu grains rescanned, slowest %lu ms"
 	       "\n    reads checked while running: %lu blocks, %lu mismatches"
 	       "\n    after recovery: %lu violations, %lu CRC errors  (%ld s) ",
-	       (unsigned long)res.cycles, (unsigned long)res.ops, (unsigned long)res.writes,
+	       ndisks, ndisks > 1 ? "s" : "", (unsigned long)res.cycles, (unsigned long)res.ops, (unsigned long)res.writes,
 	       (unsigned long)res.flushes, (unsigned long)res.checkpoints, (unsigned long)res.recreates, (unsigned long)res.batches, (unsigned long)res.records_replayed,
 	       (unsigned long)res.grains_rescanned, (unsigned long)res.recovery_ms_max,
 	       (unsigned long)res.reads_checked, (unsigned long)res.read_mismatch, (unsigned long)res.violations,
@@ -757,13 +1104,25 @@ test_pool_crash_torture(void)
 	CU_ASSERT_EQUAL(res.eio, 0);
 }
 
+static void
+test_pool_crash_torture(void)
+{
+	crash_torture(1, 0x5d5c0ffee);
+}
+
+static void
+test_pool_crash_torture_multidisk(void)
+{
+	crash_torture(3, 0x3d15c5);
+}
+
 /* The oracle must be able to fail: drives that tear 4 KB writes break the 3.5 assumption. */
 static void
 test_pool_crash_detects_tearing(void)
 {
 	struct crash_result res;
 
-	run_crash_cycles(300, 0x7ea5, SDS_CS_CRASH_TEAR_SECTORS, &res);
+	run_crash_cycles(1, 300, 0x7ea5, SDS_CS_CRASH_TEAR_SECTORS, &res);
 	printf("\n    tear mode: %lu violations + %lu CRC errors in %lu cycles (expected > 0) ",
 	       (unsigned long)res.violations, (unsigned long)res.eio, (unsigned long)res.cycles);
 	CU_ASSERT(res.violations + res.eio > 0);
@@ -785,7 +1144,9 @@ main(void)
 	CU_add_test(s, "pool: volumes, thin reads, reopen, delete", test_pool_basic);
 	CU_add_test(s, "pool: ENOSPC, CRC error on corruption", test_pool_enospc_and_crc);
 	CU_add_test(s, "pool: journal wrap, many checkpoints", test_pool_journal_wrap);
+	CU_add_test(s, "pool: multi-disk add, placement, tiers, member matching", test_pool_multidisk);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
+	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash oracle detects torn writes", test_pool_crash_detects_tearing);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

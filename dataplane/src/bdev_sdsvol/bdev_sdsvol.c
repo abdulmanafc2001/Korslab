@@ -1,9 +1,10 @@
 /*
- * SPDK bdev module "sds_vol" (see sds/bdev_sdsvol.h). Week 13: a thin volume served
- * over NVMe/TCP. One pool per process; the pool engine runs on one worker pthread.
+ * SPDK bdev module "sds_vol" (see sds/bdev_sdsvol.h). Thin volumes served over
+ * NVMe/TCP. One pool per process (one Tier 0 disk plus data disks); the pool engine
+ * runs on one worker pthread.
  *
  * Known limits of this first version (tracked for Phase 1 follow-up):
- *   - the pool device is a file or kernel block device accessed with pread/pwrite;
+ *   - pool disks are files or kernel block devices accessed with pread/pwrite;
  *     the asynchronous SPDK bdev_nvme path replaces it later;
  *   - one worker thread serialises all I/O of the pool.
  */
@@ -36,6 +37,8 @@ struct sv_work {
 	void *arg;               /* bdev_io or jsonrpc request */
 	char name[SDS_VOL_NAME_MAX + 1];
 	uint64_t size_bytes, vol_id;
+	uint8_t tier;
+	uint16_t disk_id;
 	TAILQ_ENTRY(sv_work) link;
 };
 
@@ -47,8 +50,10 @@ struct sv_vol {
 
 static struct {
 	bool open;
-	char *path;
-	struct sds_blkdev dev;
+	bool adding;                   /* an add_disk is in flight (devs[ndevs] is being added) */
+	char *paths[SDS_POOL_MAX_DISKS];  /* [0]: the path given to sds_pool_open */
+	struct sds_blkdev devs[SDS_POOL_MAX_DISKS];
+	uint32_t ndevs;
 	struct sds_pool *pool;
 	uint8_t uuid[16];
 	pthread_t thr;
@@ -357,7 +362,7 @@ sv_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 
 	spdk_json_write_named_object_begin(w, "sds_vol");
 	spdk_json_write_named_uint64(w, "vol_id", v->vol_id);
-	spdk_json_write_named_string(w, "pool", g.path);
+	spdk_json_write_named_string(w, "pool", g.paths[0]);
 	spdk_json_write_object_end(w);
 	return 0;
 }
@@ -404,6 +409,17 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks)
 }
 
 /* ---------------------------------------------------------------- module */
+static void
+close_devs(void)
+{
+	for (uint32_t i = 0; i < g.ndevs; i++) {
+		sds_blkdev_close_file(&g.devs[i]);
+		free(g.paths[i]);
+		g.paths[i] = NULL;
+	}
+	g.ndevs = 0;
+}
+
 static int
 sv_init(void)
 {
@@ -422,13 +438,12 @@ sv_fini(void)
 	pthread_mutex_unlock(&g.mu);
 	pthread_join(g.thr, NULL);
 	if (sds_pool_close(g.pool) == 0) {
-		SPDK_NOTICELOG("sds_vol: pool %s closed cleanly\n", g.path);
+		SPDK_NOTICELOG("sds_vol: pool %s closed cleanly\n", g.paths[0]);
 	} else {
 		SPDK_ERRLOG("sds_vol: final checkpoint failed; the journal will be replayed on next open\n");
 	}
-	sds_blkdev_close_file(&g.dev);
 	spdk_io_device_unregister(&g, NULL);
-	free(g.path);
+	close_devs();
 	g.open = false;
 }
 
@@ -439,7 +454,14 @@ sv_config_json(struct spdk_json_write_ctx *w)
 		spdk_json_write_object_begin(w);
 		spdk_json_write_named_string(w, "method", "sds_pool_open");
 		spdk_json_write_named_object_begin(w, "params");
-		spdk_json_write_named_string(w, "path", g.path);
+		spdk_json_write_named_string(w, "path", g.paths[0]);
+		if (g.ndevs > 1) {
+			spdk_json_write_named_array_begin(w, "data_paths");
+			for (uint32_t i = 1; i < g.ndevs; i++) {
+				spdk_json_write_string(w, g.paths[i]);
+			}
+			spdk_json_write_array_end(w);
+		}
 		spdk_json_write_named_uint32(w, "checkpoint_interval_ms", g.ckpt_interval_ms);
 		spdk_json_write_object_end(w);
 		spdk_json_write_object_end(w);
@@ -455,8 +477,10 @@ send_err(struct spdk_jsonrpc_request *req, int rc)
 }
 
 int
-bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms, struct spdk_jsonrpc_request *req)
+bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, bool create, uint32_t ckpt_interval_ms,
+		      struct spdk_jsonrpc_request *req)
 {
+	struct sds_blkdev *devs[SDS_POOL_MAX_DISKS];
 	struct sds_recovery_stats rs;
 	struct sds_pool_stats st;
 	struct sds_vol_info *vi = NULL;
@@ -466,23 +490,41 @@ bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms, 
 	if (g.open) {
 		return -EALREADY;
 	}
-	rc = sds_blkdev_open_file(&g.dev, path, 0, 0);
-	if (rc) {
-		return rc;
+	if (ndata >= SDS_POOL_MAX_DISKS || (create && ndata)) {
+		return -EINVAL; /* a new pool starts on its Tier 0 disk; add data disks with sds_pool_add_disk */
+	}
+	for (size_t i = 0; i <= ndata; i++) {
+		const char *pth = i == 0 ? path : data_paths[i - 1];
+
+		rc = sds_blkdev_open_file(&g.devs[i], pth, 0, 0);
+		if (rc) {
+			SPDK_ERRLOG("sds_vol: cannot open %s: %s\n", pth, spdk_strerror(-rc));
+			goto fail;
+		}
+		g.paths[i] = strdup(pth);
+		g.ndevs++;
+		devs[i] = &g.devs[i];
+		if (!g.paths[i]) {
+			rc = -ENOMEM;
+			goto fail;
+		}
 	}
 	if (create) {
-		rc = sds_pool_create(&g.dev);
+		rc = sds_pool_create(&g.devs[0]);
 		if (rc) {
 			goto fail;
 		}
 	}
 	/* Recovery runs here, synchronously: an admin step at node start, before export. */
-	rc = sds_pool_open(&g.dev, NULL, &g.pool, &rs);
+	rc = sds_pool_open(devs, g.ndevs, NULL, &g.pool, &rs);
 	if (rc) {
+		if (rc == -ENODEV) {
+			SPDK_ERRLOG("sds_vol: pool disk %u is missing (pass every member in data_paths)\n",
+				    rs.missing_disk_id);
+		}
 		goto fail;
 	}
 	sds_pool_get_uuid(g.pool, g.uuid);
-	g.path = strdup(path);
 	g.stop = false;
 	g.writes_since_ckpt = 0;
 	g.ckpt_interval_ms = ckpt_interval_ms ? ckpt_interval_ms : CKPT_INTERVAL_MS;
@@ -490,7 +532,6 @@ bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms, 
 	if (pthread_create(&g.thr, NULL, worker, NULL) != 0) {
 		spdk_io_device_unregister(&g, NULL);
 		sds_pool_close(g.pool);
-		free(g.path);
 		rc = -EAGAIN;
 		goto fail;
 	}
@@ -507,13 +548,19 @@ bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms, 
 	}
 	free(vi);
 	sds_pool_get_stats(g.pool, &st);
-	SPDK_NOTICELOG("sds_vol: pool %s open: generation %" PRIu64 ", %u volumes, recovery replayed %" PRIu64
+	SPDK_NOTICELOG("sds_vol: pool %s open: %u disk%s, generation %" PRIu64 ", %u volumes, recovery replayed %" PRIu64
 		       " journal records, rescanned %" PRIu64 " grains in %" PRIu64 " ms\n",
-		       path, st.generation, st.volumes, rs.journal_records, rs.grains_rescanned, rs.ms);
+		       path, st.disks, st.disks == 1 ? "" : "s", st.generation, st.volumes, rs.journal_records,
+		       rs.grains_rescanned, rs.ms);
+	if (rs.disks_ignored) {
+		SPDK_WARNLOG("sds_vol: %u device(s) are not pool members (an interrupted add?); not used\n",
+			     rs.disks_ignored);
+	}
 
 	w = spdk_jsonrpc_begin_result(req);
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_uint64(w, "generation", st.generation);
+	spdk_json_write_named_uint32(w, "disks", st.disks);
 	spdk_json_write_named_uint32(w, "volumes", st.volumes);
 	spdk_json_write_named_uint32(w, "extents_total", st.extents_total);
 	spdk_json_write_named_uint32(w, "extents_used", st.extents_used);
@@ -528,25 +575,56 @@ bdev_sdsvol_pool_open(const char *path, bool create, uint32_t ckpt_interval_ms, 
 	spdk_jsonrpc_end_result(req, w);
 	return 0;
 fail:
-	sds_blkdev_close_file(&g.dev);
+	close_devs();
 	return rc;
 }
 
 /* pool_info */
+static const char *const tier_names[] = { "nvme", "ssd", "hdd" };
+
+static const char *
+tier_str(uint8_t t)
+{
+	return t < 3 ? tier_names[t] : t == SDS_TIER_ANY ? "any" : "?";
+}
+
+/* Path of the device behind a pool member (members are in pool order, not open order). */
+static const char *
+dev_path(const struct sds_blkdev *dev)
+{
+	for (uint32_t i = 0; i < g.ndevs; i++) {
+		if (&g.devs[i] == dev) {
+			return g.paths[i];
+		}
+	}
+	return "?";
+}
+
+struct info_res {
+	struct sds_pool_stats st;
+	int ndisks;
+	struct sds_disk_info di[SDS_POOL_MAX_DISKS];
+};
+
 static void
 info_run(struct sv_work *w)
 {
-	sds_pool_get_stats(g.pool, (struct sds_pool_stats *)(w + 1));
+	struct info_res *ir = (struct info_res *)(w + 1);
+
+	sds_pool_get_stats(g.pool, &ir->st);
+	ir->ndisks = sds_pool_list_disks(g.pool, ir->di, SDS_POOL_MAX_DISKS);
 }
 
 static void
 info_done(struct sv_work *w)
 {
-	const struct sds_pool_stats *st = (const struct sds_pool_stats *)(w + 1);
+	const struct info_res *ir = (const struct info_res *)(w + 1);
+	const struct sds_pool_stats *st = &ir->st;
 	struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
 
 	spdk_json_write_object_begin(j);
-	spdk_json_write_named_string(j, "path", g.path);
+	spdk_json_write_named_string(j, "path", ir->ndisks > 0 ? dev_path(ir->di[0].dev) : g.paths[0]);
+	spdk_json_write_named_uint32(j, "ndisks", st->disks);
 	spdk_json_write_named_uint64(j, "generation", st->generation);
 	spdk_json_write_named_uint32(j, "volumes", st->volumes);
 	spdk_json_write_named_uint32(j, "slabs_total", st->slabs_total);
@@ -564,6 +642,25 @@ info_done(struct sv_work *w)
 	spdk_json_write_named_uint64(j, "writes", st->writes);
 	spdk_json_write_named_uint64(j, "flushes", st->flushes);
 	spdk_json_write_named_uint64(j, "crc_errors", st->crc_errors);
+	spdk_json_write_named_uint64(j, "tier_fallbacks", st->tier_fallbacks);
+	spdk_json_write_named_array_begin(j, "disks");
+	for (int i = 0; i < ir->ndisks && i < (int)SDS_POOL_MAX_DISKS; i++) {
+		const struct sds_disk_info *d = &ir->di[i];
+
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", d->disk_id);
+		spdk_json_write_named_string(j, "path", dev_path(d->dev));
+		spdk_json_write_named_string(j, "tier", tier_str(d->media_tier));
+		spdk_json_write_named_bool(j, "tier0", d->tier0);
+		spdk_json_write_named_string(j, "label", d->label);
+		spdk_json_write_named_uint32(j, "extents_total", d->extents_total);
+		spdk_json_write_named_uint32(j, "extents_used", d->extents_used);
+		spdk_json_write_named_uint64(j, "read_ios", d->read_ios);
+		spdk_json_write_named_uint64(j, "write_ios", d->write_ios);
+		spdk_json_write_named_uint64(j, "flushes", d->flushes);
+		spdk_json_write_object_end(j);
+	}
+	spdk_json_write_array_end(j);
 	spdk_json_write_object_end(j);
 	spdk_jsonrpc_end_result(w->arg, j);
 	free(w);
@@ -578,7 +675,7 @@ bdev_sdsvol_pool_info(struct spdk_jsonrpc_request *req)
 		send_err(req, -ENODEV);
 		return;
 	}
-	w = calloc(1, sizeof(*w) + sizeof(struct sds_pool_stats));
+	w = calloc(1, sizeof(*w) + sizeof(struct info_res));
 	if (!w) {
 		send_err(req, -ENOMEM);
 		return;
@@ -586,11 +683,98 @@ bdev_sdsvol_pool_info(struct spdk_jsonrpc_request *req)
 	submit(w, info_run, info_done, req);
 }
 
+int
+bdev_sdsvol_parse_tier(const char *s)
+{
+	if (!s || !strcmp(s, "any")) {
+		return SDS_TIER_ANY;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!strcmp(s, tier_names[i])) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/* pool_add_disk: open the file here, format + add on the worker (outside the batch) */
+static void
+add_run(struct sv_work *w)
+{
+	int rc = sds_pool_batch_end(g.pool);
+
+	w->rc = rc ? rc : sds_pool_add_disk(g.pool, &g.devs[g.ndevs], w->tier, w->name, &w->disk_id);
+	sds_pool_batch_begin(g.pool);
+}
+
+static void
+add_done(struct sv_work *w)
+{
+	if (w->rc) {
+		sds_blkdev_close_file(&g.devs[g.ndevs]);
+		free(g.paths[g.ndevs]);
+		g.paths[g.ndevs] = NULL;
+		send_err(w->arg, w->rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+
+		SPDK_NOTICELOG("sds_vol: added disk %u (%s, %s)\n", w->disk_id, g.paths[g.ndevs], tier_str(w->tier));
+		g.ndevs++;
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+	}
+	g.adding = false;
+	free(w);
+}
+
+void
+bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, struct spdk_jsonrpc_request *req)
+{
+	struct sv_work *w;
+	int rc;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	if (g.adding || g.ndevs == SDS_POOL_MAX_DISKS) {
+		send_err(req, g.adding ? -EBUSY : -E2BIG);
+		return;
+	}
+	for (uint32_t i = 0; i < g.ndevs; i++) {
+		if (strcmp(g.paths[i], path) == 0) {
+			send_err(req, -EBUSY);
+			return;
+		}
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	rc = sds_blkdev_open_file(&g.devs[g.ndevs], path, 0, 0);
+	if (!rc && !(g.paths[g.ndevs] = strdup(path))) {
+		sds_blkdev_close_file(&g.devs[g.ndevs]);
+		rc = -ENOMEM;
+	}
+	if (rc) {
+		send_err(req, rc);
+		free(w);
+		return;
+	}
+	g.adding = true;
+	w->tier = tier;
+	snprintf(w->name, sizeof(w->name), "%s", label ? label : "");
+	submit(w, add_run, add_done, req);
+}
+
 /* vol_create */
 static void
 create_run(struct sv_work *w)
 {
-	w->rc = sds_vol_create(g.pool, w->name, w->size_bytes, &w->vol_id);
+	w->rc = sds_vol_create_tier(g.pool, w->name, w->size_bytes, w->tier, &w->vol_id);
 }
 
 static void
@@ -615,7 +799,7 @@ create_done(struct sv_work *w)
 }
 
 void
-bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req)
+bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, struct spdk_jsonrpc_request *req)
 {
 	struct sv_work *w;
 
@@ -634,6 +818,7 @@ bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, struct spdk_jsonrp
 	}
 	snprintf(w->name, sizeof(w->name), "%s", name);
 	w->size_bytes = size_bytes;
+	w->tier = tier;
 	submit(w, create_run, create_done, req);
 }
 
@@ -729,6 +914,7 @@ list_done(struct sv_work *w)
 		spdk_json_write_named_uint64(j, "id", lr->vi[i].id);
 		spdk_json_write_named_uint64(j, "size_mb", lr->vi[i].size_blocks * SDS_BLOCK_SIZE >> 20);
 		spdk_json_write_named_uint64(j, "allocated_mb", lr->vi[i].mapped_extents * 4);
+		spdk_json_write_named_string(j, "tier", tier_str(lr->vi[i].tier));
 		spdk_json_write_object_end(j);
 	}
 	spdk_json_write_array_end(j);

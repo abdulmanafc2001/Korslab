@@ -1,10 +1,23 @@
 /*
- * Single-disk storage pool and thin volumes (spec Sections 3 and 4.1): the Phase 1
+ * Multi-disk storage pool and thin volumes (spec Sections 3, 4.1 and 11): the Phase 1
  * core engine.
  *
  * The engine is synchronous and has exactly one owner thread. It runs on any
  * struct sds_blkdev: the crash simulator in tests, a file or block device in the
  * daemon (see bdev_sdsvol, which gives it a dedicated thread).
+ *
+ * Disks: a pool starts on one Tier 0 disk (journal, checkpoints, and data slabs).
+ * sds_pool_add_disk formats further disks (NVMe, SSD or HDD) into the pool; each adds
+ * 4 MB extent slots. The checkpoint header carries the member table (disk uuid, id,
+ * tier, slot range), so adding a disk is one checkpoint: a crash before it leaves the
+ * old table and the half-added disk is ignored. Open takes the members in any order and
+ * fails with -ENODEV if one is missing (no degraded mode on a single node: Phase 2
+ * replication repairs from peers).
+ *
+ * Placement: each new extent goes to the disk with the largest free fraction among the
+ * volume's preferred tier (SDS_TIER_ANY: all disks), falling back to any disk when that
+ * tier is full. Equal disks therefore alternate, which spreads a volume's extents (and
+ * its I/O) over all of them.
  *
  * Crash consistency (spec 3.5, with the changes described in journal.h and below):
  *
@@ -37,13 +50,15 @@
 
 #include <stdint.h>
 
-#define SDS_CKPT_MAGIC      0x31545043534453ull /* "SDSCPT1" */
+#define SDS_CKPT_MAGIC      0x32545043534453ull /* "SDSCPT2": v2 adds the disk table */
 #define SDS_MAX_VOLUMES     1024u
 #define SDS_VOL_NAME_MAX    63u
 
 enum {
 	SDS_IO_FUA = 1u << 0,
 };
+
+#define SDS_TIER_ANY 0xffu   /* volume tier preference: no preference */
 
 struct sds_pool;
 
@@ -58,6 +73,9 @@ struct sds_recovery_stats {
 	int journal_stop_reason;
 	uint64_t grains_rescanned;
 	uint64_t ms;
+	uint32_t disks;            /* members opened */
+	uint32_t disks_ignored;    /* devices passed in that are not members (e.g. an add that crashed) */
+	uint16_t missing_disk_id;  /* with -ENODEV: the member that was not passed in */
 };
 
 struct sds_pool_stats {
@@ -69,6 +87,20 @@ struct sds_pool_stats {
 	uint64_t journal_records, journal_block_writes, journal_used_blocks, journal_ring_blocks;
 	uint64_t dirty_marks, grain_first_writes;
 	uint64_t reads, writes, flushes, crc_errors;
+	uint32_t disks;
+	uint64_t tier_fallbacks;   /* extents placed outside the volume's preferred tier */
+};
+
+struct sds_disk_info {
+	uint16_t disk_id;
+	uint8_t media_tier;        /* enum sds_media_tier */
+	uint8_t tier0;             /* holds the journal and checkpoints */
+	uint8_t disk_uuid[16];
+	char label[64];
+	uint32_t slabs_total, slabs_used;
+	uint32_t extents_total, extents_used;
+	uint64_t read_ios, write_ios, flushes;
+	const struct sds_blkdev *dev;   /* the device given to open / add_disk for this member */
 };
 
 struct sds_vol_info {
@@ -76,14 +108,32 @@ struct sds_vol_info {
 	char name[SDS_VOL_NAME_MAX + 1];
 	uint64_t size_blocks;
 	uint64_t mapped_extents;
+	uint8_t tier;              /* preferred media tier or SDS_TIER_ANY */
 };
 
 /* Initialise an empty pool on a formatted Tier 0 disk (writes checkpoint 1). */
 int sds_pool_create(struct sds_blkdev *dev);
 
-/* Mount, load the newest checkpoint, replay the journal, write a fresh checkpoint. */
-int sds_pool_open(struct sds_blkdev *dev, const struct sds_pool_opts *opts, struct sds_pool **out,
-		  struct sds_recovery_stats *rs);
+/*
+ * Mount every device, find the Tier 0 disk, load the newest checkpoint, match its member
+ * table to the devices (any order), replay the journal, write a fresh checkpoint.
+ * Errors: -ENOENT no pool, -ENODEV a member is missing (rs->missing_disk_id), -EINVAL
+ * devices from different pools or two Tier 0 disks with checkpoints, -EMEDIUMTYPE no
+ * Tier 0 disk, -EUCLEAN corrupt metadata.
+ */
+int sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_pool_opts *opts,
+		  struct sds_pool **out, struct sds_recovery_stats *rs);
+
+/*
+ * Format dev as a data disk of this pool (destroys its contents) and add it: writes a
+ * checkpoint. dev must stay valid while the pool is open. Not inside a batch.
+ * -EBUSY dev is already a member, -E2BIG member limit, -ENOSPC disk too small or the
+ * metadata area cannot hold the larger extent table.
+ */
+int sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+		      uint16_t *disk_id);
+/* Fills up to max entries (member order, Tier 0 first); returns the number of disks. */
+int sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max);
 
 /* Checkpoint (unless failed) and free. The device is not closed. */
 int sds_pool_close(struct sds_pool *p);
@@ -97,6 +147,8 @@ void sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16]);
 
 /* Volumes. size is rounded up to a whole number of 4 KB blocks. */
 int sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id);
+/* With a preferred media tier (enum sds_media_tier or SDS_TIER_ANY). */
+int sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id);
 int sds_vol_delete(struct sds_pool *p, uint64_t vol_id);
 int sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id);
 /* Fills up to max entries; returns the number of volumes. */
@@ -127,7 +179,10 @@ int sds_pool_batch_end(struct sds_pool *p);
 int sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nblocks);
 int sds_pool_sync_marks(struct sds_pool *p);
 
-/* Structural self-check (tests): maps reference valid extents, no extent mapped twice. */
+/*
+ * Structural self-check (tests): maps reference valid extents, no extent mapped twice,
+ * every extent's disk and HOME location match its slot.
+ */
 int sds_pool_check(struct sds_pool *p);
 
 #endif

@@ -1,9 +1,12 @@
 /*
  * Pool-level Extent Translation Table (spec Section 3.2).
  *
- * One 48-byte entry per 4 MB extent slot. In this single-disk build an extent's id is
- * its slot number + 1 (0 means "none"), and a slot's HOME location is fixed:
- * data_start + (id - 1) * 1024 blocks. Tiering (Phase 4) will change phys_ref, never id.
+ * One 48-byte entry per 4 MB extent slot. Every pool disk owns a contiguous range of
+ * slots, in the order the disks joined the pool (the Tier 0 disk first). An extent's id
+ * is its slot number + 1 (0 means "none"), and a slot's HOME location is fixed: the
+ * owning disk's data_start + (slot - disk base) * 1024 blocks. Adding a disk appends
+ * slots, so existing ids never change. Tiering (Phase 4) will change phys_ref/disk_id,
+ * never id.
  *
  * Freed extents are not reusable until the next checkpoint (deferred free). Otherwise a
  * crash could resurrect the freeing volume (its free record lost) while its blocks were
@@ -45,33 +48,52 @@ _Static_assert(sizeof(sds_ett_entry_t) == 48, "ETT entry is 48 bytes (spec 3.2)"
 
 #define SDS_ETT_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(sds_ett_entry_t)) /* 85 */
 
-struct sds_ett {
-	uint32_t n;                /* slots */
+/* One pool disk's slot range and free list. */
+struct sds_ett_disk {
+	uint32_t base, n;          /* slots [base, base + n) */
 	uint64_t data_start;
 	uint16_t disk_id;
 	uint8_t media_tier;
-	sds_ett_entry_t *e;        /* n entries */
 	uint32_t *free;            /* stack of free slots, lowest on top */
 	uint32_t nfree;
+	uint32_t nvalid;
+};
+
+struct sds_ett {
+	uint32_t n;                /* slots, all disks */
+	sds_ett_entry_t *e;        /* n entries */
+	uint32_t ndisks;
+	struct sds_ett_disk d[SDS_POOL_MAX_DISKS];
 	uint32_t *deferred;        /* freed this epoch, reusable after checkpoint */
 	uint32_t ndeferred;
 	uint32_t nvalid;
 };
 
-int sds_ett_init(struct sds_ett *t, uint32_t nslots, uint64_t data_start, uint16_t disk_id, uint8_t tier);
+/* Empty table; add disks with sds_ett_add_disk. */
+void sds_ett_init(struct sds_ett *t);
 void sds_ett_fini(struct sds_ett *t);
+
+/* Append a disk's slots. Returns its index (0..) or -E2BIG / -ENOMEM. */
+int sds_ett_add_disk(struct sds_ett *t, uint32_t nslots, uint64_t data_start, uint16_t disk_id, uint8_t tier);
+/* Undo the last sds_ett_add_disk (its slots must all be free). */
+void sds_ett_remove_last_disk(struct sds_ett *t);
+
+/* Index of the disk that owns a slot (slot < n). */
+uint32_t sds_ett_slot_disk(const struct sds_ett *t, uint32_t slot);
 
 static inline uint64_t
 sds_ett_home_lba(const struct sds_ett *t, uint64_t extent_id)
 {
-	return t->data_start + (extent_id - 1) * SDS_EXTENT_BLOCKS;
+	const struct sds_ett_disk *d = &t->d[sds_ett_slot_disk(t, (uint32_t)(extent_id - 1))];
+
+	return d->data_start + (extent_id - 1 - d->base) * SDS_EXTENT_BLOCKS;
 }
 
 /* Entry for a valid extent id, else NULL. */
 sds_ett_entry_t *sds_ett_get(struct sds_ett *t, uint64_t extent_id);
 
-/* Allocate a fresh HOME extent (refcount 1, no grains). -ENOSPC when full. */
-int sds_ett_alloc(struct sds_ett *t, uint64_t *extent_id);
+/* Allocate a fresh HOME extent on disk `disk` (refcount 1, no grains). -ENOSPC when full. */
+int sds_ett_alloc(struct sds_ett *t, uint32_t disk, uint64_t *extent_id);
 
 /* Mark a specific id allocated (journal replay). Idempotent. -EINVAL if out of range. */
 int sds_ett_set_alloc(struct sds_ett *t, uint64_t extent_id);
@@ -80,10 +102,14 @@ int sds_ett_set_alloc(struct sds_ett *t, uint64_t extent_id);
 int sds_ett_free(struct sds_ett *t, uint64_t extent_id);
 void sds_ett_release_deferred(struct sds_ett *t);
 
-/* Recompute free list and counters from the entries (after load and replay). */
+/* Recompute free lists and counters from the entries (after load and replay). */
 void sds_ett_rebuild_free(struct sds_ett *t);
 
-/* Slabs that hold at least one valid extent. */
+/* 1 if entry i is exactly what a HOME allocation of slot i produces (load-time check). */
+int sds_ett_entry_consistent(const struct sds_ett *t, uint32_t slot);
+
+/* Slabs that hold at least one valid extent (all disks, or one disk). */
 uint32_t sds_ett_slabs_used(const struct sds_ett *t);
+uint32_t sds_ett_disk_slabs_used(const struct sds_ett *t, uint32_t disk);
 
 #endif

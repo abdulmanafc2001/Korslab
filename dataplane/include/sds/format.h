@@ -32,6 +32,7 @@
 #define SDS_SLAB_BLOCKS       16384u               /* 64 MB */
 #define SDS_JOURNAL_RING_BLKS 65536u               /* 256 MB per reactor */
 #define SDS_BITS_PER_BLOCK    (SDS_BLOCK_SIZE * 8u)
+#define SDS_POOL_MAX_DISKS    32u                  /* members of one pool (Tier 0 disk included) */
 
 enum sds_media_tier { SDS_TIER_NVME = 0, SDS_TIER_SSD = 1, SDS_TIER_HDD = 2 };
 
