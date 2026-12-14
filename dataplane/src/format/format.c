@@ -51,7 +51,7 @@ sds_layout_compute(uint64_t disk_blocks, const struct sds_format_opts *o, struct
 	if (o->tier0) {
 		l->reactors = o->reactors ? o->reactors : 1;
 		l->journal_start = off;
-		l->journal_blocks = (uint64_t)l->reactors * SDS_JOURNAL_RING_BLKS;
+		l->journal_blocks = (uint64_t)l->reactors * (o->ring_blocks ? o->ring_blocks : SDS_JOURNAL_RING_BLKS);
 		off += l->journal_blocks;
 		l->meta_start = off;
 		l->meta_blocks = o->meta_blocks ? o->meta_blocks : sds_default_meta_blocks(disk_blocks);

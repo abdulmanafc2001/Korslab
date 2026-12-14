@@ -23,6 +23,12 @@ cs_write(void *ctx, uint64_t lba, uint32_t n, const void *buf)
 }
 
 static int
+cs_write_fua(void *ctx, uint64_t lba, uint32_t n, const void *buf)
+{
+	return sds_crashsim_write(ctx, lba, n, buf, SDS_CS_WRITE_FUA);
+}
+
+static int
 cs_flush(void *ctx)
 {
 	return sds_crashsim_flush(ctx);
@@ -36,6 +42,7 @@ sds_blkdev_from_crashsim(struct sds_blkdev *dev, struct sds_crashsim *cs)
 	dev->read = cs_read;
 	dev->write = cs_write;
 	dev->flush = cs_flush;
+	dev->write_fua = cs_write_fua;
 }
 
 /* ---------------------------------------------------------------- file / block device */
@@ -122,6 +129,7 @@ sds_blkdev_open_file(struct sds_blkdev *dev, const char *path, int create, uint6
 	dev->read = f_read;
 	dev->write = f_write;
 	dev->flush = f_flush;
+	dev->write_fua = NULL; /* pwrite + fdatasync */
 	return 0;
 err:
 	{

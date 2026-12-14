@@ -85,6 +85,7 @@ struct sds_format_opts {
 	int tier0;               /* reserve journal + metadata regions */
 	uint32_t reactors;       /* journal rings (Tier 0); 0 = 1 */
 	uint64_t meta_blocks;    /* Tier 0 metadata area; 0 = default */
+	uint64_t ring_blocks;    /* journal ring per reactor; 0 = SDS_JOURNAL_RING_BLKS (tests use less) */
 	const char *label;
 };
 

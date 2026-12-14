@@ -44,6 +44,13 @@ format_lib = static_library('sds_format',
   dependencies : [crashsim_dep])
 format_dep = declare_dependency(link_with : format_lib, dependencies : crashsim_dep)
 
+# ---------------------------------------------------------------- pool engine (Weeks 7-12)
+pool_lib = static_library('sds_pool',
+  'src/pool/journal.c', 'src/pool/ett.c', 'src/pool/bptree.c', 'src/pool/pool.c',
+  include_directories : sds_inc,
+  dependencies : [format_dep])
+pool_dep = declare_dependency(link_with : pool_lib, dependencies : format_dep)
+
 cunit = dependency('cunit')
 test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
   dependencies : [crashsim_dep, cunit],
@@ -54,6 +61,11 @@ test_format = executable('test_format', '../tests/unit/test_format.c',
   dependencies : [format_dep, cunit],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('format', test_format, timeout : 300)
+
+test_pool = executable('test_pool', '../tests/unit/test_pool.c',
+  dependencies : [pool_dep, cunit],
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+test('pool', test_pool, timeout : 1200)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),

@@ -16,7 +16,21 @@ struct sds_blkdev {
 	int (*read)(void *ctx, uint64_t lba, uint32_t nblocks, void *buf);
 	int (*write)(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf);
 	int (*flush)(void *ctx);
+	/* Optional: write that is durable on completion (NVMe FUA). NULL: write + flush. */
+	int (*write_fua)(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf);
 };
+
+static inline int
+sds_blkdev_write_fua(struct sds_blkdev *dev, uint64_t lba, uint32_t nblocks, const void *buf)
+{
+	int rc;
+
+	if (dev->write_fua) {
+		return dev->write_fua(dev->ctx, lba, nblocks, buf);
+	}
+	rc = dev->write(dev->ctx, lba, nblocks, buf);
+	return rc ? rc : dev->flush(dev->ctx);
+}
 
 /* Crash-simulator backed device (tests). */
 struct sds_crashsim;
