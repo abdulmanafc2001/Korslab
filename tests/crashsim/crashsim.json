@@ -1,0 +1,10 @@
+{
+  "subsystems": [
+    {
+      "subsystem": "bdev",
+      "config": [
+        { "method": "bdev_crashsim_create", "params": { "name": "Crash0", "num_blocks": 256 } }
+      ]
+    }
+  ]
+}

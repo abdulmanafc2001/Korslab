@@ -43,3 +43,30 @@ test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
   dependencies : [crashsim_dep, cunit],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('crashsim', test_crashsim, timeout : 300)
+
+# ---------------------------------------------------------------- crashsim SPDK bdev module
+spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
+  dependency('spdk_json'), dependency('spdk_thread'), dependency('spdk_util'), dependency('spdk_log')]
+
+bdev_crashsim_lib = static_library('sds_bdev_crashsim',
+  'src/bdev_crashsim/bdev_crashsim.c', 'src/bdev_crashsim/bdev_crashsim_rpc.c',
+  include_directories : sds_inc,
+  dependencies : [crashsim_dep, spdk_bdev_deps])
+# link_whole: the module registers itself from constructors, nothing references it by name
+bdev_crashsim_dep = declare_dependency(link_whole : bdev_crashsim_lib,
+  dependencies : [crashsim_dep, spdk_bdev_deps])
+
+crashsim_stress = executable('sds_crashsim_stress', '../tests/crashsim/sds_crashsim_stress.c',
+  dependencies : bdev_crashsim_dep,
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+
+crashsim_json = meson.project_source_root() / '../tests/crashsim/crashsim.json'
+test('crashsim-spdk', crashsim_stress, timeout : 600, is_parallel : false,
+  args : ['--no-huge', '-s', '512', '--json', crashsim_json, '--cycles', '2000'])
+test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_parallel : false,
+  args : ['--no-huge', '-s', '512', '--json', crashsim_json, '--cycles', '200', '--tear'])
+
+# ---------------------------------------------------------------- node daemon
+executable('sds_dataplane', 'app/sds_dataplane.c',
+  dependencies : bdev_crashsim_dep,
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
