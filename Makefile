@@ -10,7 +10,7 @@ ENV       := PATH=$(ROOT)/.tools/bin:$$PATH \
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests --disable-examples \
                   --without-fio --without-crypto
 
-.PHONY: all spdk dataplane smoke clean distclean
+.PHONY: all spdk dataplane smoke test clean distclean
 all: dataplane
 
 $(SPDK_DIR)/mk/config.mk: $(SPDK_DIR)/configure
@@ -27,6 +27,9 @@ dataplane: $(BUILD_DIR)/build.ninja
 
 smoke: dataplane
 	$(BUILD_DIR)/sds_smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
+
+test: dataplane
+	$(ENV) meson test -C $(BUILD_DIR) --print-errorlogs
 
 clean:
 	rm -rf $(BUILD_DIR)

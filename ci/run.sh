@@ -8,4 +8,5 @@ echo "== setup";     scripts/setup-dev.sh
 echo "== spdk";      make spdk  > build-spdk.log 2>&1 || { tail -50 build-spdk.log; exit 1; }
 echo "== dataplane"; make dataplane
 echo "== smoke";     make smoke
+echo "== unit";      make test
 echo "CI PASSED"
