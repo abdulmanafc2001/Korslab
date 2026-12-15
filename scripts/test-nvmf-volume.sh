@@ -14,6 +14,7 @@
 #   8. read the snapshot back: identical to the filesystem image, fsck it, compare every
 #      file's checksum; the volume holds the new 64 MiB followed by the old data
 #   9. clone the snapshot, write into the clone; the snapshot is unchanged and refuses writes
+#  9b. restore vol1 from snap1 over the overwrite; vol1 == the filesystem again
 #  10. delete clone1 and snap1, then a quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
 #
 # No root, no kernel NVMe/TCP driver and no hugepages needed (WSL2 friendly).
@@ -215,6 +216,17 @@ else
 fi
 dd_nvmf dd-read.log --ib Nvme0n2 --of snap-readback.img --count 256 || { tail -20 dd-read.log; exit 1; }
 cmp -s fs.img snap-readback.img && echo "snap1: still identical" || { echo "snap1: CHANGED"; exit 1; }
+vols
+
+step "9b. restore vol1 from snap1 (undo the 64 MiB overwrite); a snapshot cannot be the target"
+if "${RPC[@]}" sds_vol_restore '{"volume":"snap1","snapshot":"vol1"}' >/dev/null 2>&1; then
+  echo "restore into a snapshot accepted: WRONG"; exit 1
+fi
+"${RPC[@]}" sds_vol_restore '{"volume":"vol1","snapshot":"snap1"}' >/dev/null
+dd_nvmf dd-restore.log --ib Nvme0n1 --of restore-readback.img --count 256 || { tail -20 dd-restore.log; exit 1; }
+cmp -s fs.img restore-readback.img && echo "vol1: identical to snap1 again (the overwrite is gone)" \
+  || { echo "vol1 after restore: DIFFERENT"; exit 1; }
+cmp -s fs.img snap-readback.img && echo "snap1: unchanged" || { echo "snap1: CHANGED"; exit 1; }
 vols
 
 step "10. delete clone1 and snap1, then bdevperf over NVMe/TCP (4 KB, QD 32, 5 s each)"

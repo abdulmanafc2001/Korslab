@@ -37,7 +37,8 @@ struct sv_work {
 	void *arg;               /* bdev_io or jsonrpc request */
 	char name[SDS_VOL_NAME_MAX + 1];
 	uint64_t size_bytes, vol_id;
-	uint64_t src_id;         /* snapshot / clone source */
+	uint64_t src_id;         /* snapshot / clone / restore source */
+	char src_name[SDS_VOL_NAME_MAX + 1];
 	bool snap;
 	uint8_t tier;
 	uint16_t disk_id;
@@ -924,6 +925,61 @@ void
 bdev_sdsvol_vol_clone(const char *snapshot, const char *name, struct spdk_jsonrpc_request *req)
 {
 	snap_or_clone(snapshot, name, false, req);
+}
+
+/*
+ * vol_restore: roll a volume back to a snapshot, in queue order on the worker like a
+ * snapshot. The bdev stays registered; hosts should stop I/O and drop their caches
+ * (unmount, disconnect) first, as the data under them changes at once.
+ */
+static void
+restore_run(struct sv_work *w)
+{
+	w->rc = sds_vol_restore(g.pool, w->vol_id, w->src_id);
+}
+
+static void
+restore_done(struct sv_work *w)
+{
+	if (w->rc) {
+		send_err(w->arg, w->rc);
+	} else {
+		spdk_jsonrpc_send_bool_response(w->arg, true);
+		SPDK_NOTICELOG("sds_vol: restored %s from snapshot %s\n", w->name, w->src_name);
+	}
+	free(w);
+}
+
+void
+bdev_sdsvol_vol_restore(const char *volume, const char *snapshot, struct spdk_jsonrpc_request *req)
+{
+	struct sv_vol *v, *s;
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	v = volume ? vol_by_name(volume) : NULL;
+	s = snapshot ? vol_by_name(snapshot) : NULL;
+	if (!v || !s) {
+		send_err(req, -ENOENT);
+		return;
+	}
+	if (v->snap || !s->snap || v->bdev.blockcnt != s->bdev.blockcnt) {
+		send_err(req, -EINVAL); /* a volume or clone, from a snapshot of the same size */
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	snprintf(w->name, sizeof(w->name), "%s", volume);
+	snprintf(w->src_name, sizeof(w->src_name), "%s", snapshot);
+	w->vol_id = v->vol_id;
+	w->src_id = s->vol_id;
+	submit(w, restore_run, restore_done, req);
 }
 
 /* vol_delete: unregister the bdev (consumers detach), then delete the volume */

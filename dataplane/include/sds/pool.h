@@ -107,6 +107,7 @@ struct sds_pool_stats {
 	uint64_t cow_extents;      /* child extents allocated by copy-on-write */
 	uint64_t cow_grain_copies; /* partial first writes that merged a parent's grain */
 	uint64_t flattens, flatten_grains;
+	uint64_t restores;             /* sds_vol_restore calls that succeeded */
 };
 
 struct sds_disk_info {
@@ -180,6 +181,14 @@ int sds_vol_delete(struct sds_pool *p, uint64_t vol_id);
 int sds_vol_snapshot(struct sds_pool *p, uint64_t vol_id, const char *name, uint64_t *snap_id);
 /* Writable volume that starts as a copy of a snapshot (-EINVAL if src is not one). */
 int sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *clone_id);
+/*
+ * Roll volume vol_id back to snapshot snap_id (any snapshot of the same size, e.g. one of
+ * the volume itself or of its origin). Durable on return (checkpoint). The snapshot and
+ * every other volume are unchanged; data only the volume held is freed. -EINVAL if vol_id
+ * is a snapshot, snap_id is not one, or the sizes differ. The caller stops I/O to the
+ * volume first: its contents change at once, under any cache a host may hold.
+ */
+int sds_vol_restore(struct sds_pool *p, uint64_t vol_id, uint64_t snap_id);
 int sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id);
 /* Fills up to max entries; returns the number of volumes. */
 int sds_vol_list(struct sds_pool *p, struct sds_vol_info *out, int max);

@@ -21,7 +21,7 @@ make fio spdk            # build fio + SPDK once (~10-15 min); portable x86-64-v
 make                     # build data plane (C) and control plane (Go)
 make smoke               # SPDK smoke test (no hugepages needed)
 make test                # unit tests, 10,000-cycle crash tests, Go tests (incl. real etcd)
-make e2e                 # thin volume + snapshot + clone on a 2-disk pool over NVMe/TCP survive kill -9 (ext4 image, every file checked)
+make e2e                 # thin volume + snapshot + clone + restore on a 2-disk pool over NVMe/TCP survive kill -9 (ext4 image, every file checked)
 make bench               # standard benchmark profiles -> build/bench/*.json
 ```
 Requires Go 1.26+ for the control plane.
@@ -29,13 +29,13 @@ Requires Go 1.26+ for the control plane.
 ## Tools
 | Command | What |
 |---|---|
-| `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier}`, `sds_vol_create {name, size_mb, tier?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
+| `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier}`, `sds_vol_create {name, size_mb, tier?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_restore {volume, snapshot}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
 | `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
 | `build/sds_disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
 | `build/sds_disk pool-create <dev>` | create an empty pool on a `--tier0` disk |
 | `build/sds_disk pool-info <dev> [dev...]` | open a pool from all its disks, any order (runs recovery); list disks and volumes |
 | `build/sds_disk pool-add-disk <pool devs...> --add <dev> --tier nvme\|ssd\|hdd` | format a disk as a data disk of the pool (NVMe, SSD or HDD) and add it |
-| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD pool over NVMe/TCP: ext4 image written, snapshot taken and the volume overwritten, target killed, journal replayed, volume + snapshot verified file by file, clone written, snapshot writes refused, clone and snapshot deleted. `SDS_HUGE=1` uses real hugepages (servers, k8s pods) |
+| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD pool over NVMe/TCP: ext4 image written, snapshot taken and the volume overwritten, target killed, journal replayed, volume + snapshot verified file by file, clone written, snapshot writes refused, volume restored from the snapshot, clone and snapshot deleted. `SDS_HUGE=1` uses real hugepages (servers, k8s pods) |
 | `build/sds_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
 | `build/sds-agent` | node agent: registers the node in etcd, keeps a liveness lease |
 | `build/sds-ctl node list` | cluster membership and liveness |

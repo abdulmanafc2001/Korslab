@@ -204,6 +204,26 @@ rpc_sds_vol_clone(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 }
 SPDK_RPC_REGISTER("sds_vol_clone", rpc_sds_vol_clone, SPDK_RPC_RUNTIME)
 
+static const struct spdk_json_object_decoder rpc_restore_dec[] = {
+	{"volume", offsetof(struct rpc_snap, name), spdk_json_decode_string, false},
+	{"snapshot", offsetof(struct rpc_snap, src), spdk_json_decode_string, false},
+};
+
+static void
+rpc_sds_vol_restore(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_snap r = {};
+
+	if (spdk_json_decode_object(params, rpc_restore_dec, SPDK_COUNTOF(rpc_restore_dec), &r)) {
+		invalid(req);
+	} else {
+		bdev_sdsvol_vol_restore(r.name, r.src, req);
+	}
+	free(r.src);
+	free(r.name);
+}
+SPDK_RPC_REGISTER("sds_vol_restore", rpc_sds_vol_restore, SPDK_RPC_RUNTIME)
+
 static void
 rpc_sds_vol_list(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {

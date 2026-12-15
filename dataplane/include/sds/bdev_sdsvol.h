@@ -18,6 +18,8 @@
  *   sds_vol_snapshot {volume, name}     read-only point-in-time copy -> bdev <name>
  *                                       (writes not supported); shares data, costs no space
  *   sds_vol_clone   {snapshot, name}    writable volume starting as a copy of a snapshot
+ *   sds_vol_restore {volume, snapshot}  roll a volume (or clone) back to a snapshot of the
+ *                                       same size; durable on return; stop host I/O first
  *   sds_vol_delete  {name}              unregister the bdev, delete the volume or snapshot
  *                                       (the others that share its data are unaffected)
  *   sds_vol_list    {}                  with snapshot, origin, shared_mb
@@ -41,6 +43,7 @@ int bdev_sdsvol_parse_tier(const char *s);
 void bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_snapshot(const char *volume, const char *name, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_clone(const char *snapshot, const char *name, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_vol_restore(const char *volume, const char *snapshot, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_list(struct spdk_jsonrpc_request *req);
 
 #endif

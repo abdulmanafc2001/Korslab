@@ -1554,6 +1554,56 @@ sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *
 	return src->snap ? vol_copy(p, src, name, 0, clone_id) : -EINVAL;
 }
 
+/*
+ * Roll a volume back to a snapshot: the volume's map becomes a copy of the snapshot's
+ * (refcount++ on each), then its old extents lose this volume's reference (freed if no
+ * one else holds them), then a checkpoint. References are taken before they are dropped,
+ * so data the two share is never freed. Writes after this re-run pass 1 on the new map,
+ * so a batch's earlier prepare is harmless; the checkpoint drops its stale marks and OWNs.
+ */
+int
+sds_vol_restore(struct sds_pool *p, uint64_t vol_id, uint64_t snap_id)
+{
+	struct vol *v = vol_get(p, vol_id), *s = vol_get(p, snap_id);
+	struct sds_bptree nm, old;
+	struct copy_ctx cc = { .p = p, .dst = &nm };
+	int rc;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (!v || !s) {
+		return -ENOENT;
+	}
+	if (v->snap || !s->snap || v->size_blocks != s->size_blocks) {
+		return -EINVAL;
+	}
+	rc = sds_bpt_init(&nm);
+	if (rc) {
+		return rc;
+	}
+	rc = sds_bpt_walk(&s->map, copy_ref, &cc);
+	if (rc) {
+		sds_bpt_walk(&nm, drop_ref, &cc);
+		sds_bpt_destroy(&nm);
+		return rc;
+	}
+	old = v->map;
+	v->map = nm;
+	rc = sds_bpt_walk(&old, unref_extent, p);
+	sds_bpt_destroy(&old);
+	if (!rc) {
+		rc = sds_pool_checkpoint(p);
+	}
+	if (rc) {
+		/* Memory no longer matches disk + journal: stop rather than journal on top. */
+		p->failed = 1;
+		return rc;
+	}
+	p->st.restores++;
+	return 0;
+}
+
 int
 sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id)
 {
