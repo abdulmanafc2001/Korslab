@@ -120,9 +120,10 @@ TAILQ_HEAD(sv_work_list, sv_work);
 
 /*
  * Group commit (sds/pool.h): DIRTY marks of every queued write are journaled and
- * flushed once, then requests run in order, then one flush covers all first writes to
- * grains and their OWN records are journaled. With 32 writes queued this turns up to
- * 64 device flushes into 2.
+ * flushed once (none for grains already dirty or carried by the last checkpoint), then
+ * requests run in order. First writes to grains are flushed, and their OWN records
+ * journaled, at the next FLUSH command or checkpoint, not at the end of every batch: the
+ * bdev reports a volatile write cache, so only FLUSH promises durability.
  */
 static void
 run_batch(void *list)
@@ -161,6 +162,20 @@ run_batch(void *list)
 	}
 }
 
+/* Periodic checkpoint (spec 3.5: every 5 s), only after writes. Worker thread, no lock. */
+static void
+periodic_checkpoint(uint64_t *last_ckpt)
+{
+	if (!g.writes_since_ckpt || now_ms() - *last_ckpt < g.ckpt_interval_ms) {
+		return;
+	}
+	if (sds_pool_checkpoint(g.pool) != 0) {
+		SPDK_ERRLOG("sds_vol: periodic checkpoint failed\n");
+	}
+	g.writes_since_ckpt = 0;
+	*last_ckpt = now_ms();
+}
+
 static void *
 worker(void *arg)
 {
@@ -178,14 +193,9 @@ worker(void *arg)
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_sec += 1;
 			pthread_cond_timedwait(&g.cv, &g.mu, &ts);
-			if (TAILQ_EMPTY(&g.q) && g.writes_since_ckpt && now_ms() - last_ckpt >= g.ckpt_interval_ms) {
-				/* Periodic checkpoint (spec 3.5: every 5 s), only after writes. */
+			if (TAILQ_EMPTY(&g.q)) {
 				pthread_mutex_unlock(&g.mu);
-				if (sds_pool_checkpoint(g.pool) != 0) {
-					SPDK_ERRLOG("sds_vol: periodic checkpoint failed\n");
-				}
-				g.writes_since_ckpt = 0;
-				last_ckpt = now_ms();
+				periodic_checkpoint(&last_ckpt);
 				pthread_mutex_lock(&g.mu);
 			}
 		}
@@ -199,6 +209,8 @@ worker(void *arg)
 			TAILQ_REMOVE(&batch, w, link);
 			spdk_thread_send_msg(w->thread, done_msg, w);
 		}
+		/* Under constant load too: the timer bounds recovery work (journal, dirty grains). */
+		periodic_checkpoint(&last_ckpt);
 		pthread_mutex_lock(&g.mu);
 	}
 	pthread_mutex_unlock(&g.mu);

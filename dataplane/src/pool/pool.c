@@ -48,7 +48,9 @@ typedef struct __attribute__((packed)) {
 	uint32_t pad;
 	uint32_t ndisks;
 	disk_rec_t disks[SDS_POOL_MAX_DISKS];
-	uint8_t  reserved[SDS_BLOCK_SIZE - 92 - SDS_POOL_MAX_DISKS * sizeof(disk_rec_t) - 4];
+	uint32_t carry_entries;  /* carried dirty grains: carry_rec_t at the end of the image */
+	uint32_t carry_blocks;
+	uint8_t  reserved[SDS_BLOCK_SIZE - 92 - SDS_POOL_MAX_DISKS * sizeof(disk_rec_t) - 8 - 4];
 	uint32_t crc32c;
 } ckpt_hdr_t;
 _Static_assert(sizeof(ckpt_hdr_t) == SDS_BLOCK_SIZE, "checkpoint header is 4 KB");
@@ -68,9 +70,23 @@ typedef struct __attribute__((packed)) {
 } vol_rec_t;
 _Static_assert(sizeof(vol_rec_t) == 128, "volume record is 128 bytes");
 #define VOLS_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(vol_rec_t))
+
+/*
+ * Carried dirty grains: grains written in place during the epoch a checkpoint closes
+ * may be overwritten in the next epoch without a new DIRTY record. Recovery rescans them.
+ */
+typedef struct __attribute__((packed)) {
+	uint32_t slot;           /* ETT slot (extent_id - 1) */
+	uint32_t pad;
+	uint64_t grains;
+} carry_rec_t;
+_Static_assert(sizeof(carry_rec_t) == 16, "carry record is 16 bytes");
+#define CARRY_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(carry_rec_t))
 #define VOL_SNAPSHOT 1u
 #define VOL_THICK    2u
 #define FLATTEN_OWNED (SDS_GRAINS_PER_EXT * 3 / 4)  /* flatten a child once it owns 75% */
+#define CARRY_MAX_DEFAULT 16384u /* 1 GiB of grains: bounds the recovery rescan */
+#define PEND_MAX 4096u  /* first-written grains (256 MiB) that may wait for the next flush */
 
 /* ---------------------------------------------------------------- in-memory state */
 struct vol {
@@ -99,7 +115,13 @@ struct sds_pool {
 	struct pdisk d[SDS_POOL_MAX_DISKS]; /* member order = ETT disk order; d[0] is Tier 0 */
 	uint32_t ndisks;
 	struct sds_ett ett;
-	uint64_t *dirty;          /* per ETT slot: grains marked DIRTY/OWN this epoch */
+	/*
+	 * Per ETT slot. dirty: grains that may be written in place without a DIRTY record
+	 * (journaled DIRTY/OWN this epoch, or carried by the checkpoint). touched: grains
+	 * written this epoch; the next checkpoint carries them.
+	 */
+	uint64_t *dirty;
+	uint64_t *touched;
 	struct sds_journal j;
 	struct vol vols[SDS_MAX_VOLUMES];
 	uint32_t nvols;
@@ -108,6 +130,7 @@ struct sds_pool {
 	uint32_t cur_slot;
 	uint64_t area_blocks;
 	uint64_t ckpt_thresh;
+	uint32_t carry_max;       /* grains a checkpoint may carry */
 	uint8_t *grain;           /* 64 KB scratch */
 	struct { uint64_t extent_id; uint16_t grain; } *pend; /* first writes awaiting OWN */
 	uint32_t npend, cappend;
@@ -397,7 +420,14 @@ attach_disk(struct sds_pool *p, struct sds_blkdev *dev, const sds_superblock_t *
 		goto nomem;
 	}
 	p->dirty = dirty;
+	dirty = realloc(p->touched, (size_t)p->ett.n * sizeof(uint64_t));
+	if (!dirty) {
+		sds_ett_remove_last_disk(&p->ett);
+		goto nomem;
+	}
+	p->touched = dirty;
 	memset(&p->dirty[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
+	memset(&p->touched[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
 	p->ndisks++;
 	return 0;
 nomem:
@@ -464,6 +494,7 @@ unref(struct sds_pool *p, uint64_t id)
 		}
 		parent = e->parent_extent_id;
 		p->dirty[id - 1] = 0;
+		p->touched[id - 1] = 0;
 		sds_ett_free(&p->ett, id);
 		id = parent;
 	}
@@ -647,6 +678,58 @@ image_blocks(struct sds_pool *p, uint64_t ett_n)
 	return div_up(ett_n, SDS_ETT_PER_BLOCK) + div_up(p->nvols, VOLS_PER_BLOCK) + tree_pages;
 }
 
+/* Grains of slot i the next checkpoint carries: written this epoch, still owned. */
+static uint64_t
+carry_bits(struct sds_pool *p, uint32_t i)
+{
+	const sds_ett_entry_t *e = &p->ett.e[i];
+
+	return (e->flags & SDS_ETT_VALID) ? p->touched[i] & e->owned_grains : 0;
+}
+
+/*
+ * Keep in touched only what the next checkpoint will carry: owned grains of live
+ * extents, at most carry_max of them (in slot order). Dropping grains is always safe:
+ * they just need a DIRTY record again before their next overwrite.
+ */
+static void
+select_carry(struct sds_pool *p)
+{
+	uint64_t budget = p->carry_max;
+
+	for (uint32_t i = 0; i < p->ett.n; i++) {
+		uint64_t m = carry_bits(p, i);
+		uint32_t c = (uint32_t)__builtin_popcountll(m);
+
+		if (c > budget) {
+			/* Keep the lowest `budget` grains of this slot. */
+			uint64_t keep = 0;
+
+			for (uint64_t left = budget; left && m; left--) {
+				uint64_t low = m & -m;
+
+				keep |= low;
+				m &= ~low;
+			}
+			m = keep;
+			c = (uint32_t)budget;
+		}
+		p->touched[i] = m;
+		budget -= c;
+	}
+}
+
+static uint32_t
+carry_count(struct sds_pool *p)
+{
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < p->ett.n; i++) {
+		n += carry_bits(p, i) != 0;
+	}
+	return n;
+}
+
 static int
 write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstart)
 {
@@ -660,7 +743,11 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 	uint32_t vi = 0;
 	int rc;
 
-	img_blocks = image_blocks(p, p->ett.n);
+	uint32_t ncarry = carry_count(p), ci = 0;
+	uint64_t carry_blocks = div_up(ncarry, CARRY_PER_BLOCK);
+	carry_rec_t *cr;
+
+	img_blocks = image_blocks(p, p->ett.n) + carry_blocks;
 	if (img_blocks > p->area_blocks) {
 		return -ENOSPC; /* metadata area too small for this pool */
 	}
@@ -705,6 +792,16 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		page += vr[vi].npages;
 		vi++;
 	}
+	cr = (carry_rec_t *)(img + (ett_blocks + vol_blocks + page) * SDS_BLOCK_SIZE);
+	for (uint32_t i = 0; i < p->ett.n; i++) {
+		uint64_t m = carry_bits(p, i);
+
+		if (m) {
+			cr[ci].slot = i;
+			cr[ci].grains = m;
+			ci++;
+		}
+	}
 
 	/* Image on every metadata member and flushed there before any header names it. */
 	rc = meta_write(p, area_lba(&t0->l, p->area_blocks, slot) - t0->l.meta_start, (uint32_t)img_blocks, img);
@@ -727,6 +824,8 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 	h->tree_pages = (uint32_t)page;
 	h->next_vol_id = p->next_vol_id;
 	h->image_blocks = img_blocks;
+	h->carry_entries = ncarry;
+	h->carry_blocks = (uint32_t)carry_blocks;
 	h->image_crc = sds_crc32c(img, img_blocks * SDS_BLOCK_SIZE);
 	h->ndisks = p->ndisks;
 	for (uint32_t i = 0; i < p->ndisks; i++) {
@@ -767,6 +866,7 @@ sds_pool_checkpoint(struct sds_pool *p)
 	if (p->failed) {
 		return -EIO;
 	}
+	select_carry(p);
 	/* 1. Everything acknowledged so far, data (all disks) and journal, becomes durable. */
 	rc = sds_journal_commit(&p->j);
 	for (uint32_t i = 0; i < p->ndisks && !rc; i++) {
@@ -796,7 +896,11 @@ sds_pool_checkpoint(struct sds_pool *p)
 	p->npend = 0;          /* the image records those grains as owned */
 	p->marks_unsynced = 0; /* step 1 flushed them */
 	sds_journal_reset(&p->j, p->generation, jstart);
-	memset(p->dirty, 0, (size_t)p->ett.n * sizeof(uint64_t));
+	/* The new epoch may overwrite what the image carried without journaling again. */
+	for (uint32_t i = 0; i < p->ett.n; i++) {
+		p->dirty[i] = carry_bits(p, i);
+	}
+	memset(p->touched, 0, (size_t)p->ett.n * sizeof(uint64_t));
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		memset(p->d[i].bir_dirty, 0, div_up(p->d[i].l.bir_blocks, 8));
 	}
@@ -860,6 +964,7 @@ pool_alloc(struct sds_blkdev *dev, const sds_superblock_t *sb, struct sds_pool *
 		return rc;
 	}
 	p->ckpt_thresh = ring_blocks / 2;
+	p->carry_max = CARRY_MAX_DEFAULT;
 	*out = p;
 	return 0;
 }
@@ -944,7 +1049,8 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 	if (sds_crc32c(img, h->image_blocks * SDS_BLOCK_SIZE) != h->image_crc ||
 	    h->ett_slots != p->ett.n || h->ett_blocks != div_up(p->ett.n, SDS_ETT_PER_BLOCK) ||
 	    h->nvols > SDS_MAX_VOLUMES || h->vol_blocks != div_up(h->nvols, VOLS_PER_BLOCK) ||
-	    (uint64_t)h->ett_blocks + h->vol_blocks + h->tree_pages != h->image_blocks) {
+	    h->carry_entries > p->ett.n || h->carry_blocks != div_up(h->carry_entries, CARRY_PER_BLOCK) ||
+	    (uint64_t)h->ett_blocks + h->vol_blocks + h->tree_pages + h->carry_blocks != h->image_blocks) {
 		goto out;
 	}
 	for (uint64_t b = 0; b < h->ett_blocks; b++) {
@@ -996,6 +1102,24 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 		goto out;
 	}
 	rc = -EUCLEAN;
+	memset(p->dirty, 0, (size_t)p->ett.n * sizeof(uint64_t));
+	{
+		const carry_rec_t *cr = (const carry_rec_t *)(img + ((uint64_t)h->ett_blocks + h->vol_blocks +
+								       h->tree_pages) * SDS_BLOCK_SIZE);
+
+		for (uint32_t i = 0; i < h->carry_entries; i++) {
+			const sds_ett_entry_t *e;
+
+			if (cr[i].slot >= p->ett.n) {
+				goto out;
+			}
+			e = &p->ett.e[cr[i].slot];
+			if (!(e->flags & SDS_ETT_VALID) || (cr[i].grains & ~e->owned_grains) || !cr[i].grains) {
+				goto out;
+			}
+			p->dirty[cr[i].slot] = cr[i].grains;
+		}
+	}
 	p->next_vol_id = h->next_vol_id;
 	p->generation = h->generation;
 	p->cur_slot = h->slot;
@@ -1331,6 +1455,9 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	if (opts && opts->ckpt_journal_blocks) {
 		p->ckpt_thresh = opts->ckpt_journal_blocks;
 	}
+	if (opts && opts->carry_max_grains) {
+		p->carry_max = opts->carry_max_grains;
+	}
 	rs->checkpoint_generation = p->generation;
 	rs->disks = p->ndisks;
 	rs->disks_ignored = ndevs - p->ndisks;
@@ -1401,6 +1528,7 @@ sds_pool_abandon(struct sds_pool *p)
 		free(p->d[i].bir_dirty);
 	}
 	free(p->dirty);
+	free(p->touched);
 	free(p->grain);
 	free(p->pend);
 	free(p);
@@ -2209,6 +2337,7 @@ own_grain_from_chain(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, int *co
 	}
 	e->owned_grains |= 1ull << g;
 	p->dirty[e->extent_id - 1] |= 1ull << g;
+	p->touched[e->extent_id - 1] |= 1ull << g;
 	*copied = 1;
 	return 0;
 }
@@ -2442,7 +2571,10 @@ int
 sds_pool_batch_end(struct sds_pool *p)
 {
 	p->batch = 0;
-	return p->failed ? -EIO : finalize_owned(p);
+	if (p->failed) {
+		return -EIO;
+	}
+	return p->npend >= PEND_MAX ? finalize_owned(p) : 0;
 }
 
 /* Pass 1 of a write: allocate extents, journal DIRTY marks (not yet synced). */
@@ -2592,6 +2724,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			e->owned_grains |= bit;
 			e->zeroed_grains &= ~bit;
 			p->dirty[extent_id - 1] |= bit;
+			p->touched[extent_id - 1] |= bit;
 			p->st.grain_first_writes++;
 			/* Mostly owned: copy the rest and release the parent (spec 4.2 flattener). */
 			if (e->parent_extent_id &&
@@ -2614,6 +2747,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 				p->failed = 1;
 				return rc;
 			}
+			p->touched[extent_id - 1] |= bit;
 			for (uint32_t b = 0; b < cnt; b++) {
 				bir_set(d, phys + b, sds_crc32c(in + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
 			}
@@ -2625,7 +2759,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	if (flags & SDS_IO_FUA) {
 		return sds_vol_flush(p);
 	}
-	return p->batch ? 0 : finalize_owned(p);
+	return p->batch || p->npend < PEND_MAX ? 0 : finalize_owned(p);
 }
 
 int

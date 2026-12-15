@@ -586,13 +586,20 @@ test_pool_journal_wrap(void)
 	sds_rng_seed(&r, 3);
 	CU_ASSERT_EQUAL_FATAL(open1(&dev, &o, &p, NULL), 0);
 	CU_ASSERT_EQUAL(sds_vol_create(p, "v", 128ull << 20, &v), 0);
-	/* 20,000 single-block writes: many DIRTY/OWN records, many epochs, ring wraps. */
+	/*
+	 * 20,000 single-block writes: many DIRTY/OWN records, many epochs, ring wraps. A flush
+	 * every 100 writes journals the OWN records of first writes (otherwise they wait for
+	 * the next flush), and grains not written in an epoch lose their carried mark.
+	 */
 	for (int i = 0; i < 20000; i++) {
 		uint64_t lba = sds_rng_next(&r) % 32768;
 
 		fill_random(&r, w, BS);
 		CU_ASSERT_EQUAL_FATAL(sds_vol_write(p, v, lba, 1, w, 0), 0);
 		crc[lba] = sds_crc32c_block(w);
+		if (i % 100 == 99) {
+			CU_ASSERT_EQUAL_FATAL(sds_vol_flush(p), 0);
+		}
 	}
 	sds_pool_get_stats(p, &st);
 	CU_ASSERT(st.checkpoints > 20);
@@ -1679,7 +1686,8 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 {
 	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR;
 	struct tpool tp;
-	struct sds_pool_opts o = { .ckpt_journal_blocks = 24 };
+	/* A small carry limit: checkpoints both carry dirty grains and drop some. */
+	struct sds_pool_opts o = { .ckpt_journal_blocks = 24, .carry_max_grains = 40 };
 	struct tvol tv[NTV];
 	struct tsnap ts[NTS];
 	uint8_t *w = aligned_alloc(BS, 256 * BS), *rd = aligned_alloc(BS, 256 * BS);

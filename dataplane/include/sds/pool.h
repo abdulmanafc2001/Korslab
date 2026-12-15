@@ -37,16 +37,23 @@
  *   First write to a 64 KB grain  The whole grain (new data merged with zeroes) is
  *             written and flushed before its OWN record is journaled, so a recovered
  *             OWN record always points at real data, never at a previous owner's blocks.
- *             One flush covers all first writes of a request (or of a batch).
+ *             That flush waits for the next sds_vol_flush (or checkpoint, or 4,096
+ *             pending grains): one flush covers every first write since the last one.
+ *             A grain whose OWN record is not yet durable reads as before after a power
+ *             cut, which is allowed: nothing written since the last flush was promised.
  *   Overwrite of an owned grain  The first overwrite of a grain in each checkpoint
  *             epoch journals a DIRTY mark and makes it durable before the data write.
  *             Recovery re-reads every dirty grain and recomputes its block CRCs.
+ *             A checkpoint carries the grains written in place during the epoch it
+ *             closes (at most sds_pool_opts.carry_max_grains) in its image: they stay
+ *             dirty, so a grain overwritten again and again needs one DIRTY record, not
+ *             one per epoch. Recovery rescans them too.
  *
  * Spec fix: 3.5 writes the CRC intent and the data in parallel and treats a block that
  * matches neither old_crc nor new_crc as corrupt. A volatile cache can persist the data
  * and lose the intent, so recovery would never look at that block and later reads would
  * fail with a false CRC error. The DIRTY mark (the spec's write-intent bitmap, 5.6,
- * applied locally) closes that gap at the cost of one journal write per grain per epoch.
+ * applied locally) closes that gap at the cost of one journal write per grain that is not already carried.
  *
  * Reads verify every block against its BIR CRC and return -EIO on mismatch.
  *
@@ -88,6 +95,11 @@ struct sds_pool;
 struct sds_pool_opts {
 	/* Checkpoint when the journal epoch uses this many blocks (0 = half the ring). */
 	uint64_t ckpt_journal_blocks;
+	/*
+	 * Most grains a checkpoint carries as dirty into the next epoch (0 = 16,384: 1 GiB
+	 * that recovery may have to rescan). Grains beyond it need a DIRTY record again.
+	 */
+	uint32_t carry_max_grains;
 };
 
 struct sds_recovery_stats {
@@ -251,7 +263,7 @@ int sds_vol_flush(struct sds_pool *p);
  *   for each queued write: sds_vol_prepare_write(...)   allocate + DIRTY marks
  *   sds_pool_sync_marks(p);                             one journal flush for all marks
  *   run the requests in order (reads, writes, flushes)
- *   sds_pool_batch_end(p);                              one flush, then OWN records
+ *   sds_pool_batch_end(p);                              end of the batch
  *
  * Without a batch every write does this on its own. A write acknowledged inside a batch
  * is durable after the next sds_vol_flush, as always.
