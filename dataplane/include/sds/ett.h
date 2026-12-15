@@ -11,6 +11,11 @@
  * Freed extents are not reusable until the next checkpoint (deferred free). Otherwise a
  * crash could resurrect the freeing volume (its free record lost) while its blocks were
  * already overwritten by the new owner.
+ *
+ * Sharing (spec 4.2): refcount = volume maps that reference the extent + child extents
+ * whose parent_extent_id names it. An extent with refcount > 1 is never written except
+ * to copy its own parent's data into its unowned grains (flattening), which does not
+ * change what it reads as.
  */
 #ifndef SDS_ETT_H
 #define SDS_ETT_H
@@ -23,6 +28,7 @@
 #define SDS_GRAIN_BLOCKS   16u    /* 64 KB */
 #define SDS_GRAINS_PER_EXT 64u
 #define SDS_EXTENTS_PER_SLAB (SDS_SLAB_BLOCKS / SDS_EXTENT_BLOCKS)
+#define SDS_COW_MAX_DEPTH  2u     /* parent hops a read may follow (spec 4.2) */
 
 enum sds_ett_flags {
 	SDS_ETT_VALID      = 1u << 0,
@@ -97,6 +103,11 @@ int sds_ett_alloc(struct sds_ett *t, uint32_t disk, uint64_t *extent_id);
 
 /* Mark a specific id allocated (journal replay). Idempotent. -EINVAL if out of range. */
 int sds_ett_set_alloc(struct sds_ett *t, uint64_t extent_id);
+/*
+ * Same, for a copy-on-write child of `parent` (no grains owned yet). Idempotent; -EINVAL
+ * if the id is out of range or already valid with a different parent.
+ */
+int sds_ett_set_alloc_child(struct sds_ett *t, uint64_t extent_id, uint64_t parent);
 
 /* Free: the slot becomes reusable after sds_ett_release_deferred(). */
 int sds_ett_free(struct sds_ett *t, uint64_t extent_id);
@@ -105,7 +116,11 @@ void sds_ett_release_deferred(struct sds_ett *t);
 /* Recompute free lists and counters from the entries (after load and replay). */
 void sds_ett_rebuild_free(struct sds_ett *t);
 
-/* 1 if entry i is exactly what a HOME allocation of slot i produces (load-time check). */
+/*
+ * 1 if valid entry i has the HOME geometry of slot i (id, disk, tier, location), a
+ * refcount, and a parent that is another slot (load-time check; refcounts and depth
+ * are checked against the volume maps by the pool).
+ */
 int sds_ett_entry_consistent(const struct sds_ett *t, uint32_t slot);
 
 /* Slabs that hold at least one valid extent (all disks, or one disk). */

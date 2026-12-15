@@ -13,6 +13,8 @@ enum {
 	J_MAP_NEW = 1,   /* a=vol_id u32=logical extent b=extent_id: allocate + map, atomically */
 	J_OWN     = 2,   /* a=extent_id u16=grain: grain data is durable on disk */
 	J_DIRTY   = 3,   /* a=extent_id u16=grain: grain may be overwritten in place this epoch */
+	J_COW     = 4,   /* a=vol_id u32=logical extent b=child c=parent: allocate child of parent, remap */
+	J_UNPARENT = 5,  /* a=extent_id b=parent: every grain is owned, drop the parent reference */
 };
 
 /* Pool member, in slot order (the Tier 0 disk is member 0). */
@@ -60,10 +62,14 @@ typedef struct __attribute__((packed)) {
 	uint64_t nentries;
 	char     name[64];
 	uint8_t  tier;           /* preferred media tier or SDS_TIER_ANY */
-	uint8_t  reserved[23];
+	uint8_t  vflags;         /* VOL_SNAPSHOT */
+	uint64_t origin_id;      /* snapshot: source volume; clone: source snapshot */
+	uint8_t  reserved[14];
 } vol_rec_t;
 _Static_assert(sizeof(vol_rec_t) == 128, "volume record is 128 bytes");
 #define VOLS_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(vol_rec_t))
+#define VOL_SNAPSHOT 1u
+#define FLATTEN_OWNED (SDS_GRAINS_PER_EXT * 3 / 4)  /* flatten a child once it owns 75% */
 
 /* ---------------------------------------------------------------- in-memory state */
 struct vol {
@@ -72,6 +78,8 @@ struct vol {
 	char name[SDS_VOL_NAME_MAX + 1];
 	uint64_t size_blocks;
 	uint8_t tier;
+	uint8_t snap;             /* read-only snapshot */
+	uint64_t origin;
 	struct sds_bptree map;
 };
 
@@ -323,6 +331,144 @@ vol_slot(struct sds_pool *p)
 	return NULL;
 }
 
+/* ---------------------------------------------------------------- sharing (spec 4.2) */
+/*
+ * Drop one reference. An extent that reaches zero is freed (reusable after the next
+ * checkpoint) and releases its own parent, and so on up the chain.
+ */
+static int
+unref(struct sds_pool *p, uint64_t id)
+{
+	while (id) {
+		sds_ett_entry_t *e = sds_ett_get(&p->ett, id);
+		uint64_t parent;
+
+		if (!e || e->refcount == 0) {
+			return -EUCLEAN;
+		}
+		if (--e->refcount) {
+			return 0;
+		}
+		parent = e->parent_extent_id;
+		p->dirty[id - 1] = 0;
+		sds_ett_free(&p->ett, id);
+		id = parent;
+	}
+	return 0;
+}
+
+/* Parent hops from e to the end of its chain; -EUCLEAN if broken or too long. */
+static int
+chain_depth(struct sds_pool *p, const sds_ett_entry_t *e)
+{
+	int d = 0;
+
+	while (e->parent_extent_id) {
+		if (++d > (int)SDS_COW_MAX_DEPTH || !(e = sds_ett_get(&p->ett, e->parent_extent_id))) {
+			return -EUCLEAN;
+		}
+	}
+	return d;
+}
+
+/*
+ * Extent whose blocks hold grain g as seen through e: e itself if it owns the grain,
+ * else the nearest owning ancestor. NULL: the grain reads as zeroes (never written, or
+ * deallocated at some level).
+ */
+static int
+grain_src(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, sds_ett_entry_t **src)
+{
+	uint64_t bit = 1ull << g;
+
+	for (uint32_t hop = 0;; hop++) {
+		if (e->zeroed_grains & bit) {
+			break;
+		}
+		if (e->owned_grains & bit) {
+			*src = e;
+			return 0;
+		}
+		if (!e->parent_extent_id) {
+			break;
+		}
+		if (hop == SDS_COW_MAX_DEPTH || !(e = sds_ett_get(&p->ett, e->parent_extent_id))) {
+			return -EUCLEAN;
+		}
+	}
+	*src = NULL;
+	return 0;
+}
+
+struct refcnt {
+	struct sds_pool *p;
+	uint32_t *cnt;            /* references found, per slot */
+	uint16_t *last;           /* index + 1 of the last volume that mapped the slot */
+	uint16_t vi;
+	uint32_t nlext;
+	uint64_t mapped;
+};
+
+static int
+refcnt_visit(void *ctx, uint32_t key, uint64_t extent_id)
+{
+	struct refcnt *c = ctx;
+
+	if (key >= c->nlext || !sds_ett_get(&c->p->ett, extent_id) || c->last[extent_id - 1] == c->vi) {
+		return -EUCLEAN; /* outside the volume, dangling, or mapped twice by one volume */
+	}
+	c->last[extent_id - 1] = c->vi;
+	c->cnt[extent_id - 1]++;
+	c->mapped++;
+	return 0;
+}
+
+/*
+ * Every valid extent: HOME geometry, refcount = map references + children, chain depth
+ * within bounds, and in use (refcount > 0 means referenced: no leaks).
+ */
+static int
+check_refs(struct sds_pool *p)
+{
+	struct refcnt c = { .p = p };
+	int rc = 0;
+
+	c.cnt = calloc(p->ett.n ? p->ett.n : 1, sizeof(*c.cnt));
+	c.last = calloc(p->ett.n ? p->ett.n : 1, sizeof(*c.last));
+	if (!c.cnt || !c.last) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	for (uint32_t i = 0; i < SDS_MAX_VOLUMES && !rc; i++) {
+		if (p->vols[i].used) {
+			c.vi = (uint16_t)(i + 1);
+			c.nlext = (uint32_t)div_up(p->vols[i].size_blocks, SDS_EXTENT_BLOCKS);
+			rc = sds_bpt_walk(&p->vols[i].map, refcnt_visit, &c);
+		}
+	}
+	for (uint32_t i = 0; i < p->ett.n && !rc; i++) {
+		const sds_ett_entry_t *e = &p->ett.e[i];
+
+		if (!(e->flags & SDS_ETT_VALID)) {
+			continue;
+		}
+		if (!sds_ett_entry_consistent(&p->ett, i) || chain_depth(p, e) < 0) {
+			rc = -EUCLEAN;
+		} else if (e->parent_extent_id) {
+			c.cnt[e->parent_extent_id - 1]++;
+		}
+	}
+	for (uint32_t i = 0; i < p->ett.n && !rc; i++) {
+		if ((p->ett.e[i].flags & SDS_ETT_VALID) && p->ett.e[i].refcount != c.cnt[i]) {
+			rc = -EUCLEAN;
+		}
+	}
+out:
+	free(c.cnt);
+	free(c.last);
+	return rc;
+}
+
 /* ---------------------------------------------------------------- BIR */
 static void
 bir_set(struct pdisk *d, uint64_t lba, uint32_t crc)
@@ -435,6 +581,8 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		vr[vi].npages = sds_bpt_pages(&v->map);
 		vr[vi].nentries = v->map.nentries;
 		vr[vi].tier = v->tier;
+		vr[vi].vflags = v->snap ? VOL_SNAPSHOT : 0;
+		vr[vi].origin_id = v->origin;
 		memcpy(vr[vi].name, v->name, sizeof(v->name));
 		rc = sds_bpt_save(&v->map, v->id, gen, page, img_put_page, &ip, &root_page);
 		if (rc) {
@@ -540,9 +688,9 @@ sds_pool_checkpoint(struct sds_pool *p)
 }
 
 static int
-jappend(struct sds_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16, uint64_t b)
+jappend(struct sds_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16, uint64_t b, uint64_t c)
 {
-	sds_jrec_t r = { .type = type, .u16 = u16, .u32 = u32, .a = a, .b = b };
+	sds_jrec_t r = { .type = type, .u16 = u16, .u32 = u32, .a = a, .b = b, .c = c };
 	int rc = sds_journal_append(&p->j, &r);
 
 	if (rc == -ENOSPC) {
@@ -697,7 +845,8 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h)
 
 		if (vr[i].id == 0 || vr[i].id >= h->next_vol_id || vr[i].name[sizeof(vr[i].name) - 1] != '\0' ||
 		    vr[i].npages == 0 || pages_seen + vr[i].npages > h->tree_pages || vol_get(p, vr[i].id) ||
-		    (vr[i].tier > SDS_TIER_HDD && vr[i].tier != SDS_TIER_ANY)) {
+		    (vr[i].tier > SDS_TIER_HDD && vr[i].tier != SDS_TIER_ANY) || (vr[i].vflags & ~VOL_SNAPSHOT) ||
+		    vr[i].origin_id >= h->next_vol_id) {
 			goto out;
 		}
 		rc = sds_bpt_load(&v->map, vr[i].id, pages_seen, vr[i].npages, vr[i].root_page, img_get_page, &ig);
@@ -709,10 +858,19 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h)
 		v->id = vr[i].id;
 		v->size_blocks = vr[i].size_blocks;
 		v->tier = vr[i].tier;
+		v->snap = (vr[i].vflags & VOL_SNAPSHOT) != 0;
+		v->origin = vr[i].origin_id;
 		memcpy(v->name, vr[i].name, sizeof(v->name));
 		pages_seen += vr[i].npages;
 		p->nvols++;
 	}
+	/* Refcounts, sharing and parent chains must agree with the volume maps. */
+	rc = check_refs(p);
+	if (rc) {
+		rc = rc == -ENOMEM ? rc : -EUCLEAN;
+		goto out;
+	}
+	rc = -EUCLEAN;
 	p->next_vol_id = h->next_vol_id;
 	p->generation = h->generation;
 	p->cur_slot = h->slot;
@@ -728,15 +886,38 @@ replay_rec(void *ctx, const sds_jrec_t *r)
 	struct sds_pool *p = ctx;
 	sds_ett_entry_t *e;
 	struct vol *v;
+	uint64_t cur;
 
 	switch (r->type) {
 	case J_MAP_NEW:
 		v = vol_get(p, r->a);
-		if (!v || (uint64_t)r->u32 >= div_up(v->size_blocks, SDS_EXTENT_BLOCKS) ||
-		    sds_ett_set_alloc(&p->ett, r->b)) {
+		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, SDS_EXTENT_BLOCKS) ||
+		    (sds_bpt_lookup(&v->map, r->u32, &cur) == 0 && cur != r->b) || sds_ett_set_alloc(&p->ett, r->b)) {
 			return -EUCLEAN;
 		}
 		return sds_bpt_insert(&v->map, r->u32, r->b);
+	case J_COW:
+		/*
+		 * The parent loses this map reference and gains the child's: its refcount is
+		 * unchanged. Idempotent: the map may already point at the child.
+		 */
+		v = vol_get(p, r->a);
+		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, SDS_EXTENT_BLOCKS) ||
+		    sds_bpt_lookup(&v->map, r->u32, &cur) != 0 || (cur != r->b && cur != r->c) ||
+		    !sds_ett_get(&p->ett, r->c) || sds_ett_set_alloc_child(&p->ett, r->b, r->c)) {
+			return -EUCLEAN;
+		}
+		return sds_bpt_insert(&v->map, r->u32, r->b);
+	case J_UNPARENT:
+		e = sds_ett_get(&p->ett, r->a);
+		if (!e || (e->parent_extent_id != r->b && e->parent_extent_id != 0)) {
+			return -EUCLEAN;
+		}
+		if (e->parent_extent_id == 0) {
+			return 0; /* already in the checkpoint image */
+		}
+		e->parent_extent_id = 0;
+		return unref(p, r->b);
 	case J_OWN:
 	case J_DIRTY:
 		e = sds_ett_get(&p->ett, r->a);
@@ -1232,13 +1413,10 @@ sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64
 }
 
 static int
-free_extent(void *ctx, uint32_t key, uint64_t extent_id)
+unref_extent(void *ctx, uint32_t key, uint64_t extent_id)
 {
-	struct sds_pool *p = ctx;
-
 	(void)key;
-	p->dirty[extent_id - 1] = 0;
-	return sds_ett_free(&p->ett, extent_id);
+	return unref(ctx, extent_id);
 }
 
 int
@@ -1253,7 +1431,8 @@ sds_vol_delete(struct sds_pool *p, uint64_t vol_id)
 	if (!v) {
 		return -ENOENT;
 	}
-	rc = sds_bpt_walk(&v->map, free_extent, p);
+	/* Extents shared with snapshots, clones or children only lose this reference. */
+	rc = sds_bpt_walk(&v->map, unref_extent, p);
 	sds_bpt_destroy(&v->map);
 	v->used = 0;
 	p->nvols--;
@@ -1263,6 +1442,116 @@ sds_vol_delete(struct sds_pool *p, uint64_t vol_id)
 	}
 	/* The checkpoint makes the delete durable; only then do the extents become reusable. */
 	return sds_pool_checkpoint(p);
+}
+
+struct copy_ctx {
+	struct sds_pool *p;
+	struct sds_bptree *dst;
+};
+
+static int
+copy_ref(void *ctx, uint32_t key, uint64_t extent_id)
+{
+	struct copy_ctx *c = ctx;
+	sds_ett_entry_t *e = sds_ett_get(&c->p->ett, extent_id);
+	int rc;
+
+	if (!e) {
+		return -EUCLEAN;
+	}
+	rc = sds_bpt_insert(c->dst, key, extent_id);
+	if (!rc) {
+		e->refcount++;
+	}
+	return rc;
+}
+
+static int
+drop_ref(void *ctx, uint32_t key, uint64_t extent_id)
+{
+	struct copy_ctx *c = ctx;
+
+	(void)key;
+	sds_ett_get(&c->p->ett, extent_id)->refcount--; /* never reaches 0: the source still maps it */
+	return 0;
+}
+
+/* New volume sharing every extent of src (snapshot or clone), made durable by a checkpoint. */
+static int
+vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64_t *vol_id)
+{
+	size_t len = name ? strlen(name) : 0;
+	struct copy_ctx cc = { .p = p };
+	uint64_t dummy;
+	struct vol *v;
+	int rc;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (len == 0 || len > SDS_VOL_NAME_MAX) {
+		return -EINVAL;
+	}
+	if (sds_vol_find(p, name, &dummy) == 0) {
+		return -EEXIST;
+	}
+	v = vol_slot(p);
+	if (!v) {
+		return -ENOSPC;
+	}
+	rc = sds_bpt_init(&v->map);
+	if (rc) {
+		return rc;
+	}
+	cc.dst = &v->map;
+	rc = sds_bpt_walk(&src->map, copy_ref, &cc);
+	if (rc) {
+		goto undo;
+	}
+	v->used = 1;
+	v->id = p->next_vol_id++;
+	v->size_blocks = src->size_blocks;
+	v->tier = src->tier;
+	v->snap = (uint8_t)snap;
+	v->origin = src->id;
+	memset(v->name, 0, sizeof(v->name));
+	memcpy(v->name, name, len);
+	p->nvols++;
+	rc = sds_pool_checkpoint(p);
+	if (rc) {
+		v->used = 0;
+		p->nvols--;
+		goto undo;
+	}
+	*vol_id = v->id;
+	return 0;
+undo:
+	/* Not durable: forget it again (refcounts back to what the source alone holds). */
+	sds_bpt_walk(&v->map, drop_ref, &cc);
+	sds_bpt_destroy(&v->map);
+	return rc;
+}
+
+int
+sds_vol_snapshot(struct sds_pool *p, uint64_t vol_id, const char *name, uint64_t *snap_id)
+{
+	struct vol *src = vol_get(p, vol_id);
+
+	if (!src) {
+		return -ENOENT;
+	}
+	return src->snap ? -EINVAL : vol_copy(p, src, name, 1, snap_id);
+}
+
+int
+sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *clone_id)
+{
+	struct vol *src = vol_get(p, snap_id);
+
+	if (!src) {
+		return -ENOENT;
+	}
+	return src->snap ? vol_copy(p, src, name, 0, clone_id) : -EINVAL;
 }
 
 int
@@ -1277,15 +1566,39 @@ sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id)
 	return -ENOENT;
 }
 
-static void
-fill_info(const struct vol *v, struct sds_vol_info *o)
+struct shared_ctx {
+	struct sds_pool *p;
+	uint64_t n;
+};
+
+static int
+count_shared(void *ctx, uint32_t key, uint64_t extent_id)
 {
+	struct shared_ctx *c = ctx;
+	const sds_ett_entry_t *e = sds_ett_get(&c->p->ett, extent_id);
+
+	(void)key;
+	if (e && e->refcount > 1) {
+		c->n++;
+	}
+	return 0;
+}
+
+static void
+fill_info(struct sds_pool *p, const struct vol *v, struct sds_vol_info *o)
+{
+	struct shared_ctx sc = { .p = p };
+
 	memset(o, 0, sizeof(*o));
 	o->id = v->id;
 	memcpy(o->name, v->name, sizeof(o->name));
 	o->size_blocks = v->size_blocks;
 	o->mapped_extents = v->map.nentries;
 	o->tier = v->tier;
+	o->snapshot = v->snap;
+	o->origin_id = v->origin;
+	sds_bpt_walk(&v->map, count_shared, &sc);
+	o->shared_extents = sc.n;
 }
 
 int
@@ -1296,7 +1609,7 @@ sds_vol_list(struct sds_pool *p, struct sds_vol_info *out, int max)
 	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
 		if (p->vols[i].used) {
 			if (n < max) {
-				fill_info(&p->vols[i], &out[n]);
+				fill_info(p, &p->vols[i], &out[n]);
 			}
 			n++;
 		}
@@ -1312,7 +1625,7 @@ sds_vol_info(struct sds_pool *p, uint64_t vol_id, struct sds_vol_info *out)
 	if (!v) {
 		return -ENOENT;
 	}
-	fill_info(v, out);
+	fill_info(p, v, out);
 	return 0;
 }
 
@@ -1329,6 +1642,28 @@ check_io(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct v
 	}
 	if (n == 0 || lba >= (*v)->size_blocks || n > (*v)->size_blocks - lba) {
 		return -EINVAL;
+	}
+	return 0;
+}
+
+/* Blocks [off, off + n) of extent e (its own blocks), verified against the BIR. */
+static int
+read_checked(struct sds_pool *p, const sds_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
+{
+	struct pdisk *d = slot_disk(p, e->extent_id);
+	uint64_t phys = e->phys_ref + off;
+	int rc;
+
+	d->read_ios++;
+	rc = d->dev->read(d->dev->ctx, phys, n, buf);
+	if (rc) {
+		return rc;
+	}
+	for (uint32_t b = 0; b < n; b++) {
+		if (sds_crc32c((const uint8_t *)buf + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE) != d->bir[phys + b]) {
+			p->st.crc_errors++;
+			return -EIO;
+		}
 	}
 	return 0;
 }
@@ -1355,23 +1690,16 @@ sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void
 		}
 		if (sds_bpt_lookup(&v->map, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &extent_id) == 0) {
 			e = sds_ett_get(&p->ett, extent_id);
+			if (!e || grain_src(p, e, g, &e)) {
+				return -EUCLEAN;
+			}
 		}
-		if (!e || !(e->owned_grains & (1ull << g))) {
+		if (!e) {
 			memset(out, 0, (size_t)cnt * SDS_BLOCK_SIZE);
 		} else {
-			struct pdisk *d = slot_disk(p, extent_id);
-			uint64_t phys = e->phys_ref + off;
-
-			d->read_ios++;
-			rc = d->dev->read(d->dev->ctx, phys, cnt, out);
+			rc = read_checked(p, e, off, cnt, out);
 			if (rc) {
 				return rc;
-			}
-			for (uint32_t b = 0; b < cnt; b++) {
-				if (sds_crc32c(out + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE) != d->bir[phys + b]) {
-					p->st.crc_errors++;
-					return -EIO;
-				}
 			}
 		}
 		out += (size_t)cnt * SDS_BLOCK_SIZE;
@@ -1381,7 +1709,137 @@ sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void
 	return 0;
 }
 
-/* Extent backing logical extent lext, allocating (and journaling) it if needed. */
+static int finalize_owned(struct sds_pool *p);
+static int pend_owned(struct sds_pool *p, uint64_t extent_id, uint16_t g);
+
+/* Grain g of e (unowned) gets the data it currently reads as; first-write rule. */
+static int
+own_grain_from_chain(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, int *copied)
+{
+	struct pdisk *d = slot_disk(p, e->extent_id);
+	uint64_t glba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
+	sds_ett_entry_t *src;
+	int rc = grain_src(p, e, g, &src);
+
+	*copied = 0;
+	if (rc || !src) {
+		return rc; /* reads as zeroes: nothing to copy */
+	}
+	rc = read_checked(p, src, (uint64_t)g * SDS_GRAIN_BLOCKS, SDS_GRAIN_BLOCKS, p->grain);
+	if (rc) {
+		return rc;
+	}
+	rc = data_write(d, glba, SDS_GRAIN_BLOCKS, p->grain);
+	if (!rc) {
+		rc = pend_owned(p, e->extent_id, (uint16_t)g);
+	}
+	if (rc) {
+		p->failed = 1;
+		return rc;
+	}
+	for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
+		bir_set(d, glba + b, sds_crc32c(p->grain + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+	}
+	e->owned_grains |= 1ull << g;
+	p->dirty[e->extent_id - 1] |= 1ull << g;
+	*copied = 1;
+	return 0;
+}
+
+/*
+ * Copy every grain e still reads from its parent chain into e, make them durable (OWN
+ * records after a flush), then drop the parent reference (UNPARENT after the OWN
+ * records: the journal prefix rule means a recovered UNPARENT implies its grains). e may
+ * be shared: copying what a grain already reads as does not change any reader's view.
+ */
+static int
+flatten(struct sds_pool *p, sds_ett_entry_t *e)
+{
+	uint64_t id = e->extent_id, parent = e->parent_extent_id;
+	int rc;
+
+	if (!parent) {
+		return 0;
+	}
+	for (uint32_t g = 0; g < SDS_GRAINS_PER_EXT; g++) {
+		int copied;
+
+		if ((e->owned_grains | e->zeroed_grains) & (1ull << g)) {
+			continue;
+		}
+		rc = own_grain_from_chain(p, e, g, &copied);
+		if (rc) {
+			return rc;
+		}
+		p->st.flatten_grains += (uint64_t)copied;
+	}
+	rc = finalize_owned(p);
+	if (rc) {
+		return rc;
+	}
+	e->parent_extent_id = 0;
+	rc = unref(p, parent);
+	if (!rc) {
+		rc = jappend(p, J_UNPARENT, id, 0, 0, parent, 0);
+	}
+	if (rc) {
+		p->failed = 1;
+		return rc;
+	}
+	p->st.flattens++;
+	return 0;
+}
+
+/*
+ * Copy-on-write (spec 4.2): v's logical extent lext maps to the shared extent e. Give v
+ * a child extent of e that owns no grains yet; e's refcount is unchanged (one map
+ * reference becomes one child reference).
+ */
+static int
+cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_ett_entry_t **out)
+{
+	uint64_t parent = e->extent_id, child;
+	int rc, disk, depth = chain_depth(p, e);
+
+	if (depth < 0) {
+		p->failed = 1;
+		return -EUCLEAN;
+	}
+	/* The child would be depth + 1 hops from its oldest data: flatten e first. */
+	if ((uint32_t)depth + 1 > SDS_COW_MAX_DEPTH) {
+		rc = flatten(p, e);
+		if (rc) {
+			return rc;
+		}
+	}
+	disk = choose_disk(p, v->tier);
+	if (disk < 0) {
+		return disk;
+	}
+	rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &child);
+	if (rc) {
+		return rc;
+	}
+	sds_ett_get(&p->ett, child)->parent_extent_id = parent;
+	rc = sds_bpt_insert(&v->map, lext, child);
+	if (rc) {
+		sds_ett_get(&p->ett, child)->parent_extent_id = 0;
+		sds_ett_free(&p->ett, child);
+		return rc;
+	}
+	rc = jappend(p, J_COW, v->id, lext, 0, child, parent);
+	if (rc) {
+		return rc;
+	}
+	p->st.cow_extents++;
+	*out = sds_ett_get(&p->ett, child);
+	return 0;
+}
+
+/*
+ * Writable extent backing logical extent lext: allocates (and journals) it if unmapped,
+ * copies on write if it is shared.
+ */
 static int
 map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **out)
 {
@@ -1389,8 +1847,17 @@ map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **o
 	int rc, disk;
 
 	if (sds_bpt_lookup(&v->map, lext, &extent_id) == 0) {
-		*out = sds_ett_get(&p->ett, extent_id);
-		return *out ? 0 : -EUCLEAN;
+		sds_ett_entry_t *e = sds_ett_get(&p->ett, extent_id);
+
+		if (!e) {
+			p->failed = 1;
+			return -EUCLEAN;
+		}
+		if (e->refcount > 1) {
+			return cow(p, v, lext, e, out);
+		}
+		*out = e;
+		return 0;
 	}
 	disk = choose_disk(p, v->tier);
 	if (disk < 0) {
@@ -1405,7 +1872,7 @@ map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **o
 		sds_ett_free(&p->ett, extent_id);
 		return rc;
 	}
-	rc = jappend(p, J_MAP_NEW, v->id, lext, 0, extent_id);
+	rc = jappend(p, J_MAP_NEW, v->id, lext, 0, extent_id, 0);
 	if (rc) {
 		return rc;
 	}
@@ -1423,7 +1890,7 @@ mark_dirty(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g)
 	if (!(e->owned_grains & bit) || (p->dirty[e->extent_id - 1] & bit)) {
 		return 0;
 	}
-	rc = jappend(p, J_DIRTY, e->extent_id, 0, (uint16_t)g, 0);
+	rc = jappend(p, J_DIRTY, e->extent_id, 0, (uint16_t)g, 0, 0);
 	if (rc) {
 		return rc;
 	}
@@ -1470,7 +1937,7 @@ finalize_owned(struct sds_pool *p)
 	}
 	/* A checkpoint inside jappend clears the list: its image already covers the rest. */
 	for (uint32_t i = 0; i < p->npend; i++) {
-		rc = jappend(p, J_OWN, p->pend[i].extent_id, 0, p->pend[i].grain, 0);
+		rc = jappend(p, J_OWN, p->pend[i].extent_id, 0, p->pend[i].grain, 0, 0);
 		if (rc) {
 			return rc;
 		}
@@ -1548,6 +2015,9 @@ sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_
 	if (rc) {
 		return rc;
 	}
+	if (v->snap) {
+		return -EROFS;
+	}
 	if (sds_journal_used(&p->j) >= p->ckpt_thresh) {
 		rc = sds_pool_checkpoint(p);
 		if (rc) {
@@ -1576,6 +2046,9 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	if (rc) {
 		return rc;
 	}
+	if (v->snap) {
+		return -EROFS;
+	}
 	p->st.writes++;
 	if (sds_journal_used(&p->j) >= p->ckpt_thresh) {
 		rc = sds_pool_checkpoint(p);
@@ -1597,6 +2070,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	for (uint64_t lba = lba0, n = n0; n;) {
 		uint64_t off = lba % SDS_EXTENT_BLOCKS, extent_id;
 		uint32_t g = (uint32_t)(off / SDS_GRAIN_BLOCKS), boff = (uint32_t)(off % SDS_GRAIN_BLOCKS);
+		sds_ett_entry_t *src;
 		uint32_t cnt = SDS_GRAIN_BLOCKS - boff;
 		uint64_t bit = 1ull << g;
 		sds_ett_entry_t *e;
@@ -1605,23 +2079,39 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 		if (cnt > n) {
 			cnt = (uint32_t)n;
 		}
-		if (sds_bpt_lookup(&v->map, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &extent_id) ||
-		    !(e = sds_ett_get(&p->ett, extent_id))) {
-			p->failed = 1;
-			return -EUCLEAN;
+		/*
+		 * Normally pass 1 already mapped it. Again here because a snapshot taken between
+		 * a batch's prepare and this write may have made the extent shared.
+		 */
+		rc = map_extent(p, v, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &e);
+		if (rc) {
+			return rc;
 		}
+		extent_id = e->extent_id;
 		d = slot_disk(p, extent_id);
 		if (!(e->owned_grains & bit)) {
-			/* First write: the whole grain (zero-filled around the data); OWN after the flush. */
+			/*
+			 * First write: the whole grain, filled around the data with what it reads as
+			 * now (zeroes, or the parent's grain after a copy-on-write); OWN after the flush.
+			 */
 			uint64_t glba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
-			const uint8_t *src = in;
+			const uint8_t *data = in;
 
 			if (cnt != SDS_GRAIN_BLOCKS) {
-				memset(p->grain, 0, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
+				rc = grain_src(p, e, g, &src);
+				if (!rc && src) {
+					rc = read_checked(p, src, (uint64_t)g * SDS_GRAIN_BLOCKS, SDS_GRAIN_BLOCKS, p->grain);
+					p->st.cow_grain_copies++;
+				} else if (!rc) {
+					memset(p->grain, 0, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
+				}
+				if (rc) {
+					return rc;
+				}
 				memcpy(p->grain + (size_t)boff * SDS_BLOCK_SIZE, in, (size_t)cnt * SDS_BLOCK_SIZE);
-				src = p->grain;
+				data = p->grain;
 			}
-			rc = data_write(d, glba, SDS_GRAIN_BLOCKS, src);
+			rc = data_write(d, glba, SDS_GRAIN_BLOCKS, data);
 			if (!rc) {
 				rc = pend_owned(p, extent_id, (uint16_t)g);
 			}
@@ -1630,11 +2120,20 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 				return rc;
 			}
 			for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
-				bir_set(d, glba + b, sds_crc32c(src + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+				bir_set(d, glba + b, sds_crc32c(data + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
 			}
 			e->owned_grains |= bit;
+			e->zeroed_grains &= ~bit;
 			p->dirty[extent_id - 1] |= bit;
 			p->st.grain_first_writes++;
+			/* Mostly owned: copy the rest and release the parent (spec 4.2 flattener). */
+			if (e->parent_extent_id &&
+			    __builtin_popcountll(e->owned_grains | e->zeroed_grains) >= (int)FLATTEN_OWNED) {
+				rc = flatten(p, e);
+				if (rc) {
+					return rc;
+				}
+			}
 		} else {
 			uint64_t phys = e->phys_ref + off;
 
@@ -1680,53 +2179,26 @@ sds_vol_flush(struct sds_pool *p)
 }
 
 /* ---------------------------------------------------------------- self-check */
-struct chk {
-	struct sds_pool *p;
-	uint8_t *seen;
-	uint64_t mapped;
-	uint32_t nlext;
-};
-
-static int
-chk_visit(void *ctx, uint32_t key, uint64_t extent_id)
-{
-	struct chk *c = ctx;
-
-	if (key >= c->nlext || !sds_ett_get(&c->p->ett, extent_id) || c->seen[extent_id - 1] ||
-	    !sds_ett_entry_consistent(&c->p->ett, (uint32_t)(extent_id - 1))) {
-		return -EUCLEAN;
-	}
-	c->seen[extent_id - 1] = 1;
-	c->mapped++;
-	return 0;
-}
-
 int
 sds_pool_check(struct sds_pool *p)
 {
-	struct chk c = { .p = p, .seen = calloc(p->ett.n ? p->ett.n : 1, 1) };
 	uint32_t nvalid = 0;
 	int rc = 0;
 
-	if (!c.seen) {
-		return -ENOMEM;
-	}
 	for (uint32_t i = 0; i < SDS_MAX_VOLUMES && rc == 0; i++) {
 		if (p->vols[i].used) {
-			c.nlext = (uint32_t)div_up(p->vols[i].size_blocks, SDS_EXTENT_BLOCKS);
 			rc = sds_bpt_check(&p->vols[i].map);
-			if (!rc) {
-				rc = sds_bpt_walk(&p->vols[i].map, chk_visit, &c);
-			}
 		}
 	}
-	/* Every valid extent belongs to exactly one volume: no leaks. Per-disk counters add up. */
+	if (rc == 0) {
+		rc = check_refs(p);
+	}
+	/* Per-disk counters add up. */
 	for (uint32_t k = 0; k < p->ett.ndisks; k++) {
 		nvalid += p->ett.d[k].nvalid;
 	}
-	if (rc == 0 && (c.mapped != p->ett.nvalid || nvalid != p->ett.nvalid)) {
+	if (rc == 0 && nvalid != p->ett.nvalid) {
 		rc = -EUCLEAN;
 	}
-	free(c.seen);
 	return rc;
 }

@@ -37,6 +37,8 @@ struct sv_work {
 	void *arg;               /* bdev_io or jsonrpc request */
 	char name[SDS_VOL_NAME_MAX + 1];
 	uint64_t size_bytes, vol_id;
+	uint64_t src_id;         /* snapshot / clone source */
+	bool snap;
 	uint8_t tier;
 	uint16_t disk_id;
 	TAILQ_ENTRY(sv_work) link;
@@ -45,6 +47,7 @@ struct sv_work {
 struct sv_vol {
 	struct spdk_bdev bdev;
 	uint64_t vol_id;
+	bool snap;                     /* read-only snapshot: writes are not supported */
 	TAILQ_ENTRY(sv_vol) link;
 };
 
@@ -316,10 +319,13 @@ sv_submit(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
 static bool
 sv_io_type_supported(void *ctx, enum spdk_bdev_io_type t)
 {
-	(void)ctx;
+	struct sv_vol *v = ctx;
+
 	/* WRITE_ZEROES is emulated by the bdev layer with writes; UNMAP comes with TRIM (spec 4.5). */
-	return t == SPDK_BDEV_IO_TYPE_READ || t == SPDK_BDEV_IO_TYPE_WRITE || t == SPDK_BDEV_IO_TYPE_FLUSH ||
-	       t == SPDK_BDEV_IO_TYPE_RESET;
+	if (t == SPDK_BDEV_IO_TYPE_WRITE) {
+		return !v->snap;
+	}
+	return t == SPDK_BDEV_IO_TYPE_READ || t == SPDK_BDEV_IO_TYPE_FLUSH || t == SPDK_BDEV_IO_TYPE_RESET;
 }
 
 static struct spdk_io_channel *
@@ -362,6 +368,7 @@ sv_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 
 	spdk_json_write_named_object_begin(w, "sds_vol");
 	spdk_json_write_named_uint64(w, "vol_id", v->vol_id);
+	spdk_json_write_named_bool(w, "snapshot", v->snap);
 	spdk_json_write_named_string(w, "pool", g.paths[0]);
 	spdk_json_write_object_end(w);
 	return 0;
@@ -376,7 +383,7 @@ static const struct spdk_bdev_fn_table sv_fn_table = {
 };
 
 static int
-vol_register(uint64_t vol_id, const char *name, uint64_t blocks)
+vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
 {
 	struct sv_vol *v = calloc(1, sizeof(*v));
 	int rc;
@@ -386,7 +393,8 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks)
 		return -ENOMEM;
 	}
 	v->vol_id = vol_id;
-	v->bdev.product_name = "SDS Thin Volume";
+	v->snap = snap;
+	v->bdev.product_name = snap ? "SDS Snapshot" : "SDS Thin Volume";
 	v->bdev.module = &sv_if;
 	v->bdev.blocklen = SDS_BLOCK_SIZE;
 	v->bdev.blockcnt = blocks;
@@ -541,7 +549,7 @@ bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	vi = calloc(n ? (size_t)n : 1, sizeof(*vi));
 	n = vi ? sds_vol_list(g.pool, vi, n) : 0;
 	for (int i = 0; i < n; i++) {
-		rc = vol_register(vi[i].id, vi[i].name, vi[i].size_blocks);
+		rc = vol_register(vi[i].id, vi[i].name, vi[i].size_blocks, vi[i].snapshot);
 		if (rc) {
 			SPDK_ERRLOG("sds_vol: cannot register volume %s: %s\n", vi[i].name, spdk_strerror(-rc));
 		}
@@ -783,7 +791,7 @@ create_done(struct sv_work *w)
 	int rc = w->rc;
 
 	if (!rc) {
-		rc = vol_register(w->vol_id, w->name, (w->size_bytes + SDS_BLOCK_SIZE - 1) / SDS_BLOCK_SIZE);
+		rc = vol_register(w->vol_id, w->name, (w->size_bytes + SDS_BLOCK_SIZE - 1) / SDS_BLOCK_SIZE, w->snap);
 	}
 	if (rc) {
 		send_err(w->arg, rc);
@@ -820,6 +828,102 @@ bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, stru
 	w->size_bytes = size_bytes;
 	w->tier = tier;
 	submit(w, create_run, create_done, req);
+}
+
+/*
+ * vol_snapshot / vol_clone: run in queue order on the worker, so a snapshot holds every
+ * write acknowledged before the request (crash-consistent point in time).
+ */
+static void
+snap_run(struct sv_work *w)
+{
+	w->rc = w->snap ? sds_vol_snapshot(g.pool, w->src_id, w->name, &w->vol_id)
+			: sds_vol_clone(g.pool, w->src_id, w->name, &w->vol_id);
+}
+
+static void
+snap_done(struct sv_work *w)
+{
+	int rc = w->rc;
+
+	if (!rc) {
+		rc = vol_register(w->vol_id, w->name, w->size_bytes / SDS_BLOCK_SIZE, w->snap);
+	}
+	if (rc) {
+		send_err(w->arg, rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+
+		spdk_json_write_string(j, w->name);
+		spdk_jsonrpc_end_result(w->arg, j);
+		SPDK_NOTICELOG("sds_vol: created %s %s (id %" PRIu64 ")\n", w->snap ? "snapshot" : "clone", w->name,
+			       w->vol_id);
+	}
+	free(w);
+}
+
+static struct sv_vol *
+vol_by_name(const char *name)
+{
+	struct sv_vol *v;
+
+	TAILQ_FOREACH(v, &g.vols, link) {
+		if (strcmp(v->bdev.name, name) == 0) {
+			return v;
+		}
+	}
+	return NULL;
+}
+
+static void
+snap_or_clone(const char *src, const char *name, bool snap, struct spdk_jsonrpc_request *req)
+{
+	struct sv_vol *v;
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	if (!name || !*name || strlen(name) > SDS_VOL_NAME_MAX) {
+		send_err(req, -EINVAL);
+		return;
+	}
+	if (spdk_bdev_get_by_name(name)) {
+		send_err(req, -EEXIST);
+		return;
+	}
+	v = vol_by_name(src);
+	if (!v) {
+		send_err(req, -ENOENT);
+		return;
+	}
+	if (v->snap == snap) {
+		send_err(req, -EINVAL); /* snapshots are taken of volumes; clones are made of snapshots */
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	snprintf(w->name, sizeof(w->name), "%s", name);
+	w->src_id = v->vol_id;
+	w->snap = snap;
+	w->size_bytes = v->bdev.blockcnt * SDS_BLOCK_SIZE;
+	submit(w, snap_run, snap_done, req);
+}
+
+void
+bdev_sdsvol_vol_snapshot(const char *volume, const char *name, struct spdk_jsonrpc_request *req)
+{
+	snap_or_clone(volume, name, true, req);
+}
+
+void
+bdev_sdsvol_vol_clone(const char *snapshot, const char *name, struct spdk_jsonrpc_request *req)
+{
+	snap_or_clone(snapshot, name, false, req);
 }
 
 /* vol_delete: unregister the bdev (consumers detach), then delete the volume */
@@ -864,11 +968,7 @@ bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req)
 		send_err(req, -ENODEV);
 		return;
 	}
-	TAILQ_FOREACH(v, &g.vols, link) {
-		if (strcmp(v->bdev.name, name) == 0) {
-			break;
-		}
-	}
+	v = vol_by_name(name);
 	if (!v) {
 		send_err(req, -ENOENT);
 		return;
@@ -915,6 +1015,17 @@ list_done(struct sv_work *w)
 		spdk_json_write_named_uint64(j, "size_mb", lr->vi[i].size_blocks * SDS_BLOCK_SIZE >> 20);
 		spdk_json_write_named_uint64(j, "allocated_mb", lr->vi[i].mapped_extents * 4);
 		spdk_json_write_named_string(j, "tier", tier_str(lr->vi[i].tier));
+		spdk_json_write_named_bool(j, "snapshot", lr->vi[i].snapshot);
+		spdk_json_write_named_uint64(j, "shared_mb", lr->vi[i].shared_extents * 4);
+		if (lr->vi[i].origin_id) {
+			/* The origin may have been deleted since: then only its id is known. */
+			spdk_json_write_named_uint64(j, "origin_id", lr->vi[i].origin_id);
+			for (int k = 0; k < lr->n && k < (int)SDS_MAX_VOLUMES; k++) {
+				if (lr->vi[k].id == lr->vi[i].origin_id) {
+					spdk_json_write_named_string(j, "origin", lr->vi[k].name);
+				}
+			}
+		}
 		spdk_json_write_object_end(j);
 	}
 	spdk_json_write_array_end(j);

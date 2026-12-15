@@ -784,6 +784,209 @@ test_pool_multidisk(void)
 	free(rd);
 }
 
+/* ================================================================ pool: snapshots and clones */
+#define SV_BLOCKS (16ull * MB_BLOCKS) /* 4 extents */
+
+/* Write to the volume and to its model image. */
+static void
+sv_write(struct sds_pool *p, uint64_t id, uint8_t *model, struct sds_rng *r, uint64_t lba, uint32_t n)
+{
+	uint8_t *w = aligned_alloc(BS, (size_t)n * BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w);
+	fill_random(r, w, (size_t)n * BS);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_write(p, id, lba, n, w, 0), 0);
+	memcpy(model + lba * BS, w, (size_t)n * BS);
+	free(w);
+}
+
+/* Blocks [lba, lba + n) of the volume equal the model's. */
+static int
+sv_same(struct sds_pool *p, uint64_t id, const uint8_t *model, uint64_t lba, uint64_t n)
+{
+	uint8_t *rd = aligned_alloc(BS, 256 * BS);
+	int same = 1;
+
+	for (uint64_t b = lba; b < lba + n && same; b += 256) {
+		uint32_t cnt = lba + n - b < 256 ? (uint32_t)(lba + n - b) : 256;
+
+		same = sds_vol_read(p, id, b, cnt, rd) == 0 && memcmp(rd, model + b * BS, (size_t)cnt * BS) == 0;
+	}
+	free(rd);
+	return same;
+}
+
+static void
+test_pool_snapshots(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	size_t img = SV_BLOCKS * BS;
+	uint8_t *mv = calloc(1, img), *ms = malloc(img), *mc = malloc(img), *md[5];
+	struct sds_pool_stats st0, st;
+	struct sds_vol_info vi;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint64_t v, s1, c1, d[5], id, v2, s2;
+	uint8_t one[BS];
+
+	sds_rng_seed(&r, 0x5a95);
+	CU_ASSERT_FATAL(mv && ms && mc);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "vol", SV_BLOCKS * BS, &v), 0);
+	/* Extent 0: blocks 100..699 (grains 6..43, partial at both ends); extent 2: all of it. */
+	sv_write(p, v, mv, &r, 100, 600);
+	sv_write(p, v, mv, &r, 2048, 1024);
+
+	/* Snapshot: same data, shares both extents, costs no space. */
+	sds_pool_get_stats(p, &st0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_snapshot(p, v, "s1", &s1), 0);
+	memcpy(ms, mv, img);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used);
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_vol_info(p, s1, &vi), 0);
+	CU_ASSERT(vi.snapshot && vi.origin_id == v && vi.shared_extents == 2 && vi.mapped_extents == 2);
+	CU_ASSERT_EQUAL(sds_vol_info(p, v, &vi), 0);
+	CU_ASSERT(!vi.snapshot && vi.origin_id == 0 && vi.shared_extents == 2);
+
+	/* Read-only, no snapshot of a snapshot, clones only from snapshots, unique names. */
+	memset(one, 0x11, BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, s1, 0, 1, one, 0), -EROFS);
+	CU_ASSERT_EQUAL(sds_vol_prepare_write(p, s1, 0, 1), -EROFS);
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, s1, "ss", &id), -EINVAL);
+	CU_ASSERT_EQUAL(sds_vol_clone(p, v, "cc", &id), -EINVAL);
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, v, "s1", &id), -EEXIST);
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, 999, "x", &id), -ENOENT);
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, v, "", &id), -EINVAL);
+
+	/* A 4 KB write into a shared extent: one child extent, one 64 KB grain merged. */
+	sds_pool_get_stats(p, &st0);
+	sv_write(p, v, mv, &r, 103, 1);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.cow_extents - st0.cow_extents, 1);
+	CU_ASSERT_EQUAL(st.cow_grain_copies - st0.cow_grain_copies, 1);
+	CU_ASSERT_EQUAL(st.extents_used - st0.extents_used, 1);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	/* A grain-aligned 64 KB write: copy-on-write without reading the parent. */
+	sds_pool_get_stats(p, &st0);
+	sv_write(p, v, mv, &r, 2048 + 64, 16);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.cow_extents - st0.cow_extents, 1);
+	CU_ASSERT_EQUAL(st.cow_grain_copies, st0.cow_grain_copies);
+	/* An unmapped extent is a normal allocation. */
+	sv_write(p, v, mv, &r, 1024 + 7, 30);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.cow_extents - st0.cow_extents, 1);
+	CU_ASSERT_EQUAL(sds_vol_info(p, v, &vi), 0);
+	CU_ASSERT_EQUAL(vi.shared_extents, 0);
+
+	/* Clone: writable, starts as the snapshot, diverges on its own. */
+	CU_ASSERT_EQUAL_FATAL(sds_vol_clone(p, s1, "c1", &c1), 0);
+	memcpy(mc, ms, img);
+	CU_ASSERT(sv_same(p, c1, mc, 0, SV_BLOCKS));
+	sv_write(p, c1, mc, &r, 50, 300);
+	sv_write(p, c1, mc, &r, 3000, 5);
+	CU_ASSERT_EQUAL(sds_vol_info(p, c1, &vi), 0);
+	CU_ASSERT(!vi.snapshot && vi.origin_id == s1);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, c1, mc, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/* Durable across close/open. */
+	CU_ASSERT_EQUAL_FATAL(sds_pool_close(p), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, c1, mc, 0, SV_BLOCKS));
+
+	/*
+	 * Flattener, 75% rule: v's extent 0 is a child that owns grain 6. Writing one block
+	 * into each of grains 16..63 makes it own 49 grains; the 48th write copies the
+	 * grains still read from the parent (6..15 minus 6 = 9) and drops the parent.
+	 */
+	sds_pool_get_stats(p, &st0);
+	for (uint32_t g = 16; g < 64; g++) {
+		sv_write(p, v, mv, &r, (uint64_t)g * SDS_GRAIN_BLOCKS + 1, 1);
+	}
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.flattens - st0.flattens, 1);
+	CU_ASSERT_EQUAL(st.flatten_grains - st0.flatten_grains, 9);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/*
+	 * Depth bound: snapshot + 4 KB write five times on extent 3 (unmapped in v until the
+	 * first write). Chains grow E1->E0, E2->E1->E0; the 4th copy-on-write would make
+	 * 3 hops, so E2 is flattened first (E3->E2), and the 5th makes E4->E3->E2.
+	 */
+	sds_pool_get_stats(p, &st0);
+	for (int i = 0; i < 5; i++) {
+		char name[8];
+
+		snprintf(name, sizeof(name), "d%d", i);
+		CU_ASSERT_EQUAL_FATAL(sds_vol_snapshot(p, v, name, &d[i]), 0);
+		md[i] = malloc(img);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(md[i]);
+		memcpy(md[i], mv, img);
+		sv_write(p, v, mv, &r, 3072 + 40 * (uint64_t)i + 3, 2);
+		CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	}
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.flattens - st0.flattens, 1);
+	for (int i = 0; i < 5; i++) {
+		CU_ASSERT(sv_same(p, d[i], md[i], 0, SV_BLOCKS));
+	}
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+
+	/* Deletes in any order leave the others intact; the last one returns every extent. */
+	CU_ASSERT_EQUAL(sds_vol_delete(p, s1), 0);
+	CU_ASSERT(sv_same(p, c1, mc, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_vol_delete(p, d[2]), 0);
+	CU_ASSERT_EQUAL(sds_vol_delete(p, v), 0);
+	for (int i = 0; i < 5; i++) {
+		if (i != 2) {
+			CU_ASSERT(sv_same(p, d[i], md[i], 0, SV_BLOCKS));
+		}
+	}
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_vol_delete(p, c1), 0);
+	for (int i = 0; i < 5; i++) {
+		if (i != 2) {
+			CU_ASSERT_EQUAL(sds_vol_delete(p, d[i]), 0);
+		}
+		free(md[i]);
+	}
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, 0);
+	CU_ASSERT_EQUAL(st.volumes, 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/* A snapshot is durable when it returns, even with no flush before it. */
+	memset(mv, 0, img);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "v2", SV_BLOCKS * BS, &v2), 0);
+	sv_write(p, v2, mv, &r, 10, 200);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_snapshot(p, v2, "s2", &s2), 0);
+	memcpy(ms, mv, img);
+	sv_write(p, v2, mv, &r, 12, 4); /* copy-on-write, never flushed */
+	sds_pool_abandon(p);
+	sds_crashsim_crash(cs, 77, 50, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_find(p, "s2", &s2), 0);
+	CU_ASSERT(sv_same(p, s2, ms, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	sds_crashsim_destroy(cs);
+	free(mv);
+	free(ms);
+	free(mc);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct sds_pool *p;
@@ -822,7 +1025,38 @@ struct crash_result {
 	uint64_t cycles, ops, writes, flushes, checkpoints, reads_checked, read_mismatch;
 	uint64_t violations, eio, grains_rescanned, records_replayed, recreates, batches;
 	uint64_t recovery_ms_max;
+	uint64_t snapshots, snap_deletes, clones, snap_blocks_checked, snap_mismatch;
+	struct sds_pool_stats st;  /* copy-on-write counters, summed over every power cycle */
 };
+
+/* Snapshot under test: its content is frozen (CRC per block) when it is taken. */
+#define NTS 3
+struct tsnap {
+	int used;
+	char name[8];
+	uint64_t id;
+	uint32_t *crc;
+};
+
+/* Blocks of snapshot s that differ from its frozen content (CRC errors count too). */
+static uint64_t
+snap_check(struct sds_pool *p, struct tsnap *s, uint64_t blocks, struct sds_rng *r, uint64_t nsample,
+	   uint64_t *checked)
+{
+	uint8_t *buf = aligned_alloc(BS, BS);
+	uint64_t bad = 0;
+
+	for (uint64_t i = 0; i < (nsample ? nsample : blocks); i++) {
+		uint64_t lba = nsample ? sds_rng_next(r) % blocks : i;
+
+		if (sds_vol_read(p, s->id, lba, 1, buf) != 0 || sds_crc32c_block(buf) != s->crc[lba]) {
+			bad++;
+		}
+		(*checked)++;
+	}
+	free(buf);
+	return bad;
+}
 
 #define NTV 3
 /* 3 x 80 MB = 60 of the pool's 64 extents: recreated volumes reuse freed extents that still hold old data. */
@@ -915,12 +1149,19 @@ tvol_reset(struct tvol *t)
 	}
 }
 
+/*
+ * snaps: volumes of 3 extents (so snapshots, children and parents fit in 64 extents),
+ * and the delete+recreate slot also takes snapshots, deletes them, and replaces a
+ * volume with a clone of a snapshot. Snapshots are checked for exact content.
+ */
 static void
-run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, struct crash_result *res)
+run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, int snaps,
+		 struct crash_result *res)
 {
 	struct tpool tp;
 	struct sds_pool_opts o = { .ckpt_journal_blocks = 24 };
 	struct tvol tv[NTV];
+	struct tsnap ts[NTS];
 	uint8_t *w = aligned_alloc(BS, 256 * BS), *rd = aligned_alloc(BS, 256 * BS);
 	struct sds_recovery_stats rs;
 	struct sds_pool *p;
@@ -928,12 +1169,13 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 
 	memset(res, 0, sizeof(*res));
 	memset(tv, 0, sizeof(tv));
+	memset(ts, 0, sizeof(ts));
 	sds_rng_seed(&r, seed);
 	tpool_make(&tp, ndisks);
 	CU_ASSERT_EQUAL_FATAL(tpool_open(&tp, &r, &o, &p, NULL), 0);
 	for (int i = 0; i < NTV; i++) {
 		snprintf(tv[i].name, sizeof(tv[i].name), "v%d", i);
-		tv[i].blocks = TV_BLOCKS;
+		tv[i].blocks = snaps ? 3ull * SDS_EXTENT_BLOCKS : TV_BLOCKS;
 		/* Multi-disk: v1 prefers HDD (20 extents > the HDD's 16: placement falls back). */
 		tv[i].tier = (ndisks > 1 && i == 1) ? SDS_TIER_HDD : SDS_TIER_ANY;
 		tv[i].shadow = calloc(tv[i].blocks, sizeof(uint32_t));
@@ -997,6 +1239,13 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 					sds_ackcheck_on_flush_ack(tv[i].ac);
 				}
 				res->checkpoints++;
+			} else if (k < 93 && snaps && sds_rng_next(&r) % 3 == 0) {
+				/* Snapshots read their frozen content while volumes change around them. */
+				struct tsnap *s = &ts[sds_rng_next(&r) % NTS];
+
+				if (s->used) {
+					res->snap_mismatch += snap_check(p, s, t->blocks, &r, 16, &res->reads_checked);
+				}
 			} else if (k < 93) {
 				/* Read-your-writes while running. */
 				uint32_t n = 1 + (uint32_t)(sds_rng_next(&r) % 64);
@@ -1009,6 +1258,40 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 					}
 				}
 				res->reads_checked += n;
+			} else if (k < 95 && snaps && sds_rng_next(&r) % 4 != 0) {
+				/* Snapshot, delete a snapshot, or replace t by a clone. All checkpoint. */
+				struct tsnap *s = &ts[sds_rng_next(&r) % NTS];
+				unsigned what = (unsigned)(sds_rng_next(&r) % 3);
+				int done = 1;
+
+				if (!s->used && what != 2) {
+					s->used = 1;
+					snprintf(s->name, sizeof(s->name), "s%d", (int)(s - ts));
+					CU_ASSERT_EQUAL_FATAL(sds_vol_snapshot(p, t->id, s->name, &s->id), 0);
+					s->crc = malloc(t->blocks * sizeof(uint32_t));
+					CU_ASSERT_PTR_NOT_NULL_FATAL(s->crc);
+					memcpy(s->crc, t->shadow, t->blocks * sizeof(uint32_t));
+					res->snapshots++;
+				} else if (s->used && what == 0) {
+					CU_ASSERT_EQUAL_FATAL(sds_vol_delete(p, s->id), 0);
+					free(s->crc);
+					memset(s, 0, sizeof(*s));
+					res->snap_deletes++;
+				} else if (s->used) {
+					CU_ASSERT_EQUAL_FATAL(sds_vol_delete(p, t->id), 0);
+					CU_ASSERT_EQUAL_FATAL(sds_vol_clone(p, s->id, t->name, &t->id), 0);
+					tvol_reset(t);
+					for (uint64_t b = 0; b < t->blocks; b++) {
+						t->shadow[b] = s->crc[b];
+						sds_ackcheck_set_durable(t->ac, b, s->crc[b]);
+					}
+					res->clones++;
+				} else {
+					done = 0; /* nothing to clone: no checkpoint either */
+				}
+				for (int i = 0; i < NTV && done; i++) {
+					sds_ackcheck_on_flush_ack(tv[i].ac);
+				}
 			} else if (k < 95) {
 				/*
 				 * Delete and recreate: the new volume must read all zeroes even though it
@@ -1041,6 +1324,15 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 			CU_ASSERT_EQUAL_FATAL(sds_pool_batch_end(p), 0);
 		}
 		/* Power cut: each pending 4 KB unit survives or not, in any combination. */
+		{
+			struct sds_pool_stats st;
+
+			sds_pool_get_stats(p, &st);
+			res->st.cow_extents += st.cow_extents;
+			res->st.cow_grain_copies += st.cow_grain_copies;
+			res->st.flattens += st.flattens;
+			res->st.flatten_grains += st.flatten_grains;
+		}
 		sds_pool_abandon(p);
 		tpool_crash(&tp, &r, crash_flags);
 		if (tpool_open(&tp, &r, &o, &p, &rs) != 0 || rs.disks != (uint32_t)ndisks) {
@@ -1067,9 +1359,19 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 					(unsigned long)rep.first_bad_lba, (unsigned long)vr.eio);
 			}
 		}
+		for (int i = 0; i < NTS; i++) {
+			if (ts[i].used) {
+				CU_ASSERT_EQUAL_FATAL(sds_vol_find(p, ts[i].name, &ts[i].id), 0);
+				res->snap_mismatch += snap_check(p, &ts[i], tv[0].blocks, &r, c % 500 == 499 ? 0 : 64,
+								 &res->snap_blocks_checked);
+			}
+		}
 		res->cycles++;
 	}
 	sds_pool_close(p);
+	for (int i = 0; i < NTS; i++) {
+		free(ts[i].crc);
+	}
 	for (int i = 0; i < NTV; i++) {
 		sds_ackcheck_destroy(tv[i].ac);
 		free(tv[i].shadow);
@@ -1080,14 +1382,14 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 }
 
 static void
-crash_torture(int ndisks, uint64_t seed)
+crash_torture(int ndisks, uint64_t seed, int snaps)
 {
 	const char *env = getenv("SDS_POOL_CRASH_CYCLES");
 	uint64_t cycles = env ? strtoull(env, NULL, 10) : 10000;
 	struct crash_result res;
 	time_t t0 = time(NULL);
 
-	run_crash_cycles(ndisks, cycles, seed, 0, &res);
+	run_crash_cycles(ndisks, cycles, seed, 0, snaps, &res);
 	printf("\n    %d disk%s, %lu power cuts, %lu ops (%lu writes, %lu flushes, %lu checkpoints, %lu volume delete+recreate)"
 	       "\n    %lu cycles in group-commit batches"
 	       "\n    recovery: %lu journal records replayed, %lu grains rescanned, slowest %lu ms"
@@ -1098,7 +1400,17 @@ crash_torture(int ndisks, uint64_t seed)
 	       (unsigned long)res.grains_rescanned, (unsigned long)res.recovery_ms_max,
 	       (unsigned long)res.reads_checked, (unsigned long)res.read_mismatch, (unsigned long)res.violations,
 	       (unsigned long)res.eio, (long)(time(NULL) - t0));
+	if (snaps) {
+		printf("\n    snapshots: %lu taken, %lu deleted, %lu clones; %lu snapshot blocks checked, %lu mismatches"
+		       "\n    copy-on-write: %lu child extents, %lu grains merged, %lu flattens (%lu grains copied) ",
+		       (unsigned long)res.snapshots, (unsigned long)res.snap_deletes, (unsigned long)res.clones,
+		       (unsigned long)res.snap_blocks_checked, (unsigned long)res.snap_mismatch,
+		       (unsigned long)res.st.cow_extents, (unsigned long)res.st.cow_grain_copies,
+		       (unsigned long)res.st.flattens, (unsigned long)res.st.flatten_grains);
+		CU_ASSERT(res.snapshots > 0 && res.clones > 0 && res.st.cow_extents > 0 && res.st.flattens > 0);
+	}
 	CU_ASSERT_EQUAL(res.cycles, cycles);
+	CU_ASSERT_EQUAL(res.snap_mismatch, 0);
 	CU_ASSERT_EQUAL(res.read_mismatch, 0);
 	CU_ASSERT_EQUAL(res.violations, 0);
 	CU_ASSERT_EQUAL(res.eio, 0);
@@ -1107,22 +1419,28 @@ crash_torture(int ndisks, uint64_t seed)
 static void
 test_pool_crash_torture(void)
 {
-	crash_torture(1, 0x5d5c0ffee);
+	crash_torture(1, 0x5d5c0ffee, 0);
 }
 
 static void
 test_pool_crash_torture_multidisk(void)
 {
-	crash_torture(3, 0x3d15c5);
+	crash_torture(3, 0x3d15c5, 0);
 }
 
 /* The oracle must be able to fail: drives that tear 4 KB writes break the 3.5 assumption. */
+static void
+test_pool_crash_torture_snapshots(void)
+{
+	crash_torture(3, 0x5ea9c10e, 1);
+}
+
 static void
 test_pool_crash_detects_tearing(void)
 {
 	struct crash_result res;
 
-	run_crash_cycles(1, 300, 0x7ea5, SDS_CS_CRASH_TEAR_SECTORS, &res);
+	run_crash_cycles(1, 300, 0x7ea5, SDS_CS_CRASH_TEAR_SECTORS, 0, &res);
 	printf("\n    tear mode: %lu violations + %lu CRC errors in %lu cycles (expected > 0) ",
 	       (unsigned long)res.violations, (unsigned long)res.eio, (unsigned long)res.cycles);
 	CU_ASSERT(res.violations + res.eio > 0);
@@ -1145,8 +1463,10 @@ main(void)
 	CU_add_test(s, "pool: ENOSPC, CRC error on corruption", test_pool_enospc_and_crc);
 	CU_add_test(s, "pool: journal wrap, many checkpoints", test_pool_journal_wrap);
 	CU_add_test(s, "pool: multi-disk add, placement, tiers, member matching", test_pool_multidisk);
+	CU_add_test(s, "pool: snapshots, clones, copy-on-write, flattening", test_pool_snapshots);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
+	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);
 	CU_add_test(s, "pool: crash oracle detects torn writes", test_pool_crash_detects_tearing);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

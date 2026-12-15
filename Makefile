@@ -9,8 +9,12 @@ ENV       := PATH=$(ROOT)/.tools/bin:$$PATH \
 # Shared libraries keep link lines simple; tests off to cut build time.
 # (Examples stay on: the SPDK fio plugin is built as an example.)
 FIO_DIR   := $(ROOT)/third_party/fio
+# SPDK_ARCH: x86-64-v3 (AVX2, Haswell 2013+) so one build runs on any current server;
+# "native" would tie the binaries to the build machine's CPU (a laptop build died on
+# dev-22's Xeon Gold 6252 for lack of VPCLMULQDQ).
+SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
-                  --with-fio=$(FIO_DIR) --without-crypto
+                  --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
 .PHONY: all fio spdk dataplane controlplane smoke test e2e bench clean distclean FORCE
 all: dataplane controlplane

@@ -117,7 +117,9 @@ sds_ett_entry_consistent(const struct sds_ett *t, uint32_t slot)
 	const sds_ett_entry_t *e = &t->e[slot];
 
 	return e->extent_id == (uint64_t)slot + 1 && e->disk_id == d->disk_id && e->media_tier == d->media_tier &&
-	       e->phys_ref == d->data_start + (uint64_t)(slot - d->base) * SDS_EXTENT_BLOCKS && e->refcount == 1;
+	       e->phys_ref == d->data_start + (uint64_t)(slot - d->base) * SDS_EXTENT_BLOCKS && e->refcount >= 1 &&
+	       e->parent_extent_id != e->extent_id && e->parent_extent_id <= t->n &&
+	       (e->owned_grains & e->zeroed_grains) == 0;
 }
 
 int
@@ -149,6 +151,20 @@ sds_ett_set_alloc(struct sds_ett *t, uint64_t id)
 		t->d[sds_ett_slot_disk(t, (uint32_t)(id - 1))].nvalid++;
 		t->nvalid++;
 	}
+	return 0;
+}
+
+int
+sds_ett_set_alloc_child(struct sds_ett *t, uint64_t id, uint64_t parent)
+{
+	if (id == 0 || id > t->n || parent == 0 || parent > t->n || parent == id) {
+		return -EINVAL;
+	}
+	if (t->e[id - 1].flags & SDS_ETT_VALID) {
+		return t->e[id - 1].parent_extent_id == parent ? 0 : -EINVAL;
+	}
+	sds_ett_set_alloc(t, id);
+	t->e[id - 1].parent_extent_id = parent;
 	return 0;
 }
 

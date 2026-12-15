@@ -15,8 +15,12 @@
  *   sds_pool_info   {}                  pool statistics, per-disk usage
  *   sds_vol_create  {name, size_mb, tier?}  new thin volume -> bdev <name>; tier = preferred
  *                                       media (default: any disk)
- *   sds_vol_delete  {name}              unregister the bdev, delete the volume
- *   sds_vol_list    {}
+ *   sds_vol_snapshot {volume, name}     read-only point-in-time copy -> bdev <name>
+ *                                       (writes not supported); shares data, costs no space
+ *   sds_vol_clone   {snapshot, name}    writable volume starting as a copy of a snapshot
+ *   sds_vol_delete  {name}              unregister the bdev, delete the volume or snapshot
+ *                                       (the others that share its data are unaffected)
+ *   sds_vol_list    {}                  with snapshot, origin, shared_mb
  */
 #ifndef SDS_BDEV_SDSVOL_H
 #define SDS_BDEV_SDSVOL_H
@@ -35,6 +39,8 @@ void bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier,
 /* "nvme" / "ssd" / "hdd" -> enum sds_media_tier, "any" or NULL -> SDS_TIER_ANY; -1 if unknown. */
 int bdev_sdsvol_parse_tier(const char *s);
 void bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_vol_snapshot(const char *volume, const char *name, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_vol_clone(const char *snapshot, const char *name, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_list(struct spdk_jsonrpc_request *req);
 
 #endif

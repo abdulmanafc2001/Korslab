@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# End-to-end test: a thin volume on a two-disk pool, served over NVMe/TCP, survives a
-# target crash.
+# End-to-end test: a thin volume and its snapshot on a two-disk pool, served over
+# NVMe/TCP, survive a target crash; a clone diverges without touching the snapshot.
 #
 #   1. format a sparse Tier 0 (NVMe) pool image, create the pool
 #   2. start sds_dataplane, open the pool, add a second (HDD) disk image, create a thin
 #      volume (its extents spread over both disks), export it over NVMe/TCP
 #   3. build an ext4 filesystem image with test files (mkfs.ext4 -d, no root needed)
 #   4. copy it onto the volume through the network with an SPDK NVMe/TCP initiator (spdk_dd)
-#   5. kill -9 the target (no clean shutdown, no final checkpoint)
-#   6. restart; opening without the HDD must fail; reopen with both disks, passed in the
+#   5. snapshot the volume, then overwrite its first 64 MiB (copy-on-write) over NVMe/TCP
+#   6. kill -9 the target (no clean shutdown, no final checkpoint)
+#   7. restart; opening without the HDD must fail; reopen with both disks, passed in the
 #      other order (journal replay), export again
-#   7. read the volume back over NVMe/TCP, fsck it, and compare every file's checksum
-#   8. quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
+#   8. read the snapshot back: identical to the filesystem image, fsck it, compare every
+#      file's checksum; the volume holds the new 64 MiB followed by the old data
+#   9. clone the snapshot, write into the clone; the snapshot is unchanged and refuses writes
+#  10. delete clone1 and snap1, then a quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
 #
 # No root, no kernel NVMe/TCP driver and no hugepages needed (WSL2 friendly).
 #   scripts/test-nvmf-volume.sh [workdir]        default workdir: build/nvmf-test
@@ -23,6 +26,8 @@ BUILD="$ROOT/build"
 WORK="${1:-$BUILD/nvmf-test}"
 SOCK="$WORK/sds.sock"
 PORT="${SDS_NVMF_PORT:-4420}"
+# SDS_HUGE=1 uses real hugepages (a server or k8s pod); the default --no-huge suits WSL.
+if [[ "${SDS_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
 NQN="nqn.2026-12.io.sds:vol1"
 RPC=("$ROOT/scripts/rpc_call.py" -s "$SOCK")
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -40,7 +45,7 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
 
 start_target() {
-  "$BUILD/sds_dataplane" --no-huge -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
+  "$BUILD/sds_dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
   TGT_PID=$!
   for _ in $(seq 100); do
     [[ -S "$SOCK" ]] && "${RPC[@]}" spdk_get_version >/dev/null 2>&1 && return 0
@@ -50,20 +55,51 @@ start_target() {
   echo "target did not come up"; exit 1
 }
 
-export_volume() {
+add_ns() {  # namespaces are numbered in the order they are added: vol1 n1, snap1 n2, clone1 n3
+  "${RPC[@]}" nvmf_subsystem_add_ns "{\"nqn\":\"$NQN\",\"namespace\":{\"bdev_name\":\"$1\"}}" >/dev/null
+}
+
+export_volume() {  # export_volume bdev...
   "${RPC[@]}" nvmf_create_transport '{"trtype":"TCP"}' >/dev/null
   "${RPC[@]}" nvmf_create_subsystem "{\"nqn\":\"$NQN\",\"allow_any_host\":true,\"serial_number\":\"SDS00000000000001\",\"model_number\":\"SDS Thin Volume\"}" >/dev/null
-  "${RPC[@]}" nvmf_subsystem_add_ns "{\"nqn\":\"$NQN\",\"namespace\":{\"bdev_name\":\"vol1\"}}" >/dev/null
+  for b in "$@"; do add_ns "$b"; done
   "${RPC[@]}" nvmf_subsystem_add_listener "{\"nqn\":\"$NQN\",\"listen_address\":{\"trtype\":\"tcp\",\"adrfam\":\"ipv4\",\"traddr\":\"127.0.0.1\",\"trsvcid\":\"$PORT\"}}" >/dev/null
-  echo "exported vol1 as $NQN on 127.0.0.1:$PORT"
+  echo "exported $* as $NQN on 127.0.0.1:$PORT"
+}
+
+dd_nvmf() {  # dd_nvmf logname spdk_dd-args...
+  local log="$1"; shift
+  "$SPDK/build/bin/spdk_dd" "${NOHUGE[@]}" -s 512 -m 0x2 --json initiator.json --bs 1048576 "$@" >"$log" 2>&1
+}
+
+# spdk_dd never sends FLUSH: without one, a crash may lose its last writes (as on any disk
+# with a write cache). A FLUSH command per namespace over NVMe/TCP makes them durable.
+flush_nvmf() {
+  "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m 0x2 --json initiator.json -q 1 -o 4096 -w flush -t 1 \
+    >flush.log 2>&1 || { tail -20 flush.log; exit 1; }
+}
+
+vols() {
+  "${RPC[@]}" sds_vol_list | python3 -c "$(cat <<'PY'
+import json, sys
+for v in json.load(sys.stdin):
+    kind = "snapshot" if v["snapshot"] else ("clone" if "origin" in v else "volume")
+    org = f" of {v['origin']}" if "origin" in v else ""
+    print(f"  {v['name']:<7} {kind + org:<18} {v['size_mb']:>5} MiB  allocated {v['allocated_mb']:>4} MiB"
+          f"  shared {v['shared_mb']:>4} MiB")
+PY
+)"
 }
 
 mkdir -p "$WORK"
 cd "$WORK"
-rm -f -- pool.img hdd.img fs.img readback.img target.log "$SOCK"
+rm -f -- pool.img hdd.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img target.log "$SOCK"
 rm -rf -- files out
+# enable_flush: SPDK's initiator completes FLUSH locally unless told otherwise (default off);
+# the Linux initiator always sends it when the namespace reports a volatile write cache.
 cat >initiator.json <<EOF
-{"subsystems":[{"subsystem":"bdev","config":[{"method":"bdev_nvme_attach_controller",
+{"subsystems":[{"subsystem":"bdev","config":[{"method":"bdev_nvme_set_options","params":{"enable_flush":true}},
+ {"method":"bdev_nvme_attach_controller",
  "params":{"name":"Nvme0","trtype":"tcp","adrfam":"ipv4","traddr":"127.0.0.1","trsvcid":"$PORT","subnqn":"$NQN"}}]}]}
 EOF
 
@@ -91,7 +127,7 @@ start_target
 truncate -s 2G hdd.img
 "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 "${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
-export_volume
+export_volume vol1
 
 step "3. build an ext4 filesystem image with test files"
 mkdir -p files/docs files/bin
@@ -104,8 +140,7 @@ echo "$(wc -l <files.md5) files, $(du -sh files | cut -f1) of data, 256 MiB file
 
 step "4. write the filesystem onto vol1 over NVMe/TCP"
 t0=$(date +%s.%N)
-"$SPDK/build/bin/spdk_dd" --no-huge -s 512 -m 0x2 --json initiator.json --if fs.img --ob Nvme0n1 --bs 1048576 \
-  >dd-write.log 2>&1 || { tail -20 dd-write.log; exit 1; }
+dd_nvmf dd-write.log --if fs.img --ob Nvme0n1 || { tail -20 dd-write.log; exit 1; }
 t1=$(date +%s.%N)
 grep -o "Copying: .*" dd-write.log | tail -1 || true
 echo "write: $(python3 -c "print(f'{256/($t1-$t0):.0f}')") MiB/s end to end (includes initiator start-up)"
@@ -113,12 +148,22 @@ echo "write: $(python3 -c "print(f'{256/($t1-$t0):.0f}')") MiB/s end to end (inc
 echo "vol1's extents over the two disks:"
 disks
 
-step "5. kill -9 the target (no clean shutdown, no final checkpoint)"
+step "5. snapshot vol1, then overwrite its first 64 MiB over NVMe/TCP (copy-on-write)"
+"${RPC[@]}" sds_vol_snapshot '{"volume":"vol1","name":"snap1"}' >/dev/null
+add_ns snap1
+head -c $((64 << 20)) /dev/urandom >junk.img
+dd_nvmf dd-junk.log --if junk.img --ob Nvme0n1 || { tail -20 dd-junk.log; exit 1; }
+flush_nvmf
+echo "64 MiB overwrite written and flushed"
+vols
+"${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool: extents used", d["extents_used"])'
+
+step "6. kill -9 the target (no clean shutdown, no final checkpoint)"
 kill -9 "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
 rm -f -- "$SOCK"
 echo "killed"
 
-step "6. restart and reopen the pool (journal replay)"
+step "7. restart and reopen the pool (journal replay)"
 start_target
 if "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\"}" >open-missing.log 2>&1; then
   echo "opening without the HDD member succeeded: WRONG"; exit 1
@@ -126,26 +171,66 @@ fi
 echo "open without the HDD refused: $(grep -o 'disk [0-9]* is missing' target.log | tail -1)"
 # Members in the other order: the Tier 0 disk is found by its superblock, not its position.
 "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\"]}" | tr -d '\n ' ; echo
-export_volume
+export_volume vol1 snap1
 
-step "7. read vol1 back over NVMe/TCP and verify"
-"$SPDK/build/bin/spdk_dd" --no-huge -s 512 -m 0x2 --json initiator.json --ib Nvme0n1 --of readback.img --bs 1048576 \
-  --count 256 >dd-read.log 2>&1 || { tail -20 dd-read.log; exit 1; }
-if cmp -s fs.img readback.img; then echo "image: identical to what was written (256 MiB)"; else echo "image: DIFFERENT"; exit 1; fi
-e2fsck -fn readback.img >fsck.log 2>&1 || { cat fsck.log; echo "fsck failed"; exit 1; }
+step "8. read snap1 and vol1 back over NVMe/TCP and verify"
+dd_nvmf dd-read.log --ib Nvme0n2 --of snap-readback.img --count 256 || { tail -20 dd-read.log; exit 1; }
+if cmp -s fs.img snap-readback.img; then echo "snap1: identical to the filesystem written before the snapshot (256 MiB)"; else echo "snap1: DIFFERENT"; exit 1; fi
+dd_nvmf dd-read.log --ib Nvme0n1 --of readback.img --count 256 || { tail -20 dd-read.log; exit 1; }
+if cmp -s -n $((64 << 20)) junk.img readback.img && cmp -s -i $((64 << 20)) fs.img readback.img; then
+  echo "vol1:  first 64 MiB = the overwrite, remaining 192 MiB = the original filesystem"
+else
+  echo "vol1: DIFFERENT"; exit 1
+fi
+e2fsck -fn snap-readback.img >fsck.log 2>&1 || { cat fsck.log; echo "fsck failed"; exit 1; }
 tail -1 fsck.log
 mkdir -p out
 while read -r sum path; do
   p="${path#./}"
   mkdir -p "out/$(dirname "$p")"
-  debugfs -R "dump /$p out/$p" readback.img >/dev/null 2>&1
+  debugfs -R "dump /$p out/$p" snap-readback.img >/dev/null 2>&1
 done <files.md5
-(cd out && md5sum -c --quiet ../files.md5) && echo "files: all $(wc -l <files.md5) checksums match"
-debugfs -R "cat /hello.txt" readback.img 2>/dev/null
+(cd out && md5sum -c --quiet ../files.md5) && echo "files in snap1: all $(wc -l <files.md5) checksums match"
+debugfs -R "cat /hello.txt" snap-readback.img 2>/dev/null
 
-step "8. bdevperf over NVMe/TCP (4 KB, QD 32, 5 s each)"
+step "9. clone snap1, write 8 MiB into the clone at 100 MiB; snap1 must not change"
+"${RPC[@]}" sds_vol_clone '{"snapshot":"snap1","name":"clone1"}' >/dev/null
+add_ns clone1
+head -c $((8 << 20)) /dev/urandom >junk2.img
+dd_nvmf dd-clone.log --if junk2.img --ob Nvme0n3 --seek 100 || { tail -20 dd-clone.log; exit 1; }
+dd_nvmf dd-read.log --ib Nvme0n3 --of clone-readback.img --count 256 || { tail -20 dd-read.log; exit 1; }
+python3 - <<'PY' || exit 1
+fs, cl, j2 = (open(f, "rb").read() for f in ("fs.img", "clone-readback.img", "junk2.img"))
+a, b = 100 << 20, 108 << 20
+ok = cl[:a] == fs[:a] and cl[a:b] == j2 and cl[b:] == fs[b:]
+print("clone1: snapshot data with the 8 MiB write at 100 MiB" if ok else "clone1: DIFFERENT")
+raise SystemExit(0 if ok else 1)
+PY
+# spdk_dd exits 0 even when writes fail: look for the refusal on both sides.
+dd_nvmf dd-snapw.log --if junk2.img --ob Nvme0n2 --count 1 || true
+if grep -q "INTERNAL DEVICE ERROR" dd-snapw.log && grep -q "sds_vol snap1: .* Read-only file system" target.log; then
+  echo "snap1: write refused (read-only)"
+else
+  echo "write to snap1 was not refused: WRONG"; exit 1
+fi
+dd_nvmf dd-read.log --ib Nvme0n2 --of snap-readback.img --count 256 || { tail -20 dd-read.log; exit 1; }
+cmp -s fs.img snap-readback.img && echo "snap1: still identical" || { echo "snap1: CHANGED"; exit 1; }
+vols
+
+step "10. delete clone1 and snap1, then bdevperf over NVMe/TCP (4 KB, QD 32, 5 s each)"
+# Take the namespaces down first, then free the volumes: the space they held
+# goes back to the pool and bdevperf below only sees vol1.
+for nsid in 3 2; do
+  "${RPC[@]}" nvmf_subsystem_remove_ns "{\"nqn\":\"$NQN\",\"nsid\":$nsid}" >/dev/null
+done
+before=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
+for v in clone1 snap1; do "${RPC[@]}" sds_vol_delete "{\"name\":\"$v\"}" >/dev/null; done
+after=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
+echo "deleted clone1 and snap1: extents in use $before -> $after"
+[[ "$after" -lt "$before" ]] || { echo "delete freed nothing: WRONG"; exit 1; }
+vols
 for wl in randwrite randread; do
-  "$SPDK/build/examples/bdevperf" --no-huge -s 512 -m 0x2 --json initiator.json -q 32 -o 4096 -w $wl -t 5 \
+  "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m 0x2 --json initiator.json -q 32 -o 4096 -w $wl -t 5 \
     >"perf-$wl.log" 2>&1 || { tail -20 "perf-$wl.log"; exit 1; }
   python3 - "$wl" "perf-$wl.log" <<'PY'
 import re, sys

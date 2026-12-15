@@ -34,6 +34,9 @@ void sds_ackcheck_destroy(struct sds_ackcheck *ac);
 /* Call when a write of nblocks x 4 KB completes successfully. */
 int sds_ackcheck_on_write_ack(struct sds_ackcheck *ac, uint64_t lba, uint32_t nblocks, const void *buf,
 			      int durable);
+/* Set a block's durable value directly (e.g. a clone starts as its snapshot's data). */
+void sds_ackcheck_set_durable(struct sds_ackcheck *ac, uint64_t lba, uint32_t crc);
+
 /* Call when a flush completes: everything acknowledged before it is now required. */
 void sds_ackcheck_on_flush_ack(struct sds_ackcheck *ac);
 

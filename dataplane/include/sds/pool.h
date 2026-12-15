@@ -41,6 +41,21 @@
  * applied locally) closes that gap at the cost of one journal write per grain per epoch.
  *
  * Reads verify every block against its BIR CRC and return -EIO on mismatch.
+ *
+ * Snapshots and clones (spec 4.2, 4.3): a snapshot is a read-only volume whose map is a
+ * copy of the source's map at that moment; every extent it references gains a refcount
+ * (eager, not the spec's lazy per-leaf increment: one checkpoint, O(mapped extents)).
+ * A clone is a writable volume made the same way from a snapshot. A write to an extent
+ * with refcount > 1 first allocates a child extent (parent = the shared one, no grains)
+ * and remaps the volume to it (one journal record); the child's grains are then filled
+ * by the normal first-write rule, merging the parent's data for partial writes (a 4 KB
+ * write copies 64 KB, not 4 MB). Unowned grains read through the parent chain.
+ *
+ * Flattening keeps chains short: before a copy-on-write whose parent would be more than
+ * SDS_COW_MAX_DEPTH hops from data, and when a child owns 75% of its grains, the
+ * remaining grains are copied into the extent (first-write rule: data, flush, OWN
+ * records) and then an UNPARENT record drops the parent reference. Both run inline on
+ * the write path (bounded: at most 63 grains, once per extent).
  */
 #ifndef SDS_POOL_H
 #define SDS_POOL_H
@@ -89,6 +104,9 @@ struct sds_pool_stats {
 	uint64_t reads, writes, flushes, crc_errors;
 	uint32_t disks;
 	uint64_t tier_fallbacks;   /* extents placed outside the volume's preferred tier */
+	uint64_t cow_extents;      /* child extents allocated by copy-on-write */
+	uint64_t cow_grain_copies; /* partial first writes that merged a parent's grain */
+	uint64_t flattens, flatten_grains;
 };
 
 struct sds_disk_info {
@@ -109,6 +127,9 @@ struct sds_vol_info {
 	uint64_t size_blocks;
 	uint64_t mapped_extents;
 	uint8_t tier;              /* preferred media tier or SDS_TIER_ANY */
+	uint8_t snapshot;          /* read-only point-in-time copy */
+	uint64_t origin_id;        /* snapshot: its source volume; clone: its snapshot; else 0 */
+	uint64_t shared_extents;   /* mapped extents also used by another volume or as a parent */
 };
 
 /* Initialise an empty pool on a formatted Tier 0 disk (writes checkpoint 1). */
@@ -149,7 +170,16 @@ void sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16]);
 int sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id);
 /* With a preferred media tier (enum sds_media_tier or SDS_TIER_ANY). */
 int sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id);
+/* Deleting a volume or snapshot never affects the others: shared extents stay until unused. */
 int sds_vol_delete(struct sds_pool *p, uint64_t vol_id);
+/*
+ * Read-only point-in-time copy of a volume (not of a snapshot: -EINVAL). Writes a
+ * checkpoint, so it is durable on return and holds everything acknowledged before it.
+ * Writes to a snapshot fail with -EROFS.
+ */
+int sds_vol_snapshot(struct sds_pool *p, uint64_t vol_id, const char *name, uint64_t *snap_id);
+/* Writable volume that starts as a copy of a snapshot (-EINVAL if src is not one). */
+int sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *clone_id);
 int sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id);
 /* Fills up to max entries; returns the number of volumes. */
 int sds_vol_list(struct sds_pool *p, struct sds_vol_info *out, int max);
@@ -180,8 +210,10 @@ int sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uin
 int sds_pool_sync_marks(struct sds_pool *p);
 
 /*
- * Structural self-check (tests): maps reference valid extents, no extent mapped twice,
- * every extent's disk and HOME location match its slot.
+ * Structural self-check (tests): maps reference valid extents, no extent mapped twice
+ * by one volume, every refcount equals its map + child references (no leaks), parent
+ * chains are at most SDS_COW_MAX_DEPTH long, every extent's disk and HOME location
+ * match its slot.
  */
 int sds_pool_check(struct sds_pool *p);
 

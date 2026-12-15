@@ -110,6 +110,15 @@ sds_ackcheck_on_write_ack(struct sds_ackcheck *ac, uint64_t lba, uint32_t nblock
 }
 
 void
+sds_ackcheck_set_durable(struct sds_ackcheck *ac, uint64_t lba, uint32_t crc)
+{
+	if (lba < ac->num_blocks) {
+		ac->b[lba].durable = crc;
+		ac->b[lba].ncand = 0;
+	}
+}
+
+void
 sds_ackcheck_on_flush_ack(struct sds_ackcheck *ac)
 {
 	for (uint64_t i = 0; i < ac->ndirty; i++) {
