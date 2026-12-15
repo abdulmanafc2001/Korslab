@@ -6,7 +6,7 @@ Specification: `docs/Low-Level Architecture_ Custom C_SPDK Distributed Storage S
 ## Layout
 | Path | What |
 |---|---|
-| `dataplane/` | C11 + SPDK data plane (pool, journal, ETT, B+ tree, Nexus) |
+| `dataplane/` | C11 + SPDK data plane (pool, journal, ETT, B+ tree, Nexus routing) |
 | `controlplane/` | Go control plane (agent, etcd schema, placement, CSI) |
 | `tests/` | unit tests, crash simulator, fio profiles |
 | `third_party/spdk` | SPDK, pinned to the v26.01 LTS release (git submodule) |
@@ -31,11 +31,12 @@ Requires Go 1.26+ for the control plane.
 |---|---|
 | `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier}`, `sds_vol_create {name, size_mb, tier?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_restore {volume, snapshot}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
 | `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
+| `scripts/rpc_call.py -s sock sds_nexus_info '{"name":"vol1"}'` | show a volume's Nexus: UUID, 256 MiB segments, PG count and the target of each PG (`sds_nexus_list` for all volumes) |
 | `build/sds_disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
 | `build/sds_disk pool-create <dev>` | create an empty pool on a `--tier0` disk |
 | `build/sds_disk pool-info <dev> [dev...]` | open a pool from all its disks, any order (runs recovery); list disks and volumes |
 | `build/sds_disk pool-add-disk <pool devs...> --add <dev> --tier nvme\|ssd\|hdd` | format a disk as a data disk of the pool (NVMe, SSD or HDD) and add it |
-| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD pool over NVMe/TCP: ext4 image written, snapshot taken and the volume overwritten, target killed, journal replayed, volume + snapshot verified file by file, clone written, snapshot writes refused, volume restored from the snapshot, clone and snapshot deleted. `SDS_HUGE=1` uses real hugepages (servers, k8s pods) |
+| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD pool over NVMe/TCP: every volume reports its Nexus (UUID, 256 MiB segments, PG count), a 100 GiB thin volume derives two PGs, an I/O across the 256 MiB segment boundary is split and verified, ext4 image written, snapshot taken and the volume overwritten, target killed, journal replayed, volume + snapshot verified file by file, clone written, snapshot writes refused, volume restored from the snapshot, clone and snapshot deleted. `SDS_HUGE=1` uses real hugepages (servers, k8s pods) |
 | `build/sds_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
 | `build/sds-agent` | node agent: registers the node in etcd, keeps a liveness lease |
 | `build/sds-ctl node list` | cluster membership and liveness |

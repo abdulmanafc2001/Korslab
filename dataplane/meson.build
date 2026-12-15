@@ -51,6 +51,12 @@ pool_lib = static_library('sds_pool',
   dependencies : [format_dep])
 pool_dep = declare_dependency(link_with : pool_lib, dependencies : format_dep)
 
+# Nexus: per-volume segment -> PG -> target routing (Phase 1: one local shard).
+nexus_lib = static_library('sds_nexus',
+  'src/nexus/nexus.c',
+  include_directories : sds_inc)
+nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : sds_inc)
+
 cunit = dependency('cunit')
 test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
   dependencies : [crashsim_dep, cunit],
@@ -66,6 +72,11 @@ test_pool = executable('test_pool', '../tests/unit/test_pool.c',
   dependencies : [pool_dep, cunit],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('pool', test_pool, timeout : 1200)
+
+test_nexus = executable('test_nexus', '../tests/unit/test_nexus.c',
+  dependencies : [nexus_dep, cunit],
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+test('nexus', test_nexus, timeout : 300)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
@@ -93,9 +104,9 @@ test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_paralle
 bdev_sdsvol_lib = static_library('sds_bdev_sdsvol',
   'src/bdev_sdsvol/bdev_sdsvol.c', 'src/bdev_sdsvol/bdev_sdsvol_rpc.c',
   include_directories : sds_inc,
-  dependencies : [pool_dep, spdk_bdev_deps])
+  dependencies : [pool_dep, nexus_dep, spdk_bdev_deps])
 bdev_sdsvol_dep = declare_dependency(link_whole : bdev_sdsvol_lib,
-  dependencies : [pool_dep, spdk_bdev_deps])
+  dependencies : [pool_dep, nexus_dep, spdk_bdev_deps])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.

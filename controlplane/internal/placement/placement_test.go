@@ -219,3 +219,28 @@ func TestGateMovementOnAddAndRemove(t *testing.T) {
 		t.Errorf("remove moved %.2fx the minimum (gate 1.2x)", got2/float64(lost))
 	}
 }
+
+// The data plane's Nexus hashes the 16-byte binary volume UUID. These vectors are
+// also in tests/unit/test_nexus.c; they fail if either implementation drifts.
+func TestSegmentToPGParityWithC(t *testing.T) {
+	vol := []byte{0x0b, 0x5c, 0x3a, 0x5e, 0x6a, 0x3e, 0x4d, 0x43,
+		0x9a, 0x43, 0x0c, 0x1f, 0x6f, 0x1c, 0x7a, 0x11}
+	segments := []uint64{0, 1, 2, 3, 7, 15, 16, 255, 256, 4096}
+	keys := []uint64{0x36a4ef80e265da4d, 0xd2d246315fd93ddc, 0x82603a7172a1a9af,
+		0x369fe085029c641a, 0x94e17aa8ca34a1a3, 0x715a0e3d160bccfe,
+		0x618a2013a2343c9c, 0x9c611f77e7722bbc, 0x0649c034d21e95c9,
+		0x6232d74438a64a5e}
+	want16 := []uint32{1, 0, 5, 9, 6, 7, 12, 4, 4, 3}
+	want256 := []uint32{215, 194, 205, 33, 24, 7, 86, 224, 37, 201}
+	for i, s := range segments {
+		if got := SegmentKey(vol, s); got != keys[i] {
+			t.Fatalf("segment %d key %#x, want %#x", s, got, keys[i])
+		}
+		if got := SegmentToPG(vol, s, 16); got != want16[i] {
+			t.Fatalf("segment %d -> PG %d, want %d (16 PGs)", s, got, want16[i])
+		}
+		if got := SegmentToPG(vol, s, 256); got != want256[i] {
+			t.Fatalf("segment %d -> PG %d, want %d (256 PGs)", s, got, want256[i])
+		}
+	}
+}

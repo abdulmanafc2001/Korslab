@@ -234,3 +234,29 @@ rpc_sds_vol_list(struct spdk_jsonrpc_request *req, const struct spdk_json_val *p
 	bdev_sdsvol_vol_list(req);
 }
 SPDK_RPC_REGISTER("sds_vol_list", rpc_sds_vol_list, SPDK_RPC_RUNTIME)
+
+/* ---------------------------------------------------------------- sds_nexus_info / list */
+static void
+rpc_sds_nexus_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_vname r = {};
+
+	if (spdk_json_decode_object(params, rpc_vname_dec, SPDK_COUNTOF(rpc_vname_dec), &r)) {
+		invalid(req);
+	} else {
+		bdev_sdsvol_nexus_info(r.name, req);
+	}
+	free(r.name);
+}
+SPDK_RPC_REGISTER("sds_nexus_info", rpc_sds_nexus_info, SPDK_RPC_RUNTIME)
+
+static void
+rpc_sds_nexus_list(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	if (params) {
+		invalid(req);
+		return;
+	}
+	bdev_sdsvol_nexus_list(req);
+}
+SPDK_RPC_REGISTER("sds_nexus_list", rpc_sds_nexus_list, SPDK_RPC_RUNTIME)

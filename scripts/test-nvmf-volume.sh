@@ -92,9 +92,28 @@ PY
 )"
 }
 
+# check_nexus NAME EXPECTED_PG_COUNT READ_ONLY
+check_nexus() {
+  "${RPC[@]}" sds_nexus_info "{\"name\":\"$1\"}" | python3 -c "$(cat <<'PY'
+import json, sys
+n = json.load(sys.stdin)
+pg, ro = int(sys.argv[1]), sys.argv[2] == "true"
+assert n["segment_mb"] == 256, n
+assert n["pg_count"] == pg, n
+assert n["read_only"] == ro, n
+assert n["snapshot"] == ro, n
+assert len(n["targets"]) == n["pg_count"], n
+assert all(t == "local" for t in n["targets"]), n
+print(f"  nexus {n['name']}: {n['pg_count']} PG(s) of {n['segment_mb']} MiB, uuid {n['uuid']},"
+      f" targets {n['targets']}")
+PY
+)" "$2" "$3"
+}
+
 mkdir -p "$WORK"
 cd "$WORK"
-rm -f -- pool.img hdd.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img target.log "$SOCK"
+rm -f -- pool.img hdd.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
+  xseg.img xseg-readback.img target.log "$SOCK"
 rm -rf -- files out
 # enable_flush: SPDK's initiator completes FLUSH locally unless told otherwise (default off);
 # the Linux initiator always sends it when the namespace reports a volatile write cache.
@@ -128,7 +147,14 @@ start_target
 truncate -s 2G hdd.img
 "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 "${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
+check_nexus vol1 1 false
 export_volume vol1
+
+step "2b. a 100 GiB thin volume derives two PGs (spec 3.1) without allocating data"
+"${RPC[@]}" sds_vol_create '{"name":"big1","size_mb":102400}' >/dev/null
+check_nexus big1 2 false
+"${RPC[@]}" sds_vol_delete '{"name":"big1"}' >/dev/null
+echo "big1 deleted (thin: no extents were allocated)"
 
 step "3. build an ext4 filesystem image with test files"
 mkdir -p files/docs files/bin
@@ -151,6 +177,7 @@ disks
 
 step "5. snapshot vol1, then overwrite its first 64 MiB over NVMe/TCP (copy-on-write)"
 "${RPC[@]}" sds_vol_snapshot '{"volume":"vol1","name":"snap1"}' >/dev/null
+check_nexus snap1 1 true
 add_ns snap1
 head -c $((64 << 20)) /dev/urandom >junk.img
 dd_nvmf dd-junk.log --if junk.img --ob Nvme0n1 || { tail -20 dd-junk.log; exit 1; }
@@ -196,6 +223,7 @@ debugfs -R "cat /hello.txt" snap-readback.img 2>/dev/null
 
 step "9. clone snap1, write 8 MiB into the clone at 100 MiB; snap1 must not change"
 "${RPC[@]}" sds_vol_clone '{"snapshot":"snap1","name":"clone1"}' >/dev/null
+check_nexus clone1 1 false
 add_ns clone1
 head -c $((8 << 20)) /dev/urandom >junk2.img
 dd_nvmf dd-clone.log --if junk2.img --ob Nvme0n3 --seek 100 || { tail -20 dd-clone.log; exit 1; }
@@ -228,6 +256,20 @@ cmp -s fs.img restore-readback.img && echo "vol1: identical to snap1 again (the 
   || { echo "vol1 after restore: DIFFERENT"; exit 1; }
 cmp -s fs.img snap-readback.img && echo "snap1: unchanged" || { echo "snap1: CHANGED"; exit 1; }
 vols
+
+step "9c. Nexus splits an I/O that crosses the 256 MiB segment boundary (2 PGs)"
+"${RPC[@]}" sds_vol_create '{"name":"xseg","size_mb":102400}' >/dev/null
+check_nexus xseg 2 false
+add_ns xseg
+head -c $((2 << 20)) /dev/urandom >xseg.img
+dd_nvmf dd-xseg.log --if xseg.img --ob Nvme0n4 --seek 255 || { tail -20 dd-xseg.log; exit 1; }
+flush_nvmf
+dd_nvmf dd-xseg-read.log --ib Nvme0n4 --of xseg-readback.img --skip 255 --count 2 || { tail -20 dd-xseg-read.log; exit 1; }
+cmp -s xseg.img xseg-readback.img && echo "xseg: 2 MiB written across 255/256 MiB read back identical" \
+  || { echo "xseg: DIFFERENT"; exit 1; }
+"${RPC[@]}" nvmf_subsystem_remove_ns "{\"nqn\":\"$NQN\",\"nsid\":4}" >/dev/null
+"${RPC[@]}" sds_vol_delete '{"name":"xseg"}' >/dev/null
+echo "xseg removed and deleted"
 
 step "10. delete clone1 and snap1, then bdevperf over NVMe/TCP (4 KB, QD 32, 5 s each)"
 # Take the namespaces down first, then free the volumes: the space they held

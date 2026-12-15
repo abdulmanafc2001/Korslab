@@ -1,6 +1,9 @@
 /*
  * SPDK bdev module "sds_vol": serves the thin volumes of one storage pool as SPDK
  * block devices, so the NVMe-oF/TCP target (or any SPDK consumer) can export them.
+ * Every registered bdev is a Nexus (spec Section 5.4): client I/O is routed through
+ * 256 MiB segments to placement groups, and each PG points at its volume shard. In
+ * Phase 1 every PG of a volume points at that same local shard (single replica).
  *
  * Threading: the pool engine (sds/pool.h) is synchronous and single-owner. It runs on
  * a dedicated worker thread; reactors only queue requests (bdev_io driver context, no
@@ -23,6 +26,9 @@
  *   sds_vol_delete  {name}              unregister the bdev, delete the volume or snapshot
  *                                       (the others that share its data are unaffected)
  *   sds_vol_list    {}                  with snapshot, origin, shared_mb
+ *   sds_nexus_info  {name}              routing of one volume: UUID, segment size,
+ *                                       pg_count and the target of every PG
+ *   sds_nexus_list  {}                  the same for every volume
  */
 #ifndef SDS_BDEV_SDSVOL_H
 #define SDS_BDEV_SDSVOL_H
@@ -45,5 +51,7 @@ void bdev_sdsvol_vol_snapshot(const char *volume, const char *name, struct spdk_
 void bdev_sdsvol_vol_clone(const char *snapshot, const char *name, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_restore(const char *volume, const char *snapshot, struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_list(struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_nexus_info(const char *name, struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_nexus_list(struct spdk_jsonrpc_request *req);
 
 #endif

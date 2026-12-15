@@ -1,7 +1,9 @@
 /*
  * SPDK bdev module "sds_vol" (see sds/bdev_sdsvol.h). Thin volumes served over
  * NVMe/TCP. One pool per process (one Tier 0 disk plus data disks); the pool engine
- * runs on one worker pthread.
+ * runs on one worker pthread. Every bdev is a Nexus (sds/nexus.h): client I/O is split
+ * at 256 MiB segment boundaries and routed through the volume's PGs to its local shard
+ * (Phase 1 is single-replica, so every PG names the same shard).
  *
  * Known limits of this first version (tracked for Phase 1 follow-up):
  *   - pool disks are files or kernel block devices accessed with pread/pwrite;
@@ -10,6 +12,7 @@
  */
 #include "sds/bdev_sdsvol.h"
 #include "sds/blkdev.h"
+#include "sds/nexus.h"
 #include "sds/pool.h"
 
 #include "spdk/bdev_module.h"
@@ -49,6 +52,7 @@ struct sv_vol {
 	struct spdk_bdev bdev;
 	uint64_t vol_id;
 	bool snap;                     /* read-only snapshot: writes are not supported */
+	struct sds_nexus *nexus;       /* client-facing router for this volume */
 	TAILQ_ENTRY(sv_vol) link;
 };
 
@@ -134,8 +138,8 @@ run_batch(void *list)
 				struct sv_vol *v = io->bdev->ctxt;
 
 				/* Errors surface again when the write itself runs. */
-				(void)sds_vol_prepare_write(g.pool, v->vol_id, io->u.bdev.offset_blocks,
-							    (uint32_t)io->u.bdev.num_blocks);
+				(void)sds_nexus_prepare_write(v->nexus, io->u.bdev.offset_blocks,
+							      (uint32_t)io->u.bdev.num_blocks);
 			}
 		}
 	}
@@ -219,6 +223,38 @@ sv_ctx_size(void)
 	return sizeof(struct sv_work);
 }
 
+/* Nexus target callbacks: the Phase 1 target is the volume's local pool shard. */
+static int
+nexus_read(void *ctx, uint64_t lba, uint32_t nblocks, void *buf)
+{
+	struct sv_vol *v = ctx;
+
+	return sds_vol_read(g.pool, v->vol_id, lba, nblocks, buf);
+}
+
+static int
+nexus_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags)
+{
+	struct sv_vol *v = ctx;
+
+	return sds_vol_write(g.pool, v->vol_id, lba, nblocks, buf, flags);
+}
+
+static int
+nexus_prepare_write(void *ctx, uint64_t lba, uint32_t nblocks)
+{
+	struct sv_vol *v = ctx;
+
+	return sds_vol_prepare_write(g.pool, v->vol_id, lba, nblocks);
+}
+
+static int
+nexus_flush(void *ctx)
+{
+	(void)ctx;
+	return sds_vol_flush(g.pool);
+}
+
 static int
 io_rw(struct sv_vol *v, struct spdk_bdev_io *io)
 {
@@ -234,7 +270,7 @@ io_rw(struct sv_vol *v, struct spdk_bdev_io *io)
 		return -ENOMEM;
 	}
 	if (io->type == SPDK_BDEV_IO_TYPE_READ) {
-		rc = sds_vol_read(g.pool, v->vol_id, lba, n, buf);
+		rc = sds_nexus_read(v->nexus, lba, n, buf);
 		if (rc == 0 && !direct) {
 			spdk_copy_buf_to_iovs(iov, io->u.bdev.iovcnt, buf, len);
 		}
@@ -242,7 +278,7 @@ io_rw(struct sv_vol *v, struct spdk_bdev_io *io)
 		if (!direct) {
 			spdk_copy_iovs_to_buf(buf, len, iov, io->u.bdev.iovcnt);
 		}
-		rc = sds_vol_write(g.pool, v->vol_id, lba, n, buf, 0);
+		rc = sds_nexus_write(v->nexus, lba, n, buf, 0);
 		g.writes_since_ckpt++;
 	}
 	if (!direct) {
@@ -263,7 +299,7 @@ io_run(struct sv_work *w)
 		w->rc = io_rw(v, io);
 		break;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
-		w->rc = sds_vol_flush(g.pool);
+		w->rc = sds_nexus_flush(v->nexus);
 		break;
 	default:
 		w->rc = -ENOTSUP;
@@ -357,6 +393,7 @@ sv_destruct(void *ctx)
 	struct sv_vol *v = ctx;
 
 	TAILQ_REMOVE(&g.vols, v, link);
+	sds_nexus_destroy(v->nexus);
 	free(v->bdev.name);
 	free(v);
 	return 0;
@@ -370,6 +407,9 @@ sv_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_object_begin(w, "sds_vol");
 	spdk_json_write_named_uint64(w, "vol_id", v->vol_id);
 	spdk_json_write_named_bool(w, "snapshot", v->snap);
+	spdk_json_write_named_uint32(w, "pg_count", sds_nexus_get_pg_count(v->nexus));
+	spdk_json_write_named_uint64(w, "segment_mb", SDS_NEXUS_SEGMENT_SIZE >> 20);
+	spdk_json_write_named_bool(w, "read_only", sds_nexus_is_read_only(v->nexus));
 	spdk_json_write_named_string(w, "pool", g.paths[0]);
 	spdk_json_write_object_end(w);
 	return 0;
@@ -386,7 +426,19 @@ static const struct spdk_bdev_fn_table sv_fn_table = {
 static int
 vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
 {
+	struct sds_nexus_target target = {
+		.read = nexus_read,
+		.write = nexus_write,
+		.prepare_write = nexus_prepare_write,
+		.flush = nexus_flush,
+	};
+	struct sds_nexus_opts nopts = {
+		.size_blocks = blocks,
+		.read_only = snap,
+		.target = &target,
+	};
 	struct sv_vol *v = calloc(1, sizeof(*v));
+	uint8_t uuid[16];
 	int rc;
 
 	if (!v || !(v->bdev.name = strdup(name))) {
@@ -395,6 +447,7 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
 	}
 	v->vol_id = vol_id;
 	v->snap = snap;
+	target.ctx = v;
 	v->bdev.product_name = snap ? "SDS Snapshot" : "SDS Thin Volume";
 	v->bdev.module = &sv_if;
 	v->bdev.blocklen = SDS_BLOCK_SIZE;
@@ -402,13 +455,25 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
 	v->bdev.write_cache = 1;   /* acknowledged writes are durable after FLUSH */
 	v->bdev.ctxt = v;
 	v->bdev.fn_table = &sv_fn_table;
-	/* Stable UUID (NVMe namespace UUID/NGUID): pool UUID with the volume id mixed in. */
-	memcpy(&v->bdev.uuid, g.uuid, 16);
+	/*
+	 * Stable volume UUID (NVMe namespace UUID/NGUID): the pool UUID with the volume id
+	 * mixed in. Phase 1 derives it locally; Phase 2 takes the control plane's UUID.
+	 */
+	memcpy(uuid, g.uuid, sizeof(uuid));
 	for (int i = 0; i < 8; i++) {
-		((uint8_t *)&v->bdev.uuid)[8 + i] ^= (uint8_t)(vol_id >> (8 * i));
+		uuid[8 + i] ^= (uint8_t)(vol_id >> (8 * i));
+	}
+	memcpy(&v->bdev.uuid, uuid, sizeof(uuid));
+	memcpy(nopts.volume_uuid, uuid, sizeof(uuid));
+	rc = sds_nexus_create(&v->nexus, &nopts);
+	if (rc) {
+		free(v->bdev.name);
+		free(v);
+		return rc;
 	}
 	rc = spdk_bdev_register(&v->bdev);
 	if (rc) {
+		sds_nexus_destroy(v->nexus);
 		free(v->bdev.name);
 		free(v);
 		return rc;
@@ -1104,4 +1169,73 @@ bdev_sdsvol_vol_list(struct spdk_jsonrpc_request *req)
 		return;
 	}
 	submit(w, list_run, list_done, req);
+}
+
+/* ---------------------------------------------------------------- Nexus routing */
+/*
+ * Phase 1 has one target per volume (its local pool shard), so every PG of a volume
+ * points at that same shard. The per-PG array is real routing data: Phase 2 only
+ * replaces entries with remote node names; the I/O path and this report stay the same.
+ */
+static void
+write_nexus(struct spdk_json_write_ctx *j, const struct sv_vol *v)
+{
+	char uuid[SPDK_UUID_STRING_LEN];
+	uint32_t pgs = sds_nexus_get_pg_count(v->nexus);
+
+	spdk_uuid_fmt_lower(uuid, sizeof(uuid), &v->bdev.uuid);
+	spdk_json_write_object_begin(j);
+	spdk_json_write_named_string(j, "name", v->bdev.name);
+	spdk_json_write_named_string(j, "uuid", uuid);
+	spdk_json_write_named_uint64(j, "id", v->vol_id);
+	spdk_json_write_named_uint64(j, "size_mb", v->bdev.blockcnt * SDS_BLOCK_SIZE >> 20);
+	spdk_json_write_named_bool(j, "snapshot", v->snap);
+	spdk_json_write_named_bool(j, "read_only", sds_nexus_is_read_only(v->nexus));
+	spdk_json_write_named_uint64(j, "segment_mb", SDS_NEXUS_SEGMENT_SIZE >> 20);
+	spdk_json_write_named_uint32(j, "pg_count", pgs);
+	spdk_json_write_named_array_begin(j, "targets");
+	for (uint32_t pg = 0; pg < pgs; pg++) {
+		spdk_json_write_string(j, "local");
+	}
+	spdk_json_write_array_end(j);
+	spdk_json_write_object_end(j);
+}
+
+void
+bdev_sdsvol_nexus_list(struct spdk_jsonrpc_request *req)
+{
+	struct sv_vol *v;
+	struct spdk_json_write_ctx *j;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	j = spdk_jsonrpc_begin_result(req);
+	spdk_json_write_array_begin(j);
+	TAILQ_FOREACH(v, &g.vols, link) {
+		write_nexus(j, v);
+	}
+	spdk_json_write_array_end(j);
+	spdk_jsonrpc_end_result(req, j);
+}
+
+void
+bdev_sdsvol_nexus_info(const char *name, struct spdk_jsonrpc_request *req)
+{
+	struct sv_vol *v;
+	struct spdk_json_write_ctx *j;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	v = name ? vol_by_name(name) : NULL;
+	if (!v) {
+		send_err(req, -ENOENT);
+		return;
+	}
+	j = spdk_jsonrpc_begin_result(req);
+	write_nexus(j, v);
+	spdk_jsonrpc_end_result(req, j);
 }
