@@ -14,6 +14,14 @@
  * fails with -ENODEV if one is missing (no degraded mode on a single node: Phase 2
  * replication repairs from peers).
  *
+ * Metadata mirror (spec 3.4): sds_pool_add_mirror makes a second Tier 0 disk hold a
+ * copy of the journal ring and of both checkpoint slots. Writes go to both and are
+ * acknowledged only when both are flushed. A checkpoint commits when its header is
+ * durable on either disk (the image is flushed on both first). Open takes the newest
+ * intact checkpoint copy and the longest valid journal copy, so a torn, corrupt or
+ * unreadable block on one disk's metadata is survived and rewritten by the next
+ * checkpoint. Losing a whole member is still -ENODEV: its data slabs are not mirrored.
+ *
  * Placement: each new extent goes to the disk with the largest free fraction among the
  * volume's preferred tier (SDS_TIER_ANY: all disks), falling back to any disk when that
  * tier is full. Equal disks therefore alternate, which spreads a volume's extents (and
@@ -91,6 +99,10 @@ struct sds_recovery_stats {
 	uint32_t disks;            /* members opened */
 	uint32_t disks_ignored;    /* devices passed in that are not members (e.g. an add that crashed) */
 	uint16_t missing_disk_id;  /* with -ENODEV: the member that was not passed in */
+	uint32_t meta_copies;      /* metadata members: 1, or 2 with a mirror */
+	uint16_t checkpoint_disk_id; /* member whose checkpoint image was loaded */
+	uint16_t journal_disk_id;  /* member whose journal ring was replayed */
+	uint32_t meta_fallbacks;   /* checkpoint copies skipped because their image was bad */
 };
 
 struct sds_pool_stats {
@@ -115,6 +127,7 @@ struct sds_disk_info {
 	uint16_t disk_id;
 	uint8_t media_tier;        /* enum sds_media_tier */
 	uint8_t tier0;             /* holds the journal and checkpoints */
+	uint8_t meta_mirror;       /* tier0 and the second copy (not member 0) */
 	uint8_t disk_uuid[16];
 	char label[64];
 	uint32_t slabs_total, slabs_used;
@@ -139,11 +152,14 @@ struct sds_vol_info {
 int sds_pool_create(struct sds_blkdev *dev);
 
 /*
- * Mount every device, find the Tier 0 disk, load the newest checkpoint, match its member
- * table to the devices (any order), replay the journal, write a fresh checkpoint.
+ * Mount every device, read the checkpoint headers of every Tier 0 disk (primary and
+ * metadata mirror), load the newest checkpoint whose image is intact (at equal
+ * generation the primary's copy first), match its member table to the devices (any
+ * order), replay the longest valid copy of the journal, write a fresh checkpoint (which
+ * rewrites both metadata copies, repairing a damaged one).
  * Errors: -ENOENT no pool, -ENODEV a member is missing (rs->missing_disk_id), -EINVAL
- * devices from different pools or two Tier 0 disks with checkpoints, -EMEDIUMTYPE no
- * Tier 0 disk, -EUCLEAN corrupt metadata.
+ * devices from different pools, -EMEDIUMTYPE no Tier 0 disk, -EUCLEAN corrupt metadata
+ * (every copy).
  */
 int sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_pool_opts *opts,
 		  struct sds_pool **out, struct sds_recovery_stats *rs);
@@ -156,6 +172,16 @@ int sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct s
  */
 int sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
 		      uint16_t *disk_id);
+/*
+ * Like sds_pool_add_disk, but the new disk also becomes the metadata mirror (spec 3.4:
+ * Tier 0 metadata "mirrored on 2 Tier 0 disks when available"): it gets a journal ring
+ * and metadata area the size of the primary's, and from the checkpoint written here on
+ * every journal block and checkpoint goes to both disks. Its remaining space holds data
+ * slabs like any member. -EEXIST the pool already has a mirror, -EINVAL the disk cannot
+ * hold the primary's journal and metadata area.
+ */
+int sds_pool_add_mirror(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+			uint16_t *disk_id);
 /* Fills up to max entries (member order, Tier 0 first); returns the number of disks. */
 int sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max);
 

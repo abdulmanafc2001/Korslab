@@ -3,14 +3,16 @@
 # NVMe/TCP, survive a target crash; a clone diverges without touching the snapshot.
 #
 #   1. format a sparse Tier 0 (NVMe) pool image, create the pool
-#   2. start sds_dataplane, open the pool, add a second (HDD) disk image, create a thin
-#      volume (its extents spread over both disks), export it over NVMe/TCP
+#   2. start sds_dataplane, open the pool, add a second (HDD) disk image and a third
+#      (NVMe) one as the metadata mirror, create a thin volume (its extents spread over
+#      the disks), export it over NVMe/TCP
 #   3. build an ext4 filesystem image with test files (mkfs.ext4 -d, no root needed)
 #   4. copy it onto the volume through the network with an SPDK NVMe/TCP initiator (spdk_dd)
 #   5. snapshot the volume, then overwrite its first 64 MiB (copy-on-write) over NVMe/TCP
-#   6. kill -9 the target (no clean shutdown, no final checkpoint)
-#   7. restart; opening without the HDD must fail; reopen with both disks, passed in the
-#      other order (journal replay), export again
+#   6. kill -9 the target (no clean shutdown, no final checkpoint), then destroy the
+#      primary's checkpoint headers and whole journal ring (a failed metadata copy)
+#   7. restart; opening without the HDD must fail; reopen with all disks, passed in
+#      another order: checkpoint and journal replay come from the mirror; export again
 #   8. read the snapshot back: identical to the filesystem image, fsck it, compare every
 #      file's checksum; the volume holds the new 64 MiB followed by the old data
 #   9. clone the snapshot, write into the clone; the snapshot is unchanged and refuses writes
@@ -122,7 +124,7 @@ PY
 
 mkdir -p "$WORK"
 cd "$WORK"
-rm -f -- pool.img hdd.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
+rm -f -- pool.img hdd.img nvme2.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
   xseg.img xseg-readback.img grow.img grow-readback.img target.log "$SOCK" "$WORK/host.sock"
 rm -rf -- files out
 # enable_flush: SPDK's initiator completes FLUSH locally unless told otherwise (default off);
@@ -142,7 +144,7 @@ disks() {
 import json, sys
 d = json.load(sys.stdin)
 for k in d["disks"]:
-    t0 = "[Tier 0]" if k["tier0"] else ""
+    t0 = "[mirror]" if k.get("metadata_mirror") else ("[Tier 0]" if k["tier0"] else "")
     name = k["path"].rsplit("/", 1)[-1]
     print(f"  disk {k['disk_id']} {k['tier']:<4} {t0:<8} {name:<9} extents {k['extents_used']:>4}/{k['extents_total']:<4}"
           f"  write I/Os {k['write_ios']:>7}  read I/Os {k['read_ios']:>7}")
@@ -150,12 +152,20 @@ PY
 )"
 }
 
-step "2. start the target, open the pool, add a 2 GiB HDD disk, create a 1 GiB thin volume, export it"
+step "2. start the target, open the pool, add a 2 GiB HDD and a 2 GiB NVMe metadata mirror, create a 1 GiB thin volume, export it"
 start_target
 # Periodic checkpoints off (1 hour) so the crash in step 5 really leaves a journal to replay.
 "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\",\"checkpoint_interval_ms\":3600000}" | tr -d '\n ' ; echo
 truncate -s 2G hdd.img
 "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
+truncate -s 2G nvme2.img
+"$SDS_CTL" --rpc "$SOCK" pool add-disk --path "$WORK/nvme2.img" --tier nvme --label mirror0 --mirror
+"$SDS_CTL" --rpc "$SOCK" pool info | grep -q "mirror" || { echo "pool info does not show the mirror"; exit 1; }
+MIRROR_ID=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print([d["disk_id"] for d in json.load(sys.stdin)["disks"] if d.get("metadata_mirror")][0])')
+if "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"metadata_mirror\":true}" >/dev/null 2>&1; then
+  echo "second mirror accepted: WRONG"; exit 1
+fi
+disks
 "${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
 check_nexus vol1 1 false
 
@@ -223,15 +233,40 @@ step "6. kill -9 the target (no clean shutdown, no final checkpoint)"
 kill -9 "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
 rm -f -- "$SOCK"
 echo "killed"
+# Destroy the primary's metadata copy: both checkpoint headers and the whole journal ring
+# (offsets from its superblock). Only the mirror on nvme2.img still has them.
+python3 - pool.img <<'PY'
+import os, struct, sys
+with open(sys.argv[1], "r+b") as f:
+    sb = f.read(4096)
+    jstart, jblocks, mstart, _ = struct.unpack_from("<4Q", sb, 120)
+    junk = os.urandom(4096)
+    for lba in [mstart, mstart + 1] + list(range(jstart, jstart + jblocks)):
+        f.seek(lba * 4096)
+        f.write(junk)
+    f.flush()
+    os.fsync(f.fileno())
+print(f"pool.img: destroyed both checkpoint headers and the {jblocks}-block journal ring")
+PY
 
-step "7. restart and reopen the pool (journal replay)"
+step "7. restart and reopen the pool (journal replay from the mirror)"
 start_target
-if "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\"}" >open-missing.log 2>&1; then
+if "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":[\"$WORK/nvme2.img\"]}" >open-missing.log 2>&1; then
   echo "opening without the HDD member succeeded: WRONG"; exit 1
 fi
 echo "open without the HDD refused: $(grep -o 'disk [0-9]* is missing' target.log | tail -1)"
-# Members in the other order: the Tier 0 disk is found by its superblock, not its position.
-"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\"]}" | tr -d '\n ' ; echo
+# Members in another order: the Tier 0 disks are found by their superblocks, not their position.
+"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\",\"$WORK/nvme2.img\"]}" >open.json
+tr -d '\n ' <open.json; echo
+python3 - "$MIRROR_ID" open.json <<'PY'
+import json, sys
+r, m = json.load(open(sys.argv[2]))["recovery"], int(sys.argv[1])
+assert r["metadata_copies"] == 2, r
+assert r["checkpoint_disk_id"] == m and r["journal_disk_id"] == m, r
+assert r["journal_records"] > 0, r
+print(f"recovered from the mirror (disk {m}): checkpoint {r['checkpoint_generation']},"
+      f" {r['journal_records']} journal records replayed")
+PY
 export_volume vol1 snap1
 
 step "8. read snap1 and vol1 back over NVMe/TCP and verify"

@@ -67,12 +67,14 @@ struct rpc_add {
 	char *path;
 	char *tier;
 	char *label;
+	bool metadata_mirror;
 };
 
 static const struct spdk_json_object_decoder rpc_add_dec[] = {
 	{"path", offsetof(struct rpc_add, path), spdk_json_decode_string, false},
 	{"tier", offsetof(struct rpc_add, tier), spdk_json_decode_string, false},
 	{"label", offsetof(struct rpc_add, label), spdk_json_decode_string, true},
+	{"metadata_mirror", offsetof(struct rpc_add, metadata_mirror), spdk_json_decode_bool, true},
 };
 
 static void
@@ -86,7 +88,7 @@ rpc_sds_pool_add_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_v
 	    (r.label && strlen(r.label) > 63)) {
 		invalid(req);
 	} else {
-		bdev_sdsvol_pool_add_disk(r.path, (uint8_t)tier, r.label, req);
+		bdev_sdsvol_pool_add_disk(r.path, (uint8_t)tier, r.label, r.metadata_mirror, req);
 	}
 	free(r.path);
 	free(r.tier);

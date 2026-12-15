@@ -403,6 +403,10 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 	fmt.Printf("recovery: checkpoint %d, journal blocks %d, records %d, grains rescanned %d, %d ms\n",
 		res.Recovery.CheckpointGeneration, res.Recovery.JournalBlocks, res.Recovery.JournalRecords,
 		res.Recovery.GrainsRescanned, res.Recovery.MS)
+	if res.Recovery.MetadataCopies > 1 {
+		fmt.Printf("metadata: mirrored on 2 disks; checkpoint from disk %d, journal from disk %d, %d damaged copies skipped\n",
+			res.Recovery.CheckpointDiskID, res.Recovery.JournalDiskID, res.Recovery.MetadataFallbacks)
+	}
 	return nil
 }
 
@@ -411,6 +415,7 @@ func poolAddDisk(c *dataplane.Client, asJSON bool, args []string) error {
 	path := fs.String("path", "", "disk or image to format and add")
 	tier := fs.String("tier", "", "media tier: nvme, ssd or hdd")
 	label := fs.String("label", "", "optional disk label")
+	mirror := fs.Bool("mirror", false, "also keep the second copy of the journal and checkpoints (metadata mirror)")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
@@ -429,6 +434,9 @@ func poolAddDisk(c *dataplane.Client, asJSON bool, args []string) error {
 		return fmt.Errorf("--tier must be nvme, ssd or hdd")
 	}
 	params := map[string]any{"path": *path, "tier": t}
+	if *mirror {
+		params["metadata_mirror"] = true
+	}
 	if *label != "" {
 		params["label"] = *label
 	}
@@ -439,7 +447,11 @@ func poolAddDisk(c *dataplane.Client, asJSON bool, args []string) error {
 	if asJSON {
 		return printJSON(res)
 	}
-	fmt.Printf("added disk %d (%s, tier %s)\n", res.DiskID, *path, t)
+	role := ""
+	if res.MetaMirror {
+		role = ", metadata mirror"
+	}
+	fmt.Printf("added disk %d (%s, tier %s%s)\n", res.DiskID, *path, t, role)
 	return nil
 }
 
@@ -471,7 +483,9 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fmt.Fprintln(w, "ID\tPATH\tTIER\tTIER0\tLABEL\tEXTENTS\tREAD_IO\tWRITE_IO\tFLUSHES")
 	for _, d := range p.Disks {
 		tier0 := "no"
-		if d.Tier0 {
+		if d.MetaMirror {
+			tier0 = "mirror"
+		} else if d.Tier0 {
 			tier0 = "yes"
 		}
 		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d/%d\t%d\t%d\t%d\n", d.DiskID, d.Path, d.Tier, tier0,

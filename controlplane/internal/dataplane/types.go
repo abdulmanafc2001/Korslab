@@ -59,6 +59,7 @@ type PoolDisk struct {
 	Path         string `json:"path"`
 	Tier         string `json:"tier"`
 	Tier0        bool   `json:"tier0"`
+	MetaMirror   bool   `json:"metadata_mirror"`
 	Label        string `json:"label"`
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
@@ -80,10 +81,15 @@ type OpenResult struct {
 		JournalRecords       uint64 `json:"journal_records"`
 		GrainsRescanned      uint64 `json:"grains_rescanned"`
 		MS                   uint64 `json:"ms"`
+		MetadataCopies       uint32 `json:"metadata_copies"`
+		CheckpointDiskID     uint32 `json:"checkpoint_disk_id"`
+		JournalDiskID        uint32 `json:"journal_disk_id"`
+		MetadataFallbacks    uint32 `json:"metadata_fallbacks"`
 	} `json:"recovery"`
 }
 
 // AddDiskResult is the sds_pool_add_disk result.
 type AddDiskResult struct {
-	DiskID uint32 `json:"disk_id"`
+	DiskID     uint32 `json:"disk_id"`
+	MetaMirror bool   `json:"metadata_mirror"`
 }

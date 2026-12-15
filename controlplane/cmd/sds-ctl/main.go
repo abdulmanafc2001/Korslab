@@ -40,8 +40,9 @@ commands:
 
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
-  pool add-disk --path PATH --tier nvme|ssd|hdd [--label LABEL]
-                               format and add a data disk to the open pool
+  pool add-disk --path PATH --tier nvme|ssd|hdd [--label LABEL] [--mirror]
+                               format and add a data disk to the open pool; --mirror:
+                               it also keeps a second copy of the journal and checkpoints
   pool info                    pool statistics and per-disk usage
 
   volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any] [--thick]

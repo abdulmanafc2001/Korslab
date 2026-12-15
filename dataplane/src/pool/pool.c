@@ -115,9 +115,19 @@ struct sds_pool {
 	int marks_unsynced;       /* DIRTY records appended but not yet flushed */
 	int failed;
 	struct sds_pool_stats st;
+	/*
+	 * Members holding the journal ring and the checkpoints (spec 3.4: "mirrored on 2
+	 * Tier 0 disks when available"): meta[0] = 0, the primary; meta[1], if any, the
+	 * mirror. Every journal and checkpoint write goes to each; the journal writes through
+	 * jdev, which fans out to the ring of every metadata member.
+	 */
+	uint32_t meta[2];
+	uint32_t nmeta;
+	struct sds_blkdev jdev;
 };
 
 #define T0(p) (&(p)->d[0])
+#define META(p, m) (&(p)->d[(p)->meta[m]])
 
 static uint64_t
 div_up(uint64_t a, uint64_t b)
@@ -182,6 +192,7 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 	 ckpt_hdr_t *h)
 {
 	uint64_t area = (l->meta_blocks - 2) / 2, slots = 0;
+	int self = 0, mirrors = 0;
 	int rc = dev->read(dev->ctx, hdr_lba(l, s), 1, h);
 
 	if (rc) {
@@ -189,8 +200,7 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 	}
 	if (h->magic != SDS_CKPT_MAGIC || hdr_crc(h) != h->crc32c || h->slot != s ||
 	    memcmp(h->pool_uuid, sb->pool_uuid, 16) != 0 || h->image_blocks > area || h->ndisks == 0 ||
-	    h->ndisks > SDS_POOL_MAX_DISKS || memcmp(h->disks[0].disk_uuid, sb->disk_uuid, 16) != 0 ||
-	    h->disks[0].nslabs != sb->nslabs || h->disks[0].data_start != sb->data_start) {
+	    h->ndisks > SDS_POOL_MAX_DISKS) {
 		return -EUCLEAN;
 	}
 	for (uint32_t i = 0; i < h->ndisks; i++) {
@@ -206,7 +216,22 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 		}
 		slots += (uint64_t)r->nslabs * SDS_EXTENTS_PER_SLAB;
 	}
-	return slots == h->ett_slots ? 0 : -EUCLEAN;
+	/*
+	 * The disk it was read from must be the primary (member 0) or the one metadata
+	 * mirror named by the member table, with the same slab geometry.
+	 */
+	for (uint32_t i = 0; i < h->ndisks; i++) {
+		const disk_rec_t *r = &h->disks[i];
+
+		if (i > 0 && (r->flags & SDS_SB_TIER0)) {
+			mirrors++;
+		}
+		if (memcmp(r->disk_uuid, sb->disk_uuid, 16) == 0) {
+			self = (i == 0 || (r->flags & SDS_SB_TIER0)) && r->nslabs == sb->nslabs &&
+			       r->data_start == sb->data_start;
+		}
+	}
+	return slots == h->ett_slots && self && mirrors <= 1 ? 0 : -EUCLEAN;
 }
 
 /* ---------------------------------------------------------------- disks */
@@ -226,6 +251,89 @@ disk_flush(struct pdisk *d)
 		d->flushes++;
 	}
 	return rc;
+}
+
+/* ---------------------------------------------------------------- metadata members */
+/* Flush every member that holds the journal and checkpoints. */
+static int
+meta_flush(struct sds_pool *p)
+{
+	int rc = 0;
+
+	for (uint32_t m = 0; m < p->nmeta && !rc; m++) {
+		rc = disk_flush(META(p, m));
+	}
+	return rc;
+}
+
+/* jdev: the journal ring as one device; lba is relative to the ring region. */
+static int
+jdev_write(void *ctx, uint64_t lba, uint32_t n, const void *buf)
+{
+	struct sds_pool *p = ctx;
+	int rc = 0;
+
+	for (uint32_t m = 0; m < p->nmeta && !rc; m++) {
+		struct pdisk *d = META(p, m);
+
+		rc = d->dev->write(d->dev->ctx, d->l.journal_start + lba, n, buf);
+	}
+	return rc;
+}
+
+static int
+jdev_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
+{
+	struct sds_pool *p = ctx;
+	struct pdisk *d = META(p, 0);
+
+	return d->dev->read(d->dev->ctx, d->l.journal_start + lba, n, buf);
+}
+
+static int
+jdev_flush(void *ctx)
+{
+	return meta_flush(ctx);
+}
+
+/* Write the same blocks at the same offset of every metadata member's meta region. */
+static int
+meta_write(struct sds_pool *p, uint64_t off, uint32_t n, const void *buf)
+{
+	int rc = 0;
+
+	for (uint32_t m = 0; m < p->nmeta && !rc; m++) {
+		struct pdisk *d = META(p, m);
+
+		rc = d->dev->write(d->dev->ctx, d->l.meta_start + off, n, buf);
+	}
+	return rc;
+}
+
+/* A mirror must have exactly the primary's journal ring and metadata area. */
+static int
+mirror_layout_ok(const struct sds_layout *t0, const struct sds_layout *m)
+{
+	return m->journal_blocks == t0->journal_blocks && m->reactors == t0->reactors &&
+	       m->meta_blocks == t0->meta_blocks;
+}
+
+/* After the members are attached: find the metadata mirror (a Tier 0 member other than 0). */
+static int
+setup_meta(struct sds_pool *p)
+{
+	p->meta[0] = 0;
+	p->nmeta = 1;
+	for (uint32_t i = 1; i < p->ndisks; i++) {
+		if (!(p->d[i].sb.flags & SDS_SB_TIER0)) {
+			continue;
+		}
+		if (p->nmeta == 2 || !mirror_layout_ok(&T0(p)->l, &p->d[i].l)) {
+			return -EUCLEAN;
+		}
+		p->meta[p->nmeta++] = i;
+	}
+	return 0;
 }
 
 /* Flush every disk with data writes not yet flushed. */
@@ -303,6 +411,9 @@ detach_last_disk(struct sds_pool *p)
 {
 	struct pdisk *d = &p->d[p->ndisks - 1];
 
+	if (p->nmeta > 1 && p->meta[p->nmeta - 1] == p->ndisks - 1) {
+		p->nmeta--;
+	}
 	sds_ett_remove_last_disk(&p->ett);
 	free(d->bir);
 	free(d->bir_dirty);
@@ -595,9 +706,10 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		vi++;
 	}
 
-	rc = t0->dev->write(t0->dev->ctx, area_lba(&t0->l, p->area_blocks, slot), (uint32_t)img_blocks, img);
+	/* Image on every metadata member and flushed there before any header names it. */
+	rc = meta_write(p, area_lba(&t0->l, p->area_blocks, slot) - t0->l.meta_start, (uint32_t)img_blocks, img);
 	if (!rc) {
-		rc = disk_flush(t0);
+		rc = meta_flush(p);
 	}
 	if (rc) {
 		goto out;
@@ -631,9 +743,13 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		r->flags = d->sb.flags;
 	}
 	h->crc32c = hdr_crc(h);
-	rc = t0->dev->write(t0->dev->ctx, hdr_lba(&t0->l, slot), 1, h);
+	/*
+	 * The checkpoint commits when its header is durable on any metadata member: the
+	 * images are already on all of them, so open may take whichever copy is newest.
+	 */
+	rc = meta_write(p, hdr_lba(&t0->l, slot) - t0->l.meta_start, 1, h);
 	if (!rc) {
-		rc = disk_flush(t0);
+		rc = meta_flush(p);
 	}
 out:
 	free(img);
@@ -732,7 +848,13 @@ pool_alloc(struct sds_blkdev *dev, const sds_superblock_t *sb, struct sds_pool *
 	ring_blocks = T0(p)->l.journal_blocks / T0(p)->l.reactors;
 	p->area_blocks = (T0(p)->l.meta_blocks - 2) / 2;
 	p->grain = aligned_alloc(SDS_BLOCK_SIZE, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
-	rc = !p->grain ? -ENOMEM : sds_journal_init(&p->j, dev, T0(p)->l.journal_start, ring_blocks, 0, pool_tag(sb));
+	p->meta[0] = 0;
+	p->nmeta = 1;
+	p->jdev = (struct sds_blkdev) {
+		.ctx = p, .num_blocks = T0(p)->l.journal_blocks,
+		.read = jdev_read, .write = jdev_write, .flush = jdev_flush,
+	};
+	rc = !p->grain ? -ENOMEM : sds_journal_init(&p->j, &p->jdev, 0, ring_blocks, 0, pool_tag(sb));
 	if (rc) {
 		sds_pool_abandon(p);
 		return rc;
@@ -802,9 +924,9 @@ img_get_page(void *ctx, uint64_t page_no, void *page)
 }
 
 static int
-load_image(struct sds_pool *p, const ckpt_hdr_t *h)
+load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 {
-	struct pdisk *t0 = T0(p);
+	struct pdisk *t0 = &p->d[leg];
 	uint8_t *img = aligned_alloc(SDS_BLOCK_SIZE, (h->image_blocks ? h->image_blocks : 1) * SDS_BLOCK_SIZE);
 	const vol_rec_t *vr;
 	struct img_get ig;
@@ -988,14 +1110,16 @@ struct candidate {
 
 /*
  * Build the pool from one checkpoint header: attach its members (matched by disk uuid),
- * load the image. *bad_image is set when the image itself is corrupt, so the caller may
- * fall back to the other checkpoint.
+ * load the image from candidate `leg` (the metadata member the header was read from).
+ * *bad_image is set when that copy of the image is unusable (corrupt or unreadable), so
+ * the caller may try the next copy.
  */
 static int
-open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, const ckpt_hdr_t *h, struct sds_pool **out,
-	      struct sds_recovery_stats *rs, int *bad_image)
+open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const ckpt_hdr_t *h,
+	      struct sds_pool **out, struct sds_recovery_stats *rs, int *bad_image)
 {
 	struct sds_pool *p;
+	uint32_t legidx = 0;
 	int rc;
 
 	*bad_image = 0;
@@ -1022,7 +1146,8 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, const ckpt_hdr_t *h
 			goto fail;
 		}
 		if (c[i].sb.nslabs != r->nslabs || c[i].sb.data_start != r->data_start ||
-		    c[i].sb.disk_id != r->disk_id || c[i].sb.media_tier != r->media_tier) {
+		    c[i].sb.disk_id != r->disk_id || c[i].sb.media_tier != r->media_tier ||
+		    (c[i].sb.flags & SDS_SB_TIER0) != (r->flags & SDS_SB_TIER0)) {
 			rc = -EUCLEAN;
 			goto fail;
 		}
@@ -1031,17 +1156,67 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, const ckpt_hdr_t *h
 			goto fail;
 		}
 		c[i].member = 1;
+		if (i == leg) {
+			legidx = k;
+		}
 	}
-	rc = load_image(p, h);
+	rc = setup_meta(p);
 	if (rc) {
-		*bad_image = rc == -EUCLEAN;
 		goto fail;
 	}
+	rc = load_image(p, h, legidx);
+	if (rc) {
+		*bad_image = rc != -ENOMEM;
+		goto fail;
+	}
+	rs->checkpoint_disk_id = p->d[legidx].sb.disk_id;
 	*out = p;
 	return 0;
 fail:
 	sds_pool_abandon(p);
 	return rc;
+}
+
+/* A valid checkpoint header found on a metadata member. */
+struct hcopy {
+	uint32_t ci;             /* candidate it was read from */
+	int primary;             /* that candidate is member 0 of the header */
+	ckpt_hdr_t *h;
+};
+
+static int
+jcount(void *ctx, const sds_jrec_t *r)
+{
+	(void)ctx;
+	(void)r;
+	return 0;
+}
+
+/*
+ * The journal copy to replay: the metadata member whose ring has the longest valid
+ * prefix of this epoch. Every acknowledged record was flushed to all members, so the
+ * longest prefix holds all of them; a copy that is shorter lost blocks (torn or corrupt).
+ */
+static uint32_t
+pick_journal(struct sds_pool *p, uint64_t start_seq)
+{
+	uint32_t best = 0;
+	uint64_t best_seq = 0;
+
+	for (uint32_t m = 0; m < p->nmeta; m++) {
+		struct pdisk *d = META(p, m);
+		struct sds_jreplay_stats js;
+
+		if (sds_journal_replay(d->dev, d->l.journal_start, p->j.ring_blocks, 0, pool_tag(&T0(p)->sb),
+				       p->generation, start_seq, jcount, NULL, &js) != 0) {
+			continue;
+		}
+		if (m == 0 || js.last_seq > best_seq) {
+			best = m;
+			best_seq = js.last_seq;
+		}
+	}
+	return best;
 }
 
 int
@@ -1053,8 +1228,11 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	struct sds_jreplay_stats js;
 	struct candidate *c = NULL;
 	struct sds_pool *p = NULL;
-	ckpt_hdr_t *h[2] = { NULL, NULL };
-	int valid[2], order[2], rc, ntier0 = 0, t0 = -1;
+	struct hcopy *hc = NULL;
+	const ckpt_hdr_t *hsel = NULL;
+	uint8_t *hbuf = NULL;
+	uint32_t nh = 0, ntier0 = 0, jleg;
+	int rc;
 
 	if (!rs) {
 		rs = &local;
@@ -1064,13 +1242,13 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 		return -EINVAL;
 	}
 	c = calloc(ndevs, sizeof(*c));
-	h[0] = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
-	h[1] = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
-	if (!c || !h[0] || !h[1]) {
+	hc = calloc(2 * (size_t)ndevs, sizeof(*hc));
+	hbuf = aligned_alloc(SDS_BLOCK_SIZE, 2 * (size_t)ndevs * SDS_BLOCK_SIZE);
+	if (!c || !hc || !hbuf) {
 		rc = -ENOMEM;
 		goto out;
 	}
-	/* 1. Mount every device; all must belong to one pool; exactly one Tier 0 disk holds checkpoints. */
+	/* 1. Mount every device; all must belong to one pool. */
 	for (uint32_t i = 0; i < ndevs; i++) {
 		c[i].dev = devs[i];
 		rc = sds_mount(devs[i], &c[i].sb, NULL);
@@ -1082,6 +1260,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 			goto out;
 		}
 	}
+	/* 2. Every valid checkpoint header on every Tier 0 disk (primary and mirror copies). */
 	for (uint32_t i = 0; i < ndevs; i++) {
 		struct sds_layout l;
 
@@ -1090,41 +1269,61 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 		}
 		ntier0++;
 		sds_sb_to_layout(&c[i].sb, &l);
-		if (read_hdr(devs[i], &c[i].sb, &l, 0, h[0]) == 0 || read_hdr(devs[i], &c[i].sb, &l, 1, h[0]) == 0) {
-			if (t0 >= 0) {
-				rc = -EINVAL; /* two disks claim to hold this pool's metadata */
-				goto out;
+		for (uint32_t s = 0; s < 2; s++) {
+			ckpt_hdr_t *h = (ckpt_hdr_t *)(hbuf + (size_t)nh * SDS_BLOCK_SIZE);
+
+			if (read_hdr(devs[i], &c[i].sb, &l, s, h) == 0) {
+				hc[nh].ci = i;
+				hc[nh].h = h;
+				hc[nh].primary = memcmp(h->disks[0].disk_uuid, c[i].sb.disk_uuid, 16) == 0;
+				nh++;
 			}
-			t0 = (int)i;
 		}
 	}
-	if (t0 < 0) {
+	if (nh == 0) {
 		rc = ntier0 ? -ENOENT : -EMEDIUMTYPE; /* -ENOENT: run sds_pool_create first */
 		goto out;
 	}
+	/* Newest generation first; at equal generation the primary's copy first. */
+	for (uint32_t i = 1; i < nh; i++) {
+		for (uint32_t k = i; k > 0; k--) {
+			struct hcopy *x = &hc[k - 1], *y = &hc[k];
 
-	/* 2. Newest valid checkpoint; fall back to the other one if its image is bad. */
-	{
-		struct sds_layout l;
+			if (y->h->generation > x->h->generation ||
+			    (y->h->generation == x->h->generation && y->primary && !x->primary)) {
+				struct hcopy t = *x;
 
-		sds_sb_to_layout(&c[t0].sb, &l);
-		for (uint32_t s = 0; s < 2; s++) {
-			valid[s] = read_hdr(devs[t0], &c[t0].sb, &l, s, h[s]) == 0;
+				*x = *y;
+				*y = t;
+			}
 		}
 	}
-	order[0] = (valid[1] && (!valid[0] || h[1]->generation > h[0]->generation)) ? 1 : 0;
-	order[1] = 1 - order[0];
+	/* 3. Load the newest checkpoint; fall back to another copy if this one's image is bad. */
 	rc = -EUCLEAN;
-	for (int k = 0; k < 2; k++) {
+	for (uint32_t k = 0; k < nh; k++) {
+		const ckpt_hdr_t *h = hc[k].h;
+		uint32_t t0;
 		int bad_image;
 
-		if (!valid[order[k]]) {
-			continue;
+		for (t0 = 0; t0 < ndevs; t0++) {
+			if (memcmp(c[t0].sb.disk_uuid, h->disks[0].disk_uuid, 16) == 0 && is_tier0(&c[t0].sb)) {
+				break;
+			}
 		}
-		rc = open_from_hdr(c, ndevs, (uint32_t)t0, h[order[k]], &p, rs, &bad_image);
-		if (rc == 0 || !bad_image) {
+		if (t0 == ndevs) {
+			rs->missing_disk_id = h->disks[0].disk_id;
+			rc = -ENODEV; /* the primary Tier 0 disk was not passed in */
 			break;
 		}
+		rc = open_from_hdr(c, ndevs, t0, hc[k].ci, h, &p, rs, &bad_image);
+		if (rc == 0) {
+			hsel = h;
+			break;
+		}
+		if (!bad_image) {
+			break;
+		}
+		rs->meta_fallbacks++;
 	}
 	if (rc) {
 		goto out;
@@ -1146,9 +1345,12 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 		}
 	}
 
-	/* 4. Redo the journal epoch that follows the checkpoint. */
-	rc = sds_journal_replay(T0(p)->dev, T0(p)->l.journal_start, p->j.ring_blocks, 0, pool_tag(&T0(p)->sb),
-				p->generation, h[p->cur_slot]->journal_start_seq, replay_rec, p, &js);
+	/* 4. Redo the journal epoch that follows the checkpoint, from its longest copy. */
+	jleg = pick_journal(p, hsel->journal_start_seq);
+	rs->journal_disk_id = META(p, jleg)->sb.disk_id;
+	rs->meta_copies = p->nmeta;
+	rc = sds_journal_replay(META(p, jleg)->dev, META(p, jleg)->l.journal_start, p->j.ring_blocks, 0,
+				pool_tag(&T0(p)->sb), p->generation, hsel->journal_start_seq, replay_rec, p, &js);
 	if (rc) {
 		goto out;
 	}
@@ -1176,8 +1378,8 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 out:
 	sds_pool_abandon(p);
 	free(c);
-	free(h[0]);
-	free(h[1]);
+	free(hc);
+	free(hbuf);
 	return rc;
 }
 
@@ -1237,9 +1439,9 @@ sds_pool_get_stats(const struct sds_pool *p, struct sds_pool_stats *st)
 }
 
 /* ---------------------------------------------------------------- disks: add, list */
-int
-sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
-		  uint16_t *disk_id)
+static int
+add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label, int mirror,
+	   uint16_t *disk_id)
 {
 	struct sds_format_opts o = { .media_tier = media_tier, .label = label };
 	sds_superblock_t sb;
@@ -1255,6 +1457,9 @@ sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier
 	}
 	if (p->ndisks == SDS_POOL_MAX_DISKS) {
 		return -E2BIG;
+	}
+	if (mirror && p->nmeta > 1) {
+		return -EEXIST; /* metadata lives on at most 2 Tier 0 disks (spec 3.4) */
 	}
 	/* Refuse a member: formatting it would destroy pool data. */
 	if (sds_mount(dev, &sb, NULL) == 0 && memcmp(sb.pool_uuid, T0(p)->sb.pool_uuid, 16) == 0) {
@@ -1277,9 +1482,19 @@ sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier
 	}
 	memcpy(o.pool_uuid, T0(p)->sb.pool_uuid, 16);
 	o.disk_id = (uint16_t)id;
+	if (mirror) {
+		/* The same journal ring and metadata area as the primary, at its own offsets. */
+		o.tier0 = 1;
+		o.reactors = T0(p)->l.reactors;
+		o.ring_blocks = T0(p)->l.journal_blocks / T0(p)->l.reactors;
+		o.meta_blocks = T0(p)->l.meta_blocks;
+	}
 	rc = sds_layout_compute(dev->num_blocks, &o, &l);
 	if (rc) {
 		return rc;
+	}
+	if (mirror && !mirror_layout_ok(&T0(p)->l, &l)) {
+		return -EINVAL;
 	}
 	/* The checkpoint image must still fit with the larger extent table. */
 	if (image_blocks(p, (uint64_t)p->ett.n + (uint64_t)l.nslabs * SDS_EXTENTS_PER_SLAB) > p->area_blocks) {
@@ -1293,6 +1508,14 @@ sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier
 	rc = attach_disk(p, dev, &sb);
 	if (rc) {
 		return rc;
+	}
+	if (mirror) {
+		/*
+		 * From this checkpoint on, every journal and checkpoint write also goes to the
+		 * mirror. The checkpoint copies the whole metadata image there and starts a new
+		 * journal epoch, so the mirror never needs the primary's older journal blocks.
+		 */
+		p->meta[p->nmeta++] = p->ndisks - 1;
 	}
 	rc = sds_pool_checkpoint(p);
 	if (rc) {
@@ -1308,6 +1531,20 @@ sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier
 }
 
 int
+sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+		  uint16_t *disk_id)
+{
+	return add_member(p, dev, media_tier, label, 0, disk_id);
+}
+
+int
+sds_pool_add_mirror(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+		    uint16_t *disk_id)
+{
+	return add_member(p, dev, media_tier, label, 1, disk_id);
+}
+
+int
 sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max)
 {
 	for (uint32_t i = 0; i < p->ndisks && (int)i < max; i++) {
@@ -1318,7 +1555,8 @@ sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max
 		memset(o, 0, sizeof(*o));
 		o->disk_id = d->sb.disk_id;
 		o->media_tier = d->sb.media_tier;
-		o->tier0 = i == 0;
+		o->tier0 = i == 0 || (d->sb.flags & SDS_SB_TIER0) != 0;
+		o->meta_mirror = i > 0 && (d->sb.flags & SDS_SB_TIER0) != 0;
 		memcpy(o->disk_uuid, d->sb.disk_uuid, 16);
 		memcpy(o->label, d->sb.label, sizeof(o->label) - 1);
 		o->slabs_total = d->sb.nslabs;
@@ -2128,14 +2366,14 @@ mark_dirty(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g)
 	return 1;
 }
 
-/* Journal blocks to the Tier 0 disk, then flush it. */
+/* Journal blocks to every metadata member, then flush them. */
 static int
 sync_journal(struct sds_pool *p)
 {
 	int rc = sds_journal_commit(&p->j);
 
 	if (!rc) {
-		rc = disk_flush(T0(p));
+		rc = meta_flush(p);
 	}
 	if (rc) {
 		p->failed = 1;

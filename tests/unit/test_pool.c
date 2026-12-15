@@ -1317,6 +1317,156 @@ test_pool_grow(void)
 	sds_crashsim_destroy(cs);
 }
 
+/* ================================================================ pool: metadata mirror */
+/* Overwrite blocks [lba, lba + n) of dev with garbage, durably. */
+static void
+smash(struct sds_blkdev *dev, uint64_t lba, uint64_t n, struct sds_rng *r)
+{
+	uint8_t *junk = aligned_alloc(BS, BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(junk);
+	for (uint64_t i = 0; i < n; i++) {
+		fill_random(r, junk, BS);
+		CU_ASSERT_EQUAL_FATAL(dev->write(dev->ctx, lba + i, 1, junk), 0);
+	}
+	CU_ASSERT_EQUAL_FATAL(dev->flush(dev->ctx), 0);
+	free(junk);
+}
+
+static void
+disk_layout(struct sds_blkdev *dev, struct sds_layout *l)
+{
+	sds_superblock_t sb;
+
+	CU_ASSERT_EQUAL_FATAL(sds_mount(dev, &sb, NULL), 0);
+	sds_sb_to_layout(&sb, l);
+}
+
+/* Open the 3-disk mirror pool with the members in the order given. */
+static int
+open3(struct sds_blkdev *a, struct sds_blkdev *b, struct sds_blkdev *c, struct sds_pool **p,
+      struct sds_recovery_stats *rs)
+{
+	struct sds_blkdev *devs[3] = { a, b, c };
+
+	return sds_pool_open(devs, c ? 3 : 2, NULL, p, rs);
+}
+
+static void
+test_pool_mirror(void)
+{
+	struct sds_crashsim *cs[3];
+	struct sds_blkdev dev[3], *A = &dev[0], *B = &dev[1], *C = &dev[2];
+	struct sds_recovery_stats rs;
+	struct sds_disk_info di[4];
+	struct sds_layout la, lb;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint16_t mid, hid;
+	uint64_t v, id;
+	uint8_t *w = aligned_alloc(BS, 16 * BS), *w2 = aligned_alloc(BS, 16 * BS);
+	uint8_t *rd = aligned_alloc(BS, 16 * BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w2);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(rd);
+	sds_rng_seed(&r, 0x31770);
+	cs[0] = new_pool_disk(A);
+	for (int i = 1; i < 3; i++) {
+		cs[i] = sds_crashsim_create(2ull * SDS_SLAB_BLOCKS + 1);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(cs[i]);
+		sds_blkdev_from_crashsim(&dev[i], cs[i]);
+	}
+
+	/* A (NVMe, Tier 0) + B (NVMe, metadata mirror) + C (HDD, data only). */
+	CU_ASSERT_EQUAL_FATAL(open1(A, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.meta_copies, 1);
+	CU_ASSERT_EQUAL(sds_pool_add_mirror(p, B, SDS_TIER_NVME, "mirror", &mid), 0);
+	CU_ASSERT_EQUAL(sds_pool_add_mirror(p, C, SDS_TIER_HDD, "second", NULL), -EEXIST);
+	CU_ASSERT_EQUAL(sds_pool_add_disk(p, C, SDS_TIER_HDD, "hdd", &hid), 0);
+	CU_ASSERT_EQUAL(sds_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[0].tier0 && !di[0].meta_mirror);
+	CU_ASSERT(di[1].tier0 && di[1].meta_mirror && di[1].disk_id == mid && di[1].slabs_total == 1);
+	CU_ASSERT(!di[2].tier0 && !di[2].meta_mirror);
+	CU_ASSERT_EQUAL(sds_vol_create(p, "m", 16ull << 20, &v), 0);
+	fill_random(&r, w, 16 * BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, v, 100, 16, w, SDS_IO_FUA), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+
+	/* Members in any order; both copies are there. */
+	CU_ASSERT_EQUAL_FATAL(open3(C, B, A, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.meta_copies, 2);
+	CU_ASSERT_EQUAL(rs.checkpoint_disk_id, g_fmt.disk_id);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	disk_layout(A, &la);
+	disk_layout(B, &lb);
+
+	/* Both checkpoint headers of the primary destroyed: open from the mirror's copy. */
+	smash(A, la.meta_start, 2, &r);
+	CU_ASSERT_EQUAL_FATAL(open3(A, B, C, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.checkpoint_disk_id, mid);
+	CU_ASSERT_EQUAL(sds_vol_find(p, "m", &id), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, v, 100, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	/* The open and close checkpoints rewrote both slots of the primary: now lose the mirror's. */
+	smash(B, lb.meta_start, 2, &r);
+	CU_ASSERT_EQUAL_FATAL(open3(A, B, C, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.checkpoint_disk_id, g_fmt.disk_id);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+
+	/* The primary's checkpoint images (both slots) destroyed: same generation from the mirror. */
+	smash(A, la.meta_start + 2, la.meta_blocks - 2, &r);
+	CU_ASSERT_EQUAL_FATAL(open3(B, C, A, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.checkpoint_disk_id, mid);
+	CU_ASSERT_EQUAL(rs.meta_fallbacks, 1);
+	CU_ASSERT_EQUAL(sds_vol_read(p, v, 100, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/*
+	 * Journal: acknowledged writes after the last checkpoint, then a power cut, then the
+	 * primary's whole journal ring destroyed. Replay must come from the mirror's ring.
+	 */
+	fill_random(&r, w2, 16 * BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, v, 2048, 16, w2, SDS_IO_FUA), 0);   /* new grain: OWN record */
+	CU_ASSERT_EQUAL(sds_vol_write(p, v, 100, 16, w2, 0), 0);             /* overwrite: DIRTY mark */
+	CU_ASSERT_EQUAL(sds_vol_flush(p), 0);
+	sds_pool_abandon(p);
+	for (int i = 0; i < 3; i++) {
+		sds_crashsim_crash(cs[i], 7 + (uint64_t)i, 0, 0);
+	}
+	smash(A, la.journal_start, la.journal_blocks, &r);
+	CU_ASSERT_EQUAL_FATAL(open3(A, B, C, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.journal_disk_id, mid);
+	CU_ASSERT(rs.journal_records > 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, v, 2048, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w2, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, v, 100, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w2, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+
+	/* Every member is still required: its data slabs are not mirrored. */
+	CU_ASSERT_EQUAL(open3(B, C, NULL, &p, &rs), -ENODEV);
+	CU_ASSERT_EQUAL(rs.missing_disk_id, g_fmt.disk_id);
+	CU_ASSERT_EQUAL(open3(A, C, NULL, &p, &rs), -ENODEV);
+	CU_ASSERT_EQUAL(rs.missing_disk_id, mid);
+
+	/* Both copies of the headers gone: no pool. */
+	smash(A, la.meta_start, 2, &r);
+	smash(B, lb.meta_start, 2, &r);
+	CU_ASSERT_NOT_EQUAL(open3(A, B, C, &p, &rs), 0);
+
+	for (int i = 0; i < 3; i++) {
+		sds_crashsim_destroy(cs[i]);
+	}
+	free(w);
+	free(w2);
+	free(rd);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct sds_pool *p;
@@ -1356,6 +1506,7 @@ struct crash_result {
 	uint64_t violations, eio, grains_rescanned, records_replayed, recreates, batches;
 	uint64_t recovery_ms_max;
 	uint64_t snapshots, snap_deletes, clones, restores, snap_blocks_checked, snap_mismatch;
+	uint64_t damaged, ckpt_from_mirror, journal_from_mirror, meta_fallbacks;
 	struct sds_pool_stats st;  /* copy-on-write counters, summed over every power cycle */
 };
 
@@ -1404,7 +1555,7 @@ struct tpool {
 };
 
 static void
-tpool_make(struct tpool *t, int nd)
+tpool_make(struct tpool *t, int nd, int mirror)
 {
 	static const uint64_t blocks[3] = { 3ull * SDS_SLAB_BLOCKS + 1, 2ull * SDS_SLAB_BLOCKS + 1,
 					    2ull * SDS_SLAB_BLOCKS + 1 };
@@ -1424,9 +1575,44 @@ tpool_make(struct tpool *t, int nd)
 	CU_ASSERT_EQUAL_FATAL(sds_format(&t->dev[0], &g_fmt, NULL), 0);
 	CU_ASSERT_EQUAL_FATAL(sds_pool_create(&t->dev[0]), 0);
 	CU_ASSERT_EQUAL_FATAL(open1(&t->dev[0], NULL, &p, NULL), 0);
-	CU_ASSERT_EQUAL_FATAL(sds_pool_add_disk(p, &t->dev[1], SDS_TIER_SSD, "ssd", NULL), 0);
+	if (mirror) {
+		/* The SSD also carries the second copy of the journal and checkpoints. */
+		CU_ASSERT_EQUAL_FATAL(sds_pool_add_mirror(p, &t->dev[1], SDS_TIER_SSD, "ssd", NULL), 0);
+	} else {
+		CU_ASSERT_EQUAL_FATAL(sds_pool_add_disk(p, &t->dev[1], SDS_TIER_SSD, "ssd", NULL), 0);
+	}
 	CU_ASSERT_EQUAL_FATAL(sds_pool_add_disk(p, &t->dev[2], SDS_TIER_HDD, "hdd", NULL), 0);
 	CU_ASSERT_EQUAL_FATAL(sds_pool_close(p), 0);
+}
+
+/*
+ * Damage one metadata copy after a power cut: 1-4 random blocks of the journal ring or
+ * the metadata area (a quarter of them on a checkpoint header) of the primary (dev 0) or
+ * the mirror (dev 1), written with garbage and flushed. Recovery must use the other copy.
+ */
+static void
+tpool_damage(struct tpool *t, struct sds_rng *r)
+{
+	struct sds_blkdev *dev = &t->dev[sds_rng_next(r) % 2];
+	uint8_t *junk = aligned_alloc(BS, BS);
+	sds_superblock_t sb;
+	struct sds_layout l;
+	int n = 1 + (int)(sds_rng_next(r) % 4);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(junk);
+	CU_ASSERT_EQUAL_FATAL(sds_mount(dev, &sb, NULL), 0);
+	sds_sb_to_layout(&sb, &l);
+	for (int i = 0; i < n; i++) {
+		unsigned what = (unsigned)(sds_rng_next(r) % 4);
+		uint64_t lba = what == 0 ? l.meta_start + sds_rng_next(r) % 2
+			     : what == 1 ? l.meta_start + sds_rng_next(r) % l.meta_blocks
+					 : l.journal_start + sds_rng_next(r) % l.journal_blocks;
+
+		fill_random(r, junk, BS);
+		CU_ASSERT_EQUAL_FATAL(dev->write(dev->ctx, lba, 1, junk), 0);
+	}
+	CU_ASSERT_EQUAL_FATAL(dev->flush(dev->ctx), 0);
+	free(junk);
 }
 
 /* Open with the members in a random order. */
@@ -1484,10 +1670,14 @@ tvol_reset(struct tvol *t)
  * and the delete+recreate slot also takes snapshots, deletes them, and replaces a
  * volume with a clone of a snapshot. Snapshots are checked for exact content.
  */
+#define TORT_SNAPS  1  /* snapshots, clones and restores */
+#define TORT_MIRROR 2  /* metadata mirror on the SSD, one copy damaged after every power cut */
+
 static void
-run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, int snaps,
+run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, int mode,
 		 struct crash_result *res)
 {
+	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR;
 	struct tpool tp;
 	struct sds_pool_opts o = { .ckpt_journal_blocks = 24 };
 	struct tvol tv[NTV];
@@ -1501,7 +1691,7 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 	memset(tv, 0, sizeof(tv));
 	memset(ts, 0, sizeof(ts));
 	sds_rng_seed(&r, seed);
-	tpool_make(&tp, ndisks);
+	tpool_make(&tp, ndisks, mirror);
 	CU_ASSERT_EQUAL_FATAL(tpool_open(&tp, &r, &o, &p, NULL), 0);
 	for (int i = 0; i < NTV; i++) {
 		snprintf(tv[i].name, sizeof(tv[i].name), "v%d", i);
@@ -1676,8 +1866,18 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 		}
 		sds_pool_abandon(p);
 		tpool_crash(&tp, &r, crash_flags);
+		if (mirror) {
+			tpool_damage(&tp, &r);
+			res->damaged++;
+		}
 		if (tpool_open(&tp, &r, &o, &p, &rs) != 0 || rs.disks != (uint32_t)ndisks) {
 			CU_FAIL_FATAL("pool failed to recover");
+		}
+		if (mirror) {
+			CU_ASSERT_EQUAL_FATAL(rs.meta_copies, 2);
+			res->ckpt_from_mirror += rs.checkpoint_disk_id != g_fmt.disk_id;
+			res->journal_from_mirror += rs.journal_disk_id != g_fmt.disk_id;
+			res->meta_fallbacks += rs.meta_fallbacks;
 		}
 		CU_ASSERT_EQUAL_FATAL(sds_pool_check(p), 0);
 		res->grains_rescanned += rs.grains_rescanned;
@@ -1723,14 +1923,15 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 }
 
 static void
-crash_torture(int ndisks, uint64_t seed, int snaps)
+crash_torture(int ndisks, uint64_t seed, int mode)
 {
+	int snaps = mode & TORT_SNAPS;
 	const char *env = getenv("SDS_POOL_CRASH_CYCLES");
 	uint64_t cycles = env ? strtoull(env, NULL, 10) : 10000;
 	struct crash_result res;
 	time_t t0 = time(NULL);
 
-	run_crash_cycles(ndisks, cycles, seed, 0, snaps, &res);
+	run_crash_cycles(ndisks, cycles, seed, 0, mode, &res);
 	printf("\n    %d disk%s, %lu power cuts, %lu ops (%lu writes, %lu flushes, %lu checkpoints, %lu volume delete+recreate)"
 	       "\n    %lu cycles in group-commit batches"
 	       "\n    recovery: %lu journal records replayed, %lu grains rescanned, slowest %lu ms"
@@ -1749,6 +1950,13 @@ crash_torture(int ndisks, uint64_t seed, int snaps)
 		       (unsigned long)res.st.cow_extents, (unsigned long)res.st.cow_grain_copies,
 		       (unsigned long)res.st.flattens, (unsigned long)res.st.flatten_grains);
 		CU_ASSERT(res.snapshots > 0 && res.clones > 0 && res.restores > 0 && res.st.cow_extents > 0 && res.st.flattens > 0);
+	}
+	if (mode & TORT_MIRROR) {
+		printf("\n    metadata mirror: one copy damaged after each of %lu power cuts; recovery took the checkpoint"
+		       "\n    from the mirror %lu times (%lu damaged images skipped), the journal from the mirror %lu times ",
+		       (unsigned long)res.damaged, (unsigned long)res.ckpt_from_mirror, (unsigned long)res.meta_fallbacks,
+		       (unsigned long)res.journal_from_mirror);
+		CU_ASSERT(res.ckpt_from_mirror > 0 && res.journal_from_mirror > 0 && res.meta_fallbacks > 0);
 	}
 	CU_ASSERT_EQUAL(res.cycles, cycles);
 	CU_ASSERT_EQUAL(res.snap_mismatch, 0);
@@ -1773,7 +1981,13 @@ test_pool_crash_torture_multidisk(void)
 static void
 test_pool_crash_torture_snapshots(void)
 {
-	crash_torture(3, 0x5ea9c10e, 1);
+	crash_torture(3, 0x5ea9c10e, TORT_SNAPS);
+}
+
+static void
+test_pool_crash_torture_mirror(void)
+{
+	crash_torture(3, 0x3e7a0c0b, TORT_SNAPS | TORT_MIRROR);
 }
 
 static void
@@ -1808,9 +2022,12 @@ main(void)
 	CU_add_test(s, "pool: snapshots, clones, copy-on-write, flattening", test_pool_snapshots);
 	CU_add_test(s, "pool: restore a volume or clone to a snapshot", test_pool_restore);
 	CU_add_test(s, "pool: online grow of thin, thick and cloned volumes", test_pool_grow);
+	CU_add_test(s, "pool: metadata mirror survives a damaged copy", test_pool_mirror);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);
+	CU_add_test(s, "pool: crash torture, metadata mirror with one copy damaged per power cut",
+		    test_pool_crash_torture_mirror);
 	CU_add_test(s, "pool: crash oracle detects torn writes", test_pool_crash_detects_tearing);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

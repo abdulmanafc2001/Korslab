@@ -630,6 +630,11 @@ bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 		       " journal records, rescanned %" PRIu64 " grains in %" PRIu64 " ms\n",
 		       path, st.disks, st.disks == 1 ? "" : "s", st.generation, st.volumes, rs.journal_records,
 		       rs.grains_rescanned, rs.ms);
+	if (rs.meta_copies > 1) {
+		SPDK_NOTICELOG("sds_vol: metadata mirrored on 2 disks; checkpoint loaded from disk %u, journal replayed "
+			       "from disk %u%s\n", rs.checkpoint_disk_id, rs.journal_disk_id,
+			       rs.meta_fallbacks ? " (a damaged checkpoint copy was skipped)" : "");
+	}
 	if (rs.disks_ignored) {
 		SPDK_WARNLOG("sds_vol: %u device(s) are not pool members (an interrupted add?); not used\n",
 			     rs.disks_ignored);
@@ -648,6 +653,10 @@ bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	spdk_json_write_named_uint64(w, "journal_records", rs.journal_records);
 	spdk_json_write_named_uint64(w, "grains_rescanned", rs.grains_rescanned);
 	spdk_json_write_named_uint64(w, "ms", rs.ms);
+	spdk_json_write_named_uint32(w, "metadata_copies", rs.meta_copies);
+	spdk_json_write_named_uint32(w, "checkpoint_disk_id", rs.checkpoint_disk_id);
+	spdk_json_write_named_uint32(w, "journal_disk_id", rs.journal_disk_id);
+	spdk_json_write_named_uint32(w, "metadata_fallbacks", rs.meta_fallbacks);
 	spdk_json_write_object_end(w);
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(req, w);
@@ -730,6 +739,7 @@ info_done(struct sv_work *w)
 		spdk_json_write_named_string(j, "path", dev_path(d->dev));
 		spdk_json_write_named_string(j, "tier", tier_str(d->media_tier));
 		spdk_json_write_named_bool(j, "tier0", d->tier0);
+		spdk_json_write_named_bool(j, "metadata_mirror", d->meta_mirror);
 		spdk_json_write_named_string(j, "label", d->label);
 		spdk_json_write_named_uint32(j, "extents_total", d->extents_total);
 		spdk_json_write_named_uint32(j, "extents_used", d->extents_used);
@@ -781,7 +791,11 @@ add_run(struct sv_work *w)
 {
 	int rc = sds_pool_batch_end(g.pool);
 
-	w->rc = rc ? rc : sds_pool_add_disk(g.pool, &g.devs[g.ndevs], w->tier, w->name, &w->disk_id);
+	if (!rc) {
+		rc = w->snap ? sds_pool_add_mirror(g.pool, &g.devs[g.ndevs], w->tier, w->name, &w->disk_id)
+			     : sds_pool_add_disk(g.pool, &g.devs[g.ndevs], w->tier, w->name, &w->disk_id);
+	}
+	w->rc = rc;
 	sds_pool_batch_begin(g.pool);
 }
 
@@ -796,10 +810,12 @@ add_done(struct sv_work *w)
 	} else {
 		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
 
-		SPDK_NOTICELOG("sds_vol: added disk %u (%s, %s)\n", w->disk_id, g.paths[g.ndevs], tier_str(w->tier));
+		SPDK_NOTICELOG("sds_vol: added disk %u (%s, %s%s)\n", w->disk_id, g.paths[g.ndevs], tier_str(w->tier),
+			       w->snap ? ", metadata mirror" : "");
 		g.ndevs++;
 		spdk_json_write_object_begin(j);
 		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_named_bool(j, "metadata_mirror", w->snap);
 		spdk_json_write_object_end(j);
 		spdk_jsonrpc_end_result(w->arg, j);
 	}
@@ -808,7 +824,8 @@ add_done(struct sv_work *w)
 }
 
 void
-bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, struct spdk_jsonrpc_request *req)
+bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, bool mirror,
+			  struct spdk_jsonrpc_request *req)
 {
 	struct sv_work *w;
 	int rc;
@@ -844,6 +861,7 @@ bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, str
 	}
 	g.adding = true;
 	w->tier = tier;
+	w->snap = mirror; /* add_run: metadata mirror */
 	snprintf(w->name, sizeof(w->name), "%s", label ? label : "");
 	submit(w, add_run, add_done, req);
 }
