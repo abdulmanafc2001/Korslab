@@ -18,7 +18,16 @@ struct sds_blkdev {
 	int (*flush)(void *ctx);
 	/* Optional: write that is durable on completion (NVMe FUA). NULL: write + flush. */
 	int (*write_fua)(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf);
+	/*
+	 * Optional: blocks read as zeroes afterwards, with the durability of a plain write
+	 * (flush). Cheaper than writing zero buffers when the device can do it in metadata
+	 * (fallocate ZERO_RANGE, NVMe Write Zeroes). NULL: write zero buffers.
+	 */
+	int (*write_zeroes)(void *ctx, uint64_t lba, uint32_t nblocks);
 };
+
+/* Zero blocks [lba, lba + nblocks): write_zeroes if offered, else zero buffers. */
+int sds_blkdev_write_zeroes(struct sds_blkdev *dev, uint64_t lba, uint32_t nblocks);
 
 static inline int
 sds_blkdev_write_fua(struct sds_blkdev *dev, uint64_t lba, uint32_t nblocks, const void *buf)

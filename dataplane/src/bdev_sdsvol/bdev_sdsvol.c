@@ -772,6 +772,8 @@ info_done(struct sv_work *w)
 	spdk_json_write_named_uint64(j, "journal_ring_blocks", st->journal_ring_blocks);
 	spdk_json_write_named_uint64(j, "dirty_marks", st->dirty_marks);
 	spdk_json_write_named_uint64(j, "grain_first_writes", st->grain_first_writes);
+	spdk_json_write_named_uint64(j, "grain_zero_fills", st->grain_zero_fills);
+	spdk_json_write_named_uint64(j, "dirty_extent_marks", st->dirty_extent_marks);
 	spdk_json_write_named_uint64(j, "reads", st->reads);
 	spdk_json_write_named_uint64(j, "writes", st->writes);
 	spdk_json_write_named_uint64(j, "flushes", st->flushes);

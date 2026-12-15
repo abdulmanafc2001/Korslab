@@ -44,6 +44,8 @@
  *   Overwrite of an owned grain  The first overwrite of a grain in each checkpoint
  *             epoch journals a DIRTY mark and makes it durable before the data write.
  *             Recovery re-reads every dirty grain and recomputes its block CRCs.
+ *             The first 2,048 marks of an epoch (sds_pool_opts.dirty_extent_max) cover
+ *             the whole extent, so the rest of its grains need no record and no flush.
  *             A checkpoint carries the grains written in place during the epoch it
  *             closes (at most sds_pool_opts.carry_max_grains) in its image: they stay
  *             dirty, so a grain overwritten again and again needs one DIRTY record, not
@@ -100,7 +102,14 @@ struct sds_pool_opts {
 	 * that recovery may have to rescan). Grains beyond it need a DIRTY record again.
 	 */
 	uint32_t carry_max_grains;
+	/*
+	 * Most whole-extent DIRTY marks per epoch (0 = 2,048: 8 GiB of owned grains that
+	 * recovery may have to rescan; SDS_DIRTY_EXTENT_NONE = mark single grains only).
+	 * Past it, each grain needs its own DIRTY record.
+	 */
+	uint32_t dirty_extent_max;
 };
+#define SDS_DIRTY_EXTENT_NONE 0xffffffffu
 
 struct sds_recovery_stats {
 	uint64_t checkpoint_generation;
@@ -125,11 +134,13 @@ struct sds_pool_stats {
 	uint64_t checkpoints;
 	uint64_t journal_records, journal_block_writes, journal_used_blocks, journal_ring_blocks;
 	uint64_t dirty_marks, grain_first_writes;
+	uint64_t dirty_extent_marks; /* DIRTY marks that covered a whole extent */
 	uint64_t reads, writes, flushes, crc_errors;
 	uint32_t disks;
 	uint64_t tier_fallbacks;   /* extents placed outside the volume's preferred tier */
 	uint64_t cow_extents;      /* child extents allocated by copy-on-write */
 	uint64_t cow_grain_copies; /* partial first writes that merged a parent's grain */
+	uint64_t grain_zero_fills; /* partial first writes to fresh grains: rest zeroed, not written */
 	uint64_t flattens, flatten_grains;
 	uint64_t restores;             /* sds_vol_restore calls that succeeded */
 	uint64_t grows;                /* sds_vol_grow calls that succeeded */

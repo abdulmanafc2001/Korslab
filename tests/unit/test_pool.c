@@ -574,7 +574,8 @@ test_pool_journal_wrap(void)
 {
 	struct sds_blkdev dev;
 	struct sds_crashsim *cs = new_pool_disk(&dev);
-	struct sds_pool_opts o = { .ckpt_journal_blocks = 4 };
+	/* One DIRTY record per grain: whole-extent marks would leave too few records to wrap. */
+	struct sds_pool_opts o = { .ckpt_journal_blocks = 4, .dirty_extent_max = SDS_DIRTY_EXTENT_NONE };
 	struct sds_recovery_stats rs;
 	struct sds_pool_stats st;
 	struct sds_pool *p;
@@ -1285,6 +1286,115 @@ test_pool_read_plan(void)
 	sds_crashsim_destroy(cs);
 }
 
+/*
+ * A small first write into a fresh grain writes its blocks and zeroes the rest (the
+ * device's write_zeroes, not a 64 KB buffer). Reused space must still read as zeroes
+ * around it: fill a volume, delete it, then write one block per grain of a new one.
+ */
+static void
+test_pool_zero_fill(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	size_t img = SV_BLOCKS * BS;
+	uint8_t *mv = calloc(1, img), *rd = malloc(img);
+	struct sds_pool_stats st0, st;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint64_t old, v;
+
+	sds_rng_seed(&r, 0x2e40);
+	CU_ASSERT_FATAL(mv && rd);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "old", SV_BLOCKS * BS, &old), 0);
+	fill_random(&r, rd, img);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_write(p, old, 0, (uint32_t)SV_BLOCKS, rd, 0), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_flush(p), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_delete(p, old), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_checkpoint(p), 0); /* frees the extents for reuse */
+
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "new", SV_BLOCKS * BS, &v), 0);
+	sds_pool_get_stats(p, &st0);
+	for (uint64_t g = 0; g < SV_BLOCKS / SDS_GRAIN_BLOCKS; g++) {
+		uint32_t b = (uint32_t)(sds_rng_next(&r) % SDS_GRAIN_BLOCKS);
+		uint32_t cnt = 1 + (uint32_t)(sds_rng_next(&r) % (SDS_GRAIN_BLOCKS - b));
+
+		if (cnt == SDS_GRAIN_BLOCKS) {
+			cnt--; /* keep it partial */
+		}
+		sv_write(p, v, mv, &r, g * SDS_GRAIN_BLOCKS + b, cnt);
+	}
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.grain_zero_fills - st0.grain_zero_fills, SV_BLOCKS / SDS_GRAIN_BLOCKS);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	/* And after a clean reopen (BIR from the checkpoint). */
+	CU_ASSERT_EQUAL_FATAL(sds_pool_close(p), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.crc_errors, 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	free(mv);
+	free(rd);
+	sds_crashsim_destroy(cs);
+}
+
+/*
+ * Overwrites journal one whole-extent DIRTY mark per extent until the epoch's budget is
+ * spent, then one per grain; a power cut after the flush rescans exactly the owned grains
+ * those marks cover.
+ */
+static void
+test_pool_dirty_extent(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	struct sds_pool_opts o = { .dirty_extent_max = 2 };
+	const uint64_t grains = SV_BLOCKS / SDS_GRAIN_BLOCKS, per_ext = SDS_GRAINS_PER_EXT;
+	uint8_t *mv = calloc(1, SV_BLOCKS * BS);
+	struct sds_recovery_stats rs;
+	struct sds_pool_stats st0, st;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint64_t v;
+
+	sds_rng_seed(&r, 0xd17e);
+	CU_ASSERT_FATAL(mv != NULL);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, &o, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "v", SV_BLOCKS * BS, &v), 0);
+	for (uint64_t lba = 0; lba < SV_BLOCKS; lba += 256) {
+		sv_write(p, v, mv, &r, lba, 256);
+	}
+	CU_ASSERT_EQUAL_FATAL(sds_vol_flush(p), 0);
+	/* Two checkpoints: the first carries the grains just written, the second nothing. */
+	CU_ASSERT_EQUAL_FATAL(sds_pool_checkpoint(p), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_pool_checkpoint(p), 0);
+
+	sds_pool_get_stats(p, &st0);
+	for (uint64_t g = 0; g < grains; g++) {
+		sv_write(p, v, mv, &r, g * SDS_GRAIN_BLOCKS + sds_rng_next(&r) % SDS_GRAIN_BLOCKS, 1);
+	}
+	sds_pool_get_stats(p, &st);
+	/* Extents 0 and 1: one mark each; extents 2 and 3: one per grain. */
+	CU_ASSERT_EQUAL(st.dirty_extent_marks - st0.dirty_extent_marks, 2);
+	CU_ASSERT_EQUAL(st.dirty_marks - st0.dirty_marks, 2 + (grains - 2 * per_ext));
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+
+	CU_ASSERT_EQUAL_FATAL(sds_vol_flush(p), 0);
+	sds_pool_abandon(p); /* power cut right after the flush */
+	sds_crashsim_crash(cs, 1, 0, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, &o, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.grains_rescanned, grains);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.crc_errors, 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	free(mv);
+	sds_crashsim_destroy(cs);
+}
+
 static void
 test_pool_grow(void)
 {
@@ -1774,8 +1884,11 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 {
 	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR;
 	struct tpool tp;
-	/* A small carry limit: checkpoints both carry dirty grains and drop some. */
-	struct sds_pool_opts o = { .ckpt_journal_blocks = 24, .carry_max_grains = 40 };
+	/*
+	 * A small carry limit: checkpoints both carry dirty grains and drop some. A small
+	 * whole-extent mark budget: epochs use both kinds of DIRTY record.
+	 */
+	struct sds_pool_opts o = { .ckpt_journal_blocks = 24, .carry_max_grains = 40, .dirty_extent_max = 3 };
 	struct tvol tv[NTV];
 	struct tsnap ts[NTS];
 	uint8_t *w = aligned_alloc(BS, 256 * BS), *rd = aligned_alloc(BS, 256 * BS);
@@ -2119,6 +2232,8 @@ main(void)
 	CU_add_test(s, "pool: restore a volume or clone to a snapshot", test_pool_restore);
 	CU_add_test(s, "pool: online grow of thin, thick and cloned volumes", test_pool_grow);
 	CU_add_test(s, "pool: planned reads run in any order", test_pool_read_plan);
+	CU_add_test(s, "pool: fresh grains zero-filled, reused space reads zero", test_pool_zero_fill);
+	CU_add_test(s, "pool: whole-extent DIRTY marks, budget, recovery rescan", test_pool_dirty_extent);
 	CU_add_test(s, "pool: metadata mirror survives a damaged copy", test_pool_mirror);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
