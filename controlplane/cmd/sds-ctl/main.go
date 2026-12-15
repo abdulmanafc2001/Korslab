@@ -44,8 +44,9 @@ commands:
                                format and add a data disk to the open pool
   pool info                    pool statistics and per-disk usage
 
-  volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any]
-                               create a thin volume (SIZE: 100GiB, 1TiB, ...)
+  volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any] [--thick]
+                               create a thin (or --thick) volume (SIZE: 100GiB, 1TiB, ...)
+  volume grow NAME SIZE        grow a volume online to SIZE (shrink is not supported)
   volume list                  volumes with allocation, sharing and PG count
   volume info NAME             volume details plus Nexus UUID and targets
   volume snapshot VOLUME NAME  create a read-only point-in-time copy

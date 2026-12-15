@@ -877,6 +877,58 @@ create_done(struct sv_work *w)
 	free(w);
 }
 
+static struct sv_vol *vol_by_name(const char *name);
+
+/*
+ * vol_grow (spec 4.4): the pool commits the new size on the worker; then, on the SPDK
+ * thread that owns the volume list, the Nexus and the bdev grow. The bdev resize event
+ * makes the NVMe-oF target send a Namespace Attribute Changed AEN to connected hosts.
+ */
+static void
+grow_run(struct sv_work *w)
+{
+	uint64_t blocks = 0;
+
+	w->rc = sds_vol_grow(g.pool, w->vol_id, w->size_bytes, &blocks);
+	w->size_bytes = blocks * SDS_BLOCK_SIZE;
+}
+
+static void
+grow_done(struct sv_work *w)
+{
+	struct sv_vol *v = vol_by_name(w->name);
+	uint64_t blocks = w->size_bytes / SDS_BLOCK_SIZE;
+	int rc = w->rc;
+
+	if (!rc && (!v || v->vol_id != w->vol_id)) {
+		rc = -ENOENT; /* deleted while the grow was queued */
+	}
+	if (!rc) {
+		rc = sds_nexus_grow(v->nexus, blocks);
+	}
+	if (!rc) {
+		rc = spdk_bdev_notify_blockcnt_change(&v->bdev, blocks);
+	}
+	if (rc) {
+		if (!w->rc) {
+			SPDK_ERRLOG("sds_vol %s: grown in the pool but not on the bdev: %s\n",
+				    w->name, spdk_strerror(-rc));
+		}
+		send_err(w->arg, rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_string(j, "name", w->name);
+		spdk_json_write_named_uint64(j, "size_mb", w->size_bytes >> 20);
+		spdk_json_write_named_uint32(j, "pg_count", sds_nexus_get_pg_count(v->nexus));
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+		SPDK_NOTICELOG("sds_vol: grew %s to %" PRIu64 " MiB\n", w->name, w->size_bytes >> 20);
+	}
+	free(w);
+}
+
 void
 bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick, struct spdk_jsonrpc_request *req)
 {
@@ -900,6 +952,36 @@ bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int 
 	w->tier = tier;
 	w->thick = thick ? 1 : 0;
 	submit(w, create_run, create_done, req);
+}
+
+void
+bdev_sdsvol_vol_grow(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req)
+{
+	struct sv_vol *v;
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	v = name ? vol_by_name(name) : NULL;
+	if (!v) {
+		send_err(req, -ENOENT);
+		return;
+	}
+	if (v->snap || size_bytes <= v->bdev.blockcnt * SDS_BLOCK_SIZE) {
+		send_err(req, -EINVAL); /* snapshots are fixed; shrink is not supported online */
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	snprintf(w->name, sizeof(w->name), "%s", name);
+	w->vol_id = v->vol_id;
+	w->size_bytes = size_bytes;
+	submit(w, grow_run, grow_done, req);
 }
 
 /*

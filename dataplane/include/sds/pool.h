@@ -108,6 +108,7 @@ struct sds_pool_stats {
 	uint64_t cow_grain_copies; /* partial first writes that merged a parent's grain */
 	uint64_t flattens, flatten_grains;
 	uint64_t restores;             /* sds_vol_restore calls that succeeded */
+	uint64_t grows;                /* sds_vol_grow calls that succeeded */
 };
 
 struct sds_disk_info {
@@ -181,6 +182,14 @@ int sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes,
 		      uint64_t *vol_id);
 /* Deleting a volume or snapshot never affects the others: shared extents stay until unused. */
 int sds_vol_delete(struct sds_pool *p, uint64_t vol_id);
+/*
+ * Grow a volume online (spec 4.4). size_bytes must be larger than the current size
+ * (shrink is not supported online); snapshots cannot grow. A thick volume reserves the
+ * newly covered extents (-ENOSPC, unchanged, if the pool cannot). The grown range reads
+ * as zeroes. Durable on return (checkpoint). *new_size_blocks (may be NULL) gets the
+ * new size. A grown volume can no longer be restored from an older, smaller snapshot.
+ */
+int sds_vol_grow(struct sds_pool *p, uint64_t vol_id, uint64_t size_bytes, uint64_t *new_size_blocks);
 /*
  * Read-only point-in-time copy of a volume (not of a snapshot: -EINVAL). Writes a
  * checkpoint, so it is durable on return and holds everything acknowledged before it.

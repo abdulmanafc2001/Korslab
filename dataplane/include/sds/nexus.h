@@ -87,6 +87,11 @@ int sds_nexus_flush(struct sds_nexus *n);
 
 uint32_t sds_nexus_get_pg_count(const struct sds_nexus *n);
 uint64_t sds_nexus_get_size_blocks(const struct sds_nexus *n);
+/*
+ * Online grow (spec 4.4): new size in blocks, never smaller (-EINVAL). pg_count grows
+ * to what spec 5.1 gives for the new size; new PGs get PG 0's target.
+ */
+int sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks);
 bool sds_nexus_is_read_only(const struct sds_nexus *n);
 const uint8_t *sds_nexus_get_uuid(const struct sds_nexus *n);
 void sds_nexus_get_stats(const struct sds_nexus *n, struct sds_nexus_stats *st);

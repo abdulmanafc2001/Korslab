@@ -34,6 +34,8 @@ func dataplaneCommand(sock string, timeout time.Duration, asJSON bool, args []st
 	switch args[0] + " " + args[1] {
 	case "volume create":
 		return volumeCreate(c, asJSON, args[2:])
+	case "volume grow":
+		return volumeGrow(c, asJSON, args[2:])
 	case "volume list":
 		return volumeList(c, asJSON, args[2:])
 	case "volume info":
@@ -87,20 +89,9 @@ func volumeCreate(c *dataplane.Client, asJSON bool, args []string) error {
 	if err != nil {
 		return err
 	}
-	bytes, err := parseSize(*size)
+	sizeMB, err := sizeToMB(*size)
 	if err != nil {
 		return err
-	}
-	const mib = uint64(1 << 20)
-	sizeMB := bytes / mib
-	if bytes%mib != 0 {
-		sizeMB++
-	}
-	if sizeMB == 0 {
-		return fmt.Errorf("size must be at least 1 MiB")
-	}
-	if sizeMB > (1 << 40) {
-		return fmt.Errorf("size is too large")
 	}
 	var created string
 	if err := c.Call("sds_vol_create", map[string]any{"name": *name, "size_mb": sizeMB, "tier": t, "thick": *thick}, &created); err != nil {
@@ -114,6 +105,55 @@ func volumeCreate(c *dataplane.Client, asJSON bool, args []string) error {
 		provisioned = "thick"
 	}
 	fmt.Printf("created %s-provisioned volume %s (%d MiB, tier %s)\n", provisioned, created, sizeMB, t)
+	return nil
+}
+
+// sizeToMB parses SIZE (100GiB, 1TiB, ...) and rounds it up to whole MiB, the unit of
+// sds_vol_create and sds_vol_grow.
+func sizeToMB(size string) (uint64, error) {
+	bytes, err := parseSize(size)
+	if err != nil {
+		return 0, err
+	}
+	const mib = uint64(1 << 20)
+	sizeMB := bytes / mib
+	if bytes%mib != 0 {
+		sizeMB++
+	}
+	if sizeMB == 0 {
+		return 0, fmt.Errorf("size must be at least 1 MiB")
+	}
+	if sizeMB > (1 << 40) {
+		return 0, fmt.Errorf("size is too large")
+	}
+	return sizeMB, nil
+}
+
+// GrowResult is the sds_vol_grow result.
+type GrowResult struct {
+	Name    string `json:"name"`
+	SizeMB  uint64 `json:"size_mb"`
+	PGCount uint32 `json:"pg_count"`
+}
+
+func volumeGrow(c *dataplane.Client, asJSON bool, args []string) error {
+	fs := newFlagSet("volume grow")
+	fs.Parse(args)
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: sds-ctl volume grow NAME SIZE")
+	}
+	sizeMB, err := sizeToMB(fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	var r GrowResult
+	if err := c.Call("sds_vol_grow", map[string]any{"name": fs.Arg(0), "size_mb": sizeMB}, &r); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(r)
+	}
+	fmt.Printf("grew volume %s to %d MiB (%d PGs)\n", r.Name, r.SizeMB, r.PGCount)
 	return nil
 }
 

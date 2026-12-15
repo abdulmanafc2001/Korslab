@@ -1189,6 +1189,134 @@ test_pool_restore(void)
 	free(mc);
 }
 
+/* ================================================================ pool: online grow */
+static void
+test_pool_grow(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	struct sds_recovery_stats rs;
+	struct sds_pool_stats st, base;
+	struct sds_vol_info vi;
+	struct sds_pool *p;
+	struct sds_rng r;
+	const uint64_t EB = SDS_EXTENT_BLOCKS;
+	uint64_t g, odd, tk, snap, cl, nb, id;
+	uint8_t *w = aligned_alloc(BS, 16 * BS), *w2 = aligned_alloc(BS, 16 * BS);
+	uint8_t *rd = aligned_alloc(BS, 16 * BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w2);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(rd);
+	sds_rng_seed(&r, 44);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
+
+	/* Thin: 2 extents with data at the very end, snapshot taken before the grow. */
+	CU_ASSERT_EQUAL(sds_vol_create(p, "g", 2 * EB * BS, &g), 0);
+	fill_random(&r, w, 16 * BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, g, 2 * EB - 16, 16, w, 0), 0);
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, g, "g-snap", &snap), 0);
+	sds_pool_get_stats(p, &base);
+
+	/* Errors leave everything as it was. */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, g, 2 * EB * BS, &nb), -EINVAL);     /* same size */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, g, EB * BS, &nb), -EINVAL);         /* shrink */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, snap, 4 * EB * BS, &nb), -EINVAL);  /* snapshot */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, 999, 4 * EB * BS, &nb), -ENOENT);
+	CU_ASSERT_EQUAL(sds_vol_info(p, g, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, 2 * EB);
+
+	/* Grow to 4.5 extents: no allocation, old data kept, the new range reads as zeroes. */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, g, (4 * EB + EB / 2) * BS, &nb), 0);
+	CU_ASSERT_EQUAL(nb, 4 * EB + EB / 2);
+	CU_ASSERT_EQUAL(sds_vol_info(p, g, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, nb);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, base.extents_used);
+	CU_ASSERT_EQUAL(st.grows, base.grows + 1);
+	CU_ASSERT_EQUAL(sds_vol_read(p, g, 2 * EB - 16, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, g, 2 * EB, 16, rd), 0);
+	CU_ASSERT(is_zero(rd, 16 * BS));
+	CU_ASSERT_EQUAL(sds_vol_read(p, g, nb - 16, 16, rd), 0);
+	CU_ASSERT(is_zero(rd, 16 * BS));
+	/* The new last block is writable (copy-on-write from nothing), one past it is not. */
+	fill_random(&r, w2, 16 * BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, g, nb - 16, 16, w2, 0), 0);
+	CU_ASSERT_EQUAL(sds_vol_write(p, g, nb, 1, w2, 0), -EINVAL);
+	/* The old snapshot is untouched; restoring from it needs the same size. */
+	CU_ASSERT_EQUAL(sds_vol_info(p, snap, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, 2 * EB);
+	CU_ASSERT_EQUAL(sds_vol_restore(p, g, snap), -EINVAL);
+
+	/* Old size inside a grain: the grain's tail past the old end reads as zeroes. */
+	CU_ASSERT_EQUAL(sds_vol_create(p, "odd", 3 * BS, &odd), 0);
+	CU_ASSERT_EQUAL(sds_vol_write(p, odd, 0, 3, w, 0), 0);
+	CU_ASSERT_EQUAL(sds_vol_grow(p, odd, 1 << 20, NULL), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, odd, 0, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 3 * BS), 0);
+	CU_ASSERT(is_zero(rd + 3 * BS, 13 * BS));
+
+	/* A clone grows; its snapshot source does not change. */
+	CU_ASSERT_EQUAL(sds_vol_clone(p, snap, "g-clone", &cl), 0);
+	CU_ASSERT_EQUAL(sds_vol_grow(p, cl, 3 * EB * BS, NULL), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, cl, 2 * EB - 16, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, cl, 2 * EB, 16, rd), 0);
+	CU_ASSERT(is_zero(rd, 16 * BS));
+
+	/* Thick: the newly covered extents are reserved at once. */
+	CU_ASSERT_EQUAL(sds_vol_create_ex(p, "tk", 2 * EB * BS, SDS_TIER_ANY, 1, &tk), 0);
+	CU_ASSERT_EQUAL(sds_vol_write(p, tk, 0, 16, w, 0), 0);
+	sds_pool_get_stats(p, &base);
+	CU_ASSERT_EQUAL(sds_vol_grow(p, tk, 5 * EB * BS, NULL), 0);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used - base.extents_used, 3);
+	CU_ASSERT_EQUAL(sds_vol_info(p, tk, &vi), 0);
+	CU_ASSERT(vi.thick && vi.mapped_extents == 5);
+	CU_ASSERT_EQUAL(sds_vol_read(p, tk, 4 * EB, 16, rd), 0);
+	CU_ASSERT(is_zero(rd, 16 * BS));
+	/* No room: -ENOSPC, nothing reserved, the size unchanged (after a reopen too). */
+	sds_pool_get_stats(p, &base);
+	CU_ASSERT_EQUAL(sds_vol_grow(p, tk, 1ull << 30, NULL), -ENOSPC);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, base.extents_used);
+	CU_ASSERT_EQUAL(sds_vol_info(p, tk, &vi), 0);
+	CU_ASSERT(vi.size_blocks == 5 * EB && vi.mapped_extents == 5);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/*
+	 * Durable on return: unflushed writes into the grown range, then a power cut that
+	 * keeps half of the unflushed blocks. Recovery replays the new extents of the
+	 * grown range (their journal records must pass the bounds check).
+	 */
+	CU_ASSERT_EQUAL(sds_vol_grow(p, g, 6 * EB * BS, &nb), 0);
+	CU_ASSERT_EQUAL(sds_vol_write(p, g, 5 * EB + 32, 16, w2, SDS_IO_FUA), 0);
+	CU_ASSERT_EQUAL(sds_vol_write(p, g, 5 * EB + 64, 16, w, 0), 0);
+	sds_pool_abandon(p);
+	sds_crashsim_crash(cs, 45, 50, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, g, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, 6 * EB);
+	CU_ASSERT_EQUAL(sds_vol_read(p, g, 5 * EB + 32, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w2, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_vol_read(p, g, 2 * EB - 16, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, tk, &vi), 0);
+	CU_ASSERT(vi.thick && vi.size_blocks == 5 * EB && vi.mapped_extents == 5);
+	CU_ASSERT_EQUAL(sds_vol_info(p, odd, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, (1u << 20) / BS);
+	CU_ASSERT_EQUAL(sds_vol_find(p, "g-clone", &id), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, cl, &vi), 0);
+	CU_ASSERT_EQUAL(vi.size_blocks, 3 * EB);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	free(w);
+	free(w2);
+	free(rd);
+	sds_crashsim_destroy(cs);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct sds_pool *p;
@@ -1679,6 +1807,7 @@ main(void)
 	CU_add_test(s, "pool: multi-disk add, placement, tiers, member matching", test_pool_multidisk);
 	CU_add_test(s, "pool: snapshots, clones, copy-on-write, flattening", test_pool_snapshots);
 	CU_add_test(s, "pool: restore a volume or clone to a snapshot", test_pool_restore);
+	CU_add_test(s, "pool: online grow of thin, thick and cloned volumes", test_pool_grow);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);

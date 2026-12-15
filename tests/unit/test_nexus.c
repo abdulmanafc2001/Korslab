@@ -475,6 +475,47 @@ test_getters(void)
 	free(f.data);
 }
 
+/* Online grow (spec 4.4): size and pg_count match a fresh Nexus of the new size. */
+static void
+test_grow(void)
+{
+	const uint64_t GIB = (1ull << 30) / BS;
+	struct fake f = { .window_start = 80 * GIB, .window_blocks = 1 };
+	struct sds_nexus_target t = fake_target(&f);
+	struct sds_nexus_opts o = { .size_blocks = 10 * GIB };
+	struct sds_nexus *n = NULL;
+	uint8_t in[BS], out[BS];
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data = calloc(1, BS));
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	o.target = &t;
+	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 1);
+	fill_pattern(in, BS, 9);
+	/* Past the end before the grow. */
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 80 * GIB, 1, in, 0), -EINVAL);
+	/* Shrink is refused and changes nothing. */
+	CU_ASSERT_EQUAL(sds_nexus_grow(n, 5 * GIB), -EINVAL);
+	CU_ASSERT_EQUAL(sds_nexus_get_size_blocks(n), 10 * GIB);
+	/* 10 GiB -> 100 GiB: 2 PGs (ceil(100 / 64)), both routed to the target. */
+	CU_ASSERT_EQUAL(sds_nexus_grow(n, 100 * GIB), 0);
+	CU_ASSERT_EQUAL(sds_nexus_get_size_blocks(n), 100 * GIB);
+	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), sds_nexus_pg_count(100ull << 30));
+	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 2);
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 80 * GIB, 1, in, 0), 0);
+	CU_ASSERT_EQUAL(sds_nexus_read(n, 80 * GIB, 1, out), 0);
+	CU_ASSERT_EQUAL(memcmp(in, out, BS), 0);
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 100 * GIB, 1, in, 0), -EINVAL);
+	/* An explicit pg_count is never reduced by a small grow. */
+	sds_nexus_destroy(n);
+	o.pg_count = 7;
+	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(sds_nexus_grow(n, 20 * GIB), 0);
+	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 7);
+	sds_nexus_destroy(n);
+	free(f.data);
+}
+
 int
 main(void)
 {
@@ -492,6 +533,7 @@ main(void)
 	CU_add_test(s, "random I/O in a 2 MiB window across a boundary", test_random_window);
 	CU_add_test(s, "errors, read-only, missing target", test_errors);
 	CU_add_test(s, "getters and fresh statistics", test_getters);
+	CU_add_test(s, "online grow: size and PG count", test_grow);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
 	int failed = CU_get_number_of_failures();

@@ -18,6 +18,9 @@
  *   sds_pool_info   {}                  pool statistics, per-disk usage
  *   sds_vol_create  {name, size_mb, tier?, thick?}  new volume -> bdev <name>; tier = preferred
  *                                       media (default: any disk); thick reserves all extents
+ *   sds_vol_grow    {name, size_mb}     grow a volume online (no shrink); durable, then the
+ *                                       bdev resize makes NVMe-oF hosts see the new size
+ *                                       -> {name, size_mb, pg_count}
  *   sds_vol_snapshot {volume, name}     read-only point-in-time copy -> bdev <name>
  *                                       (writes not supported); shares data, costs no space
  *   sds_vol_clone   {snapshot, name}    writable volume starting as a copy of a snapshot
@@ -45,6 +48,7 @@ void bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label
 void bdev_sdsvol_pool_info(struct spdk_jsonrpc_request *req);
 void bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick,
 					      struct spdk_jsonrpc_request *req);
+void bdev_sdsvol_vol_grow(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req);
 /* "nvme" / "ssd" / "hdd" -> enum sds_media_tier, "any" or NULL -> SDS_TIER_ANY; -1 if unknown. */
 int bdev_sdsvol_parse_tier(const char *s);
 void bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req);

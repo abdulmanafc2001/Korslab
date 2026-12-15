@@ -120,6 +120,32 @@ static const struct spdk_json_object_decoder rpc_vcreate_dec[] = {
 	{"thick", offsetof(struct rpc_vcreate, thick), spdk_json_decode_bool, true},
 };
 
+/* ---------------------------------------------------------------- sds_vol_grow */
+struct rpc_vgrow {
+	char *name;
+	uint64_t size_mb;
+};
+
+static const struct spdk_json_object_decoder rpc_vgrow_dec[] = {
+	{"name", offsetof(struct rpc_vgrow, name), spdk_json_decode_string, false},
+	{"size_mb", offsetof(struct rpc_vgrow, size_mb), spdk_json_decode_uint64, false},
+};
+
+static void
+rpc_sds_vol_grow(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_vgrow r = {};
+
+	if (spdk_json_decode_object(params, rpc_vgrow_dec, SPDK_COUNTOF(rpc_vgrow_dec), &r) ||
+	    r.size_mb == 0 || r.size_mb > (1ull << 40)) {
+		invalid(req);
+	} else {
+		bdev_sdsvol_vol_grow(r.name, r.size_mb << 20, req);
+	}
+	free(r.name);
+}
+SPDK_RPC_REGISTER("sds_vol_grow", rpc_sds_vol_grow, SPDK_RPC_RUNTIME)
+
 static void
 rpc_sds_vol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {

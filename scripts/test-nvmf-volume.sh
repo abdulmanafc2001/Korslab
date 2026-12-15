@@ -15,6 +15,9 @@
 #      file's checksum; the volume holds the new 64 MiB followed by the old data
 #   9. clone the snapshot, write into the clone; the snapshot is unchanged and refuses writes
 #  9b. restore vol1 from snap1 over the overwrite; vol1 == the filesystem again
+#  9c. an I/O across the 256 MiB segment boundary of a 2-PG volume
+#  9d. grow vol1 online from 1 GiB to 1.5 GiB: a connected host sees the new size
+#      (Namespace Attribute Changed AEN), data past the old end reads back, shrink fails
 #  10. delete clone1 and snap1, then a quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
 #
 # No root, no kernel NVMe/TCP driver and no hugepages needed (WSL2 friendly).
@@ -43,7 +46,11 @@ done
 }
 
 TGT_PID=""
-cleanup() { [[ -n "$TGT_PID" ]] && kill -9 "$TGT_PID" 2>/dev/null || true; }
+HOST_PID=""
+cleanup() {
+  [[ -n "$HOST_PID" ]] && kill -9 "$HOST_PID" 2>/dev/null || true
+  [[ -n "$TGT_PID" ]] && kill -9 "$TGT_PID" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 step() { printf '\n== %s\n' "$*"; }
@@ -116,7 +123,7 @@ PY
 mkdir -p "$WORK"
 cd "$WORK"
 rm -f -- pool.img hdd.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
-  xseg.img xseg-readback.img target.log "$SOCK"
+  xseg.img xseg-readback.img grow.img grow-readback.img target.log "$SOCK" "$WORK/host.sock"
 rm -rf -- files out
 # enable_flush: SPDK's initiator completes FLUSH locally unless told otherwise (default off);
 # the Linux initiator always sends it when the namespace reports a volatile write cache.
@@ -170,7 +177,7 @@ echo "Go CLI: create/list/info/snapshot/clone/restore/delete ok"
 step "2a2. thick provisioning reserves every extent at creation (spec 4.1)"
 "$SDS_CTL" --rpc "$SOCK" volume create --name thick1 --size 32MiB --thick >/dev/null
 "${RPC[@]}" sds_vol_list | python3 -c 'import json,sys; v=[x for x in json.load(sys.stdin) if x["name"]=="thick1"][0]; assert v.get("thick") and v["allocated_mb"]==32 and v["size_mb"]==32, v; print("  thick1: thick, all 32 MiB reserved at creation")'
-"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -q "provisioning: thick"
+"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -Eq "provisioning: +thick"
 "$SDS_CTL" --rpc "$SOCK" volume delete thick1 >/dev/null
 echo "Go CLI: thick provisioning reserves extents"
 
@@ -296,6 +303,42 @@ cmp -s xseg.img xseg-readback.img && echo "xseg: 2 MiB written across 255/256 Mi
 "${RPC[@]}" nvmf_subsystem_remove_ns "{\"nqn\":\"$NQN\",\"nsid\":4}" >/dev/null
 "${RPC[@]}" sds_vol_delete '{"name":"xseg"}' >/dev/null
 echo "xseg removed and deleted"
+
+step "9d. grow vol1 online from 1 GiB to 1.5 GiB while a host stays connected (spec 4.4)"
+# A long-lived SPDK host (bdevperf waiting for RPC) keeps the NVMe/TCP connection open,
+# so the new size must reach it through the Namespace Attribute Changed AEN.
+HOST=("$ROOT/scripts/rpc_call.py" -s "$WORK/host.sock")
+host_mb() {
+  "${HOST[@]}" bdev_get_bdevs '{"name":"Nvme0n1"}' |
+    python3 -c 'import json,sys; b=json.load(sys.stdin)[0]; print(b["num_blocks"]*b["block_size"]>>20)'
+}
+"$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m 0x2 -r "$WORK/host.sock" -z --json initiator.json \
+  -q 1 -o 4096 -w read -t 1 >host.log 2>&1 &
+HOST_PID=$!
+for _ in $(seq 100); do host_mb >/dev/null 2>&1 && break; sleep 0.1; done
+[[ "$(host_mb)" == 1024 ]] || { tail -20 host.log; echo "host does not see vol1 as 1024 MiB"; exit 1; }
+if "${RPC[@]}" sds_vol_grow '{"name":"vol1","size_mb":512}' >/dev/null 2>&1; then
+  echo "shrink accepted: WRONG"; exit 1
+fi
+if "${RPC[@]}" sds_vol_grow '{"name":"snap1","size_mb":2048}' >/dev/null 2>&1; then
+  echo "snapshot grow accepted: WRONG"; exit 1
+fi
+"$SDS_CTL" --rpc "$SOCK" volume grow vol1 1536MiB
+for _ in $(seq 50); do [[ "$(host_mb)" == 1536 ]] && break; sleep 0.1; done
+[[ "$(host_mb)" == 1536 ]] || { echo "connected host still sees $(host_mb) MiB"; exit 1; }
+echo "connected host: Nvme0n1 grew 1024 -> 1536 MiB without reconnecting"
+kill -INT "$HOST_PID"; wait "$HOST_PID" 2>/dev/null || true; HOST_PID=""
+check_nexus vol1 1 false
+head -c $((8 << 20)) /dev/urandom >grow.img
+dd_nvmf dd-grow.log --if grow.img --ob Nvme0n1 --seek 1400 || { tail -20 dd-grow.log; exit 1; }
+flush_nvmf
+dd_nvmf dd-grow-read.log --ib Nvme0n1 --of grow-readback.img --skip 1400 --count 8 || { tail -20 dd-grow-read.log; exit 1; }
+cmp -s grow.img grow-readback.img && echo "vol1: 8 MiB written at 1400 MiB (past the old end) read back identical" \
+  || { echo "vol1 grown range: DIFFERENT"; exit 1; }
+dd_nvmf dd-grow-old.log --ib Nvme0n1 --of restore-readback.img --count 256 || { tail -20 dd-grow-old.log; exit 1; }
+cmp -s fs.img restore-readback.img && echo "vol1: first 256 MiB unchanged by the grow" \
+  || { echo "vol1 old data: CHANGED"; exit 1; }
+vols
 
 step "10. delete clone1 and snap1, then bdevperf over NVMe/TCP (4 KB, QD 32, 5 s each)"
 # Take the namespaces down first, then free the volumes: the space they held

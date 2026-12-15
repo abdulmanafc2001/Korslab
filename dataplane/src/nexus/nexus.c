@@ -368,6 +368,36 @@ sds_nexus_get_pg_count(const struct sds_nexus *n)
 	return n->pg_count;
 }
 
+int
+sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
+{
+	uint32_t pgs;
+
+	if (!n || size_blocks < n->size_blocks) {
+		return -EINVAL;
+	}
+	/*
+	 * Same pg_count a fresh Nexus of this size gets (spec 5.1), so routing does not
+	 * depend on whether the volume was grown or reopened. Jump hash moves only the
+	 * segments that land in the new PGs; they get PG 0's target (Phase 1: all local).
+	 */
+	pgs = pg_count_from_blocks(size_blocks);
+	if (pgs < n->pg_count) {
+		pgs = n->pg_count; /* an explicit pg_count from create is never reduced */
+	}
+	for (uint32_t pg = n->pg_count; pg < pgs; pg++) {
+		if (!n->have_target[0]) {
+			return -ENODEV;
+		}
+		n->targets[pg] = n->targets[0];
+		n->have_target[pg] = true;
+	}
+	/* Targets first: a router on another thread sees the new count only after them. */
+	__atomic_store_n(&n->pg_count, pgs, __ATOMIC_RELEASE);
+	__atomic_store_n(&n->size_blocks, size_blocks, __ATOMIC_RELEASE);
+	return 0;
+}
+
 uint64_t
 sds_nexus_get_size_blocks(const struct sds_nexus *n)
 {

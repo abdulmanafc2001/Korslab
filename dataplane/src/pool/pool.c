@@ -1495,6 +1495,100 @@ sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64
 	return sds_vol_create_tier(p, name, size_bytes, SDS_TIER_ANY, vol_id);
 }
 
+/*
+ * Undo a thick grow that never became durable: give back the fresh extents of logical
+ * extents [first, last). They were allocated after the last checkpoint and no journal
+ * record names them (spec 4.4 never journals a grow; the checkpoint is the commit).
+ */
+static int
+unprealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
+{
+	for (uint64_t lext = first; lext < last; lext++) {
+		uint64_t id;
+
+		if (sds_bpt_remove(&v->map, (uint32_t)lext, &id) == 0 && unalloc_fresh(&p->ett, id)) {
+			return -EIO;
+		}
+	}
+	return 0;
+}
+
+/* Thick grow: reserve every extent of logical extents [first, last). */
+static int
+prealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
+{
+	if (last - first > p->ett.n - p->ett.nvalid) {
+		return -ENOSPC;
+	}
+	for (uint64_t lext = first; lext < last; lext++) {
+		uint64_t extent_id;
+		int disk = choose_disk(p, v->tier);
+		int rc;
+
+		if (disk < 0) {
+			return disk;
+		}
+		rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
+		if (rc) {
+			return rc;
+		}
+		rc = sds_bpt_insert(&v->map, (uint32_t)lext, extent_id);
+		if (rc) {
+			unalloc_fresh(&p->ett, extent_id);
+			return rc;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Online grow (spec 4.4). The new size is committed by a checkpoint (no journal record):
+ * a crash before it leaves the old size, a crash after it the new one. Thick volumes
+ * reserve the newly covered extents first. The tail of the old last extent (if the old
+ * size was not extent aligned) reads as zeroes: thin writes never reached it and a
+ * thick extent was zero-initialised.
+ */
+int
+sds_vol_grow(struct sds_pool *p, uint64_t vol_id, uint64_t size_bytes, uint64_t *new_size_blocks)
+{
+	uint64_t blocks = div_up(size_bytes, SDS_BLOCK_SIZE);
+	uint64_t old_blocks, old_nlext, nlext;
+	struct vol *v;
+	int rc;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	v = vol_get(p, vol_id);
+	if (!v) {
+		return -ENOENT;
+	}
+	if (v->snap || blocks <= v->size_blocks || div_up(blocks, SDS_EXTENT_BLOCKS) > UINT32_MAX) {
+		return -EINVAL; /* snapshots are fixed; shrink is not supported online */
+	}
+	old_blocks = v->size_blocks;
+	old_nlext = div_up(old_blocks, SDS_EXTENT_BLOCKS);
+	nlext = div_up(blocks, SDS_EXTENT_BLOCKS);
+	rc = v->thick ? prealloc_range(p, v, old_nlext, nlext) : 0;
+	if (!rc) {
+		v->size_blocks = blocks;
+		rc = sds_pool_checkpoint(p);
+	}
+	if (!rc) {
+		p->st.grows++;
+		if (new_size_blocks) {
+			*new_size_blocks = blocks;
+		}
+		return 0;
+	}
+	/* Not durable: back to the old size, fresh extents back on the free list. */
+	v->size_blocks = old_blocks;
+	if (v->thick && unprealloc_range(p, v, old_nlext, nlext)) {
+		p->failed = 1;
+	}
+	return rc;
+}
+
 static int
 unref_extent(void *ctx, uint32_t key, uint64_t extent_id)
 {
