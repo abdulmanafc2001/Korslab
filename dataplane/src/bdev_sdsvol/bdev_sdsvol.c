@@ -44,6 +44,7 @@ struct sv_work {
 	char src_name[SDS_VOL_NAME_MAX + 1];
 	bool snap;
 	uint8_t tier;
+	bool thick;
 	uint16_t disk_id;
 	TAILQ_ENTRY(sv_work) link;
 };
@@ -52,6 +53,7 @@ struct sv_vol {
 	struct spdk_bdev bdev;
 	uint64_t vol_id;
 	bool snap;                     /* read-only snapshot: writes are not supported */
+	bool thick;                    /* all extents were reserved at creation */
 	struct sds_nexus *nexus;       /* client-facing router for this volume */
 	TAILQ_ENTRY(sv_vol) link;
 };
@@ -407,6 +409,7 @@ sv_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_object_begin(w, "sds_vol");
 	spdk_json_write_named_uint64(w, "vol_id", v->vol_id);
 	spdk_json_write_named_bool(w, "snapshot", v->snap);
+	spdk_json_write_named_bool(w, "thick", v->thick);
 	spdk_json_write_named_uint32(w, "pg_count", sds_nexus_get_pg_count(v->nexus));
 	spdk_json_write_named_uint64(w, "segment_mb", SDS_NEXUS_SEGMENT_SIZE >> 20);
 	spdk_json_write_named_bool(w, "read_only", sds_nexus_is_read_only(v->nexus));
@@ -424,7 +427,7 @@ static const struct spdk_bdev_fn_table sv_fn_table = {
 };
 
 static int
-vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
+vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap, bool thick)
 {
 	struct sds_nexus_target target = {
 		.read = nexus_read,
@@ -447,8 +450,9 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap)
 	}
 	v->vol_id = vol_id;
 	v->snap = snap;
+	v->thick = thick;
 	target.ctx = v;
-	v->bdev.product_name = snap ? "SDS Snapshot" : "SDS Thin Volume";
+	v->bdev.product_name = thick ? "SDS Thick Volume" : snap ? "SDS Snapshot" : "SDS Thin Volume";
 	v->bdev.module = &sv_if;
 	v->bdev.blocklen = SDS_BLOCK_SIZE;
 	v->bdev.blockcnt = blocks;
@@ -615,7 +619,7 @@ bdev_sdsvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	vi = calloc(n ? (size_t)n : 1, sizeof(*vi));
 	n = vi ? sds_vol_list(g.pool, vi, n) : 0;
 	for (int i = 0; i < n; i++) {
-		rc = vol_register(vi[i].id, vi[i].name, vi[i].size_blocks, vi[i].snapshot);
+		rc = vol_register(vi[i].id, vi[i].name, vi[i].size_blocks, vi[i].snapshot, vi[i].thick);
 		if (rc) {
 			SPDK_ERRLOG("sds_vol: cannot register volume %s: %s\n", vi[i].name, spdk_strerror(-rc));
 		}
@@ -848,7 +852,7 @@ bdev_sdsvol_pool_add_disk(const char *path, uint8_t tier, const char *label, str
 static void
 create_run(struct sv_work *w)
 {
-	w->rc = sds_vol_create_tier(g.pool, w->name, w->size_bytes, w->tier, &w->vol_id);
+	w->rc = sds_vol_create_ex(g.pool, w->name, w->size_bytes, w->tier, w->thick, &w->vol_id);
 }
 
 static void
@@ -857,7 +861,8 @@ create_done(struct sv_work *w)
 	int rc = w->rc;
 
 	if (!rc) {
-		rc = vol_register(w->vol_id, w->name, (w->size_bytes + SDS_BLOCK_SIZE - 1) / SDS_BLOCK_SIZE, w->snap);
+		rc = vol_register(w->vol_id, w->name, (w->size_bytes + SDS_BLOCK_SIZE - 1) / SDS_BLOCK_SIZE, w->snap,
+				  w->thick);
 	}
 	if (rc) {
 		send_err(w->arg, rc);
@@ -873,7 +878,7 @@ create_done(struct sv_work *w)
 }
 
 void
-bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, struct spdk_jsonrpc_request *req)
+bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick, struct spdk_jsonrpc_request *req)
 {
 	struct sv_work *w;
 
@@ -893,6 +898,7 @@ bdev_sdsvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, stru
 	snprintf(w->name, sizeof(w->name), "%s", name);
 	w->size_bytes = size_bytes;
 	w->tier = tier;
+	w->thick = thick ? 1 : 0;
 	submit(w, create_run, create_done, req);
 }
 
@@ -913,7 +919,7 @@ snap_done(struct sv_work *w)
 	int rc = w->rc;
 
 	if (!rc) {
-		rc = vol_register(w->vol_id, w->name, w->size_bytes / SDS_BLOCK_SIZE, w->snap);
+		rc = vol_register(w->vol_id, w->name, w->size_bytes / SDS_BLOCK_SIZE, w->snap, 0);
 	}
 	if (rc) {
 		send_err(w->arg, rc);
@@ -1139,6 +1145,7 @@ list_done(struct sv_work *w)
 		spdk_json_write_named_uint64(j, "allocated_mb", lr->vi[i].mapped_extents * 4);
 		spdk_json_write_named_string(j, "tier", tier_str(lr->vi[i].tier));
 		spdk_json_write_named_bool(j, "snapshot", lr->vi[i].snapshot);
+		spdk_json_write_named_bool(j, "thick", lr->vi[i].thick);
 		spdk_json_write_named_uint64(j, "shared_mb", lr->vi[i].shared_extents * 4);
 		spdk_json_write_named_uint32(j, "pg_count", v ? sds_nexus_get_pg_count(v->nexus) : 0);
 		if (lr->vi[i].origin_id) {

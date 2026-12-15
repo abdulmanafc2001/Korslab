@@ -110,12 +110,14 @@ struct rpc_vcreate {
 	char *name;
 	uint64_t size_mb;
 	char *tier;
+	bool thick;
 };
 
 static const struct spdk_json_object_decoder rpc_vcreate_dec[] = {
 	{"name", offsetof(struct rpc_vcreate, name), spdk_json_decode_string, false},
 	{"size_mb", offsetof(struct rpc_vcreate, size_mb), spdk_json_decode_uint64, false},
 	{"tier", offsetof(struct rpc_vcreate, tier), spdk_json_decode_string, true},
+	{"thick", offsetof(struct rpc_vcreate, thick), spdk_json_decode_bool, true},
 };
 
 static void
@@ -128,7 +130,7 @@ rpc_sds_vol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val 
 	    r.size_mb == 0 || r.size_mb > (1ull << 40) || (tier = bdev_sdsvol_parse_tier(r.tier)) < 0) {
 		invalid(req);
 	} else {
-		bdev_sdsvol_vol_create(r.name, r.size_mb << 20, (uint8_t)tier, req);
+		bdev_sdsvol_vol_create(r.name, r.size_mb << 20, (uint8_t)tier, r.thick, req);
 	}
 	free(r.name);
 	free(r.tier);

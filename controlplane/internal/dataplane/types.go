@@ -8,6 +8,7 @@ type Volume struct {
 	AllocatedMB uint64 `json:"allocated_mb"`
 	Tier        string `json:"tier"`
 	Snapshot    bool   `json:"snapshot"`
+	Thick       bool   `json:"thick"`
 	SharedMB    uint64 `json:"shared_mb"`
 	PGCount     uint32 `json:"pg_count"`
 	OriginID    uint64 `json:"origin_id,omitempty"`

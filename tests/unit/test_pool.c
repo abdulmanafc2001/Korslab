@@ -428,6 +428,82 @@ test_pool_basic(void)
 }
 
 static void
+test_pool_thick(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	struct sds_recovery_stats rs;
+	struct sds_pool_stats st, base;
+	struct sds_vol_info vi;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint64_t thick, thin, snap, id;
+	uint8_t *w = aligned_alloc(BS, 16 * BS), *rd = aligned_alloc(BS, 16 * BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(w);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(rd);
+	sds_rng_seed(&r, 17);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
+	sds_pool_get_stats(p, &base);
+
+	/* 64 MiB is 16 extents and one 64 MB slab: all reserved at creation (spec 4.1). */
+	CU_ASSERT_EQUAL(sds_vol_create_ex(p, "thick", 64ull << 20, SDS_TIER_ANY, 1, &thick), 0);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used - base.extents_used, 16);
+	CU_ASSERT_EQUAL(st.slabs_used - base.slabs_used, 1);
+	CU_ASSERT_EQUAL(sds_vol_info(p, thick, &vi), 0);
+	CU_ASSERT(vi.thick && !vi.snapshot && vi.origin_id == 0);
+	CU_ASSERT_EQUAL(vi.mapped_extents, 16);
+	CU_ASSERT_EQUAL(vi.size_blocks, (64ull << 20) / BS);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/* Reserved space reads as zeroes and writes do not allocate anything new. */
+	CU_ASSERT_EQUAL(sds_vol_read(p, thick, 0, 16, rd), 0);
+	CU_ASSERT(is_zero(rd, 16 * BS));
+	fill_random(&r, w, 16 * BS);
+	CU_ASSERT_EQUAL(sds_vol_write(p, thick, 32, 16, w, SDS_IO_FUA), 0);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used - base.extents_used, 16);
+	CU_ASSERT_EQUAL(sds_vol_read(p, thick, 32, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+
+	/* A snapshot shares the already-mapped extents but is not itself preallocated. */
+	CU_ASSERT_EQUAL(sds_vol_snapshot(p, thick, "thick-snap", &snap), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, snap, &vi), 0);
+	CU_ASSERT(vi.snapshot && !vi.thick && vi.mapped_extents == 16 && vi.shared_extents == 16);
+
+	/* Thin volumes keep their lazy allocation. */
+	CU_ASSERT_EQUAL(sds_vol_create(p, "thin", 8ull << 20, &thin), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, thin, &vi), 0);
+	CU_ASSERT(!vi.thick && vi.mapped_extents == 0);
+
+	/* Reopen: the flag, the full map and the data are durable. */
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(sds_vol_info(p, thick, &vi), 0);
+	CU_ASSERT(vi.thick && vi.mapped_extents == 16);
+	CU_ASSERT_EQUAL(sds_vol_read(p, thick, 32, 16, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, 16 * BS), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+
+	/* A failed thick create leaves no volume and no reserved capacity behind. */
+	CU_ASSERT_EQUAL(sds_vol_delete(p, snap), 0);
+	CU_ASSERT_EQUAL(sds_vol_delete(p, thin), 0);
+	CU_ASSERT_EQUAL(sds_vol_delete(p, thick), 0);
+	sds_pool_get_stats(p, &base);
+	CU_ASSERT_EQUAL(sds_vol_create_ex(p, "toobig", 1ull << 30, SDS_TIER_ANY, 1, &id), -ENOSPC);
+	CU_ASSERT_EQUAL(sds_vol_find(p, "toobig", &id), -ENOENT);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, base.extents_used);
+	CU_ASSERT_EQUAL(sds_vol_create_ex(p, "fits", 64ull << 20, SDS_TIER_ANY, 1, &id), 0);
+	CU_ASSERT_EQUAL(sds_pool_check(p), 0);
+	CU_ASSERT_EQUAL(sds_pool_close(p), 0);
+	free(w);
+	free(rd);
+	sds_crashsim_destroy(cs);
+}
+
+static void
 test_pool_enospc_and_crc(void)
 {
 	struct sds_blkdev dev;
@@ -1597,6 +1673,7 @@ main(void)
 	CU_add_test(s, "journal: group commit, replay prefix, ring full", test_journal);
 	CU_add_test(s, "ETT: alloc, deferred free", test_ett);
 	CU_add_test(s, "pool: volumes, thin reads, reopen, delete", test_pool_basic);
+	CU_add_test(s, "pool: thick volumes reserve every extent", test_pool_thick);
 	CU_add_test(s, "pool: ENOSPC, CRC error on corruption", test_pool_enospc_and_crc);
 	CU_add_test(s, "pool: journal wrap, many checkpoints", test_pool_journal_wrap);
 	CU_add_test(s, "pool: multi-disk add, placement, tiers, member matching", test_pool_multidisk);

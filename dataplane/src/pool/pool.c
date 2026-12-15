@@ -69,6 +69,7 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(vol_rec_t) == 128, "volume record is 128 bytes");
 #define VOLS_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(vol_rec_t))
 #define VOL_SNAPSHOT 1u
+#define VOL_THICK    2u
 #define FLATTEN_OWNED (SDS_GRAINS_PER_EXT * 3 / 4)  /* flatten a child once it owns 75% */
 
 /* ---------------------------------------------------------------- in-memory state */
@@ -79,6 +80,7 @@ struct vol {
 	uint64_t size_blocks;
 	uint8_t tier;
 	uint8_t snap;             /* read-only snapshot */
+	uint8_t thick;            /* all extents allocated at creation */
 	uint64_t origin;
 	struct sds_bptree map;
 };
@@ -581,7 +583,7 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		vr[vi].npages = sds_bpt_pages(&v->map);
 		vr[vi].nentries = v->map.nentries;
 		vr[vi].tier = v->tier;
-		vr[vi].vflags = v->snap ? VOL_SNAPSHOT : 0;
+		vr[vi].vflags = (v->snap ? VOL_SNAPSHOT : 0) | (v->thick ? VOL_THICK : 0);
 		vr[vi].origin_id = v->origin;
 		memcpy(vr[vi].name, v->name, sizeof(v->name));
 		rc = sds_bpt_save(&v->map, v->id, gen, page, img_put_page, &ip, &root_page);
@@ -845,8 +847,8 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h)
 
 		if (vr[i].id == 0 || vr[i].id >= h->next_vol_id || vr[i].name[sizeof(vr[i].name) - 1] != '\0' ||
 		    vr[i].npages == 0 || pages_seen + vr[i].npages > h->tree_pages || vol_get(p, vr[i].id) ||
-		    (vr[i].tier > SDS_TIER_HDD && vr[i].tier != SDS_TIER_ANY) || (vr[i].vflags & ~VOL_SNAPSHOT) ||
-		    vr[i].origin_id >= h->next_vol_id) {
+		    (vr[i].tier > SDS_TIER_HDD && vr[i].tier != SDS_TIER_ANY) ||
+		    (vr[i].vflags & ~(VOL_SNAPSHOT | VOL_THICK)) || vr[i].origin_id >= h->next_vol_id) {
 			goto out;
 		}
 		rc = sds_bpt_load(&v->map, vr[i].id, pages_seen, vr[i].npages, vr[i].root_page, img_get_page, &ig);
@@ -859,6 +861,7 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h)
 		v->size_blocks = vr[i].size_blocks;
 		v->tier = vr[i].tier;
 		v->snap = (vr[i].vflags & VOL_SNAPSHOT) != 0;
+		v->thick = (vr[i].vflags & VOL_THICK) != 0;
 		v->origin = vr[i].origin_id;
 		memcpy(v->name, vr[i].name, sizeof(v->name));
 		pages_seen += vr[i].npages;
@@ -1361,8 +1364,69 @@ choose_disk(struct sds_pool *p, uint8_t tier)
 }
 
 /* ---------------------------------------------------------------- volume admin */
+/*
+ * Undo an extent allocation that was never made durable: the slot was allocated after
+ * the last checkpoint and no journal record names it, so it can go straight back on the
+ * free list (unlike sds_ett_free, which defers until the next checkpoint).
+ */
+static int
+unalloc_fresh(struct sds_ett *t, uint64_t id)
+{
+	uint32_t slot;
+	struct sds_ett_disk *d;
+
+	if (!id || id > t->n || !(t->e[id - 1].flags & SDS_ETT_VALID)) {
+		return -EINVAL;
+	}
+	slot = (uint32_t)(id - 1);
+	d = &t->d[sds_ett_slot_disk(t, slot)];
+	memset(&t->e[slot], 0, sizeof(t->e[slot]));
+	d->free[d->nfree++] = slot;
+	d->nvalid--;
+	t->nvalid--;
+	return 0;
+}
+
+static int
+unalloc_fresh_cb(void *ctx, uint32_t key, uint64_t id)
+{
+	(void)key;
+	return unalloc_fresh(ctx, id);
+}
+
+/* Thick volume: reserve every extent covering the logical size before the checkpoint. */
+static int
+prealloc_extents(struct sds_pool *p, struct vol *v)
+{
+	uint64_t nlext = div_up(v->size_blocks, SDS_EXTENT_BLOCKS);
+
+	if (nlext > p->ett.n) {
+		return -ENOSPC;
+	}
+	for (uint32_t lext = 0; lext < (uint32_t)nlext; lext++) {
+		uint64_t extent_id;
+		int disk = choose_disk(p, v->tier);
+		int rc;
+
+		if (disk < 0) {
+			return disk;
+		}
+		rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
+		if (rc) {
+			return rc;
+		}
+		rc = sds_bpt_insert(&v->map, lext, extent_id);
+		if (rc) {
+			unalloc_fresh(&p->ett, extent_id);
+			return rc;
+		}
+	}
+	return 0;
+}
+
 int
-sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id)
+sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, int thick,
+		  uint64_t *vol_id)
 {
 	uint64_t blocks = div_up(size_bytes, SDS_BLOCK_SIZE);
 	size_t len = name ? strlen(name) : 0;
@@ -1391,19 +1455,38 @@ sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, u
 	v->id = p->next_vol_id++;
 	v->size_blocks = blocks;
 	v->tier = tier;
+	v->snap = 0;
+	v->thick = thick ? 1 : 0;
+	v->origin = 0;
 	memset(v->name, 0, sizeof(v->name));
 	memcpy(v->name, name, len);
 	p->nvols++;
-	rc = sds_pool_checkpoint(p);
-	if (rc) {
-		/* Not durable: forget it again. */
-		sds_bpt_destroy(&v->map);
-		v->used = 0;
-		p->nvols--;
-		return rc;
+	if (v->thick) {
+		rc = prealloc_extents(p, v);
+		if (rc) {
+			goto undo;
+		}
 	}
-	*vol_id = v->id;
-	return 0;
+	rc = sds_pool_checkpoint(p);
+	if (!rc) {
+		*vol_id = v->id;
+		return 0;
+	}
+undo:
+	/* Not durable: return the fresh extents and forget the volume. */
+	if (v->map.nentries && sds_bpt_walk(&v->map, unalloc_fresh_cb, &p->ett)) {
+		p->failed = 1;
+	}
+	sds_bpt_destroy(&v->map);
+	v->used = 0;
+	p->nvols--;
+	return rc;
+}
+
+int
+sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id)
+{
+	return sds_vol_create_ex(p, name, size_bytes, tier, 0, vol_id);
 }
 
 int
@@ -1513,6 +1596,7 @@ vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64
 	v->size_blocks = src->size_blocks;
 	v->tier = src->tier;
 	v->snap = (uint8_t)snap;
+	v->thick = 0; /* snapshots and clones share extents; they are not preallocated */
 	v->origin = src->id;
 	memset(v->name, 0, sizeof(v->name));
 	memcpy(v->name, name, len);
@@ -1646,6 +1730,7 @@ fill_info(struct sds_pool *p, const struct vol *v, struct sds_vol_info *o)
 	o->mapped_extents = v->map.nentries;
 	o->tier = v->tier;
 	o->snapshot = v->snap;
+	o->thick = v->thick;
 	o->origin_id = v->origin;
 	sds_bpt_walk(&v->map, count_shared, &sc);
 	o->shared_extents = sc.n;

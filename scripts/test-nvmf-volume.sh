@@ -167,6 +167,13 @@ step "2a. the Go CLI drives the same data plane over JSON-RPC"
 "$SDS_CTL" --rpc "$SOCK" volume delete cli1 >/dev/null
 echo "Go CLI: create/list/info/snapshot/clone/restore/delete ok"
 
+step "2a2. thick provisioning reserves every extent at creation (spec 4.1)"
+"$SDS_CTL" --rpc "$SOCK" volume create --name thick1 --size 32MiB --thick >/dev/null
+"${RPC[@]}" sds_vol_list | python3 -c 'import json,sys; v=[x for x in json.load(sys.stdin) if x["name"]=="thick1"][0]; assert v.get("thick") and v["allocated_mb"]==32 and v["size_mb"]==32, v; print("  thick1: thick, all 32 MiB reserved at creation")'
+"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -q "provisioning: thick"
+"$SDS_CTL" --rpc "$SOCK" volume delete thick1 >/dev/null
+echo "Go CLI: thick provisioning reserves extents"
+
 export_volume vol1
 
 step "2b. a 100 GiB thin volume derives two PGs (spec 3.1) without allocating data"

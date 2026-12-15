@@ -129,6 +129,7 @@ struct sds_vol_info {
 	uint64_t mapped_extents;
 	uint8_t tier;              /* preferred media tier or SDS_TIER_ANY */
 	uint8_t snapshot;          /* read-only point-in-time copy */
+	uint8_t thick;             /* all extents were allocated when it was created */
 	uint64_t origin_id;        /* snapshot: its source volume; clone: its snapshot; else 0 */
 	uint64_t shared_extents;   /* mapped extents also used by another volume or as a parent */
 };
@@ -171,6 +172,13 @@ void sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16]);
 int sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id);
 /* With a preferred media tier (enum sds_media_tier or SDS_TIER_ANY). */
 int sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id);
+/*
+ * Extended create: with thick != 0 every extent covering the volume's logical size is
+ * allocated at creation (spec 4.1), so the pool reserves the space up front; the volume
+ * still reads as zeroes until written. -ENOSPC leaves no volume behind.
+ */
+int sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, int thick,
+		      uint64_t *vol_id);
 /* Deleting a volume or snapshot never affects the others: shared extents stay until unused. */
 int sds_vol_delete(struct sds_pool *p, uint64_t vol_id);
 /*

@@ -60,6 +60,10 @@ func TestVolumeKindAndOrigin(t *testing.T) {
 	snap := dataplane.Volume{Name: "snap", Snapshot: true, OriginID: 3, Origin: "vol1"}
 	clone := dataplane.Volume{Name: "clone", OriginID: 3, Origin: "vol1"}
 	vol := dataplane.Volume{Name: "vol"}
+	thick := dataplane.Volume{Name: "t", Thick: true}
+	if got := volumeKind(thick); got != "thick" {
+		t.Errorf("thick kind = %q", got)
+	}
 	if got := volumeKind(snap); got != "snapshot" {
 		t.Errorf("snapshot kind = %q", got)
 	}

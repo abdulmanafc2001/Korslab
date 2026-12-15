@@ -72,6 +72,7 @@ func volumeCreate(c *dataplane.Client, asJSON bool, args []string) error {
 	name := fs.String("name", "", "volume name (max 63 bytes)")
 	size := fs.String("size", "", "logical size, e.g. 100GiB")
 	tier := fs.String("tier", "any", "preferred tier: nvme, ssd, hdd or any")
+	thick := fs.Bool("thick", false, "reserve every extent at creation (thick provisioned)")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
@@ -102,13 +103,17 @@ func volumeCreate(c *dataplane.Client, asJSON bool, args []string) error {
 		return fmt.Errorf("size is too large")
 	}
 	var created string
-	if err := c.Call("sds_vol_create", map[string]any{"name": *name, "size_mb": sizeMB, "tier": t}, &created); err != nil {
+	if err := c.Call("sds_vol_create", map[string]any{"name": *name, "size_mb": sizeMB, "tier": t, "thick": *thick}, &created); err != nil {
 		return err
 	}
 	if asJSON {
 		return printJSON(created)
 	}
-	fmt.Printf("created volume %s (%d MiB, tier %s)\n", created, sizeMB, t)
+	provisioned := "thin"
+	if *thick {
+		provisioned = "thick"
+	}
+	fmt.Printf("created %s-provisioned volume %s (%d MiB, tier %s)\n", provisioned, created, sizeMB, t)
 	return nil
 }
 
@@ -176,6 +181,7 @@ func volumeInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	kv("allocated_mb", vol.AllocatedMB)
 	kv("shared_mb", vol.SharedMB)
 	kv("tier", vol.Tier)
+	kv("provisioning", map[bool]string{true: "thick", false: "thin"}[vol.Thick])
 	kv("origin", volumeOrigin(*vol))
 	kv("pg_count", nx.PGCount)
 	kv("segment_mb", nx.SegmentMB)
@@ -436,6 +442,8 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 
 func volumeKind(v dataplane.Volume) string {
 	switch {
+	case v.Thick:
+		return "thick"
 	case v.Snapshot:
 		return "snapshot"
 	case v.OriginID != 0:

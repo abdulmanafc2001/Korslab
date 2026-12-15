@@ -29,10 +29,10 @@ Requires Go 1.26+ for the control plane.
 ## Tools
 | Command | What |
 |---|---|
-| `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier}`, `sds_vol_create {name, size_mb, tier?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_restore {volume, snapshot}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
+| `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier}`, `sds_vol_create {name, size_mb, tier?, thick?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_restore {volume, snapshot}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
 | `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
 | `scripts/rpc_call.py -s sock sds_nexus_info '{"name":"vol1"}'` | show a volume's Nexus: UUID, 256 MiB segments, PG count and the target of each PG (`sds_nexus_list` for all volumes) |
-| `build/sds-ctl --rpc sock volume ...` | data-plane volume CLI: `create --name vol1 --size 100GiB [--tier nvme\|ssd\|hdd]`, `list`, `info vol1`, `snapshot vol1 snap1`, `clone snap1 clone1`, `restore vol1 snap1`, `delete vol1` (`--json` for raw results) |
+| `build/sds-ctl --rpc sock volume ...` | data-plane volume CLI: `create --name vol1 --size 100GiB [--tier nvme\|ssd\|hdd] [--thick]`, `list`, `info vol1`, `snapshot vol1 snap1`, `clone snap1 clone1`, `restore vol1 snap1`, `delete vol1` (`--json` for raw results) |
 | `build/sds-ctl --rpc sock nexus list\|info` | Nexus UUID, 256 MiB segment size, PG count and per-PG targets from the CLI |
 | `build/sds-ctl --rpc sock pool info\|add-disk\|open` | inspect pool/disks, add a data disk, or open/recover a pool (format a new Tier 0 with `sds_disk format` + `sds_disk pool-create` first) |
 | `build/sds_disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
