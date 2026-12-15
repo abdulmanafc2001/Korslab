@@ -24,6 +24,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPDK="$ROOT/third_party/spdk"
 BUILD="$ROOT/build"
+SDS_CTL="$BUILD/sds-ctl"
 WORK="${1:-$BUILD/nvmf-test}"
 SOCK="$WORK/sds.sock"
 PORT="${SDS_NVMF_PORT:-4420}"
@@ -37,7 +38,9 @@ PATH="$PATH:/usr/sbin:/sbin"
 for t in mkfs.ext4 e2fsck debugfs; do
   command -v "$t" >/dev/null || { echo "missing $t (apt install e2fsprogs)"; exit 2; }
 done
-[[ -x "$BUILD/sds_dataplane" && -x "$SPDK/build/bin/spdk_dd" ]] || { echo "build first: make spdk dataplane"; exit 2; }
+[[ -x "$BUILD/sds_dataplane" && -x "$SDS_CTL" && -x "$SPDK/build/bin/spdk_dd" ]] || {
+  echo "build first: make spdk dataplane controlplane"; exit 2
+}
 
 TGT_PID=""
 cleanup() { [[ -n "$TGT_PID" ]] && kill -9 "$TGT_PID" 2>/dev/null || true; }
@@ -148,6 +151,22 @@ truncate -s 2G hdd.img
 "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 "${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
 check_nexus vol1 1 false
+
+step "2a. the Go CLI drives the same data plane over JSON-RPC"
+"$SDS_CTL" --rpc "$SOCK" volume list | grep -q vol1
+"$SDS_CTL" --rpc "$SOCK" volume create --name cli1 --size 1GiB >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume snapshot cli1 cli-snap >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume clone cli-snap cli-clone >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume restore cli1 cli-snap >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume list | grep -q cli1
+"$SDS_CTL" --rpc "$SOCK" volume info cli1 | grep -q "pg_count"
+"$SDS_CTL" --rpc "$SOCK" nexus list | grep -q cli1
+"$SDS_CTL" --rpc "$SOCK" pool info | grep -q "extents"
+"$SDS_CTL" --rpc "$SOCK" volume delete cli-clone >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume delete cli-snap >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume delete cli1 >/dev/null
+echo "Go CLI: create/list/info/snapshot/clone/restore/delete ok"
+
 export_volume vol1
 
 step "2b. a 100 GiB thin volume derives two PGs (spec 3.1) without allocating data"

@@ -1,0 +1,88 @@
+package dataplane
+
+// Volume is one entry from sds_vol_list.
+type Volume struct {
+	Name        string `json:"name"`
+	ID          uint64 `json:"id"`
+	SizeMB      uint64 `json:"size_mb"`
+	AllocatedMB uint64 `json:"allocated_mb"`
+	Tier        string `json:"tier"`
+	Snapshot    bool   `json:"snapshot"`
+	SharedMB    uint64 `json:"shared_mb"`
+	PGCount     uint32 `json:"pg_count"`
+	OriginID    uint64 `json:"origin_id,omitempty"`
+	Origin      string `json:"origin,omitempty"`
+}
+
+// Nexus is the routing view of one volume from sds_nexus_info / sds_nexus_list.
+type Nexus struct {
+	Name      string   `json:"name"`
+	UUID      string   `json:"uuid"`
+	ID        uint64   `json:"id"`
+	SizeMB    uint64   `json:"size_mb"`
+	Snapshot  bool     `json:"snapshot"`
+	ReadOnly  bool     `json:"read_only"`
+	SegmentMB uint64   `json:"segment_mb"`
+	PGCount   uint32   `json:"pg_count"`
+	Targets   []string `json:"targets"`
+}
+
+// Pool is the sds_pool_info result.
+type Pool struct {
+	Path               string     `json:"path"`
+	NDisks             uint32     `json:"ndisks"`
+	Generation         uint64     `json:"generation"`
+	Volumes            uint32     `json:"volumes"`
+	SlabsTotal         uint32     `json:"slabs_total"`
+	SlabsUsed          uint32     `json:"slabs_used"`
+	ExtentsTotal       uint32     `json:"extents_total"`
+	ExtentsUsed        uint32     `json:"extents_used"`
+	Checkpoints        uint64     `json:"checkpoints"`
+	JournalRecords     uint64     `json:"journal_records"`
+	JournalBlockWrites uint64     `json:"journal_block_writes"`
+	JournalUsedBlocks  uint64     `json:"journal_used_blocks"`
+	JournalRingBlocks  uint64     `json:"journal_ring_blocks"`
+	DirtyMarks         uint64     `json:"dirty_marks"`
+	GrainFirstWrites   uint64     `json:"grain_first_writes"`
+	Reads              uint64     `json:"reads"`
+	Writes             uint64     `json:"writes"`
+	Flushes            uint64     `json:"flushes"`
+	CRCErrors          uint64     `json:"crc_errors"`
+	TierFallbacks      uint64     `json:"tier_fallbacks"`
+	Disks              []PoolDisk `json:"disks"`
+}
+
+// PoolDisk is one member of a Pool.
+type PoolDisk struct {
+	DiskID       uint32 `json:"disk_id"`
+	Path         string `json:"path"`
+	Tier         string `json:"tier"`
+	Tier0        bool   `json:"tier0"`
+	Label        string `json:"label"`
+	ExtentsTotal uint32 `json:"extents_total"`
+	ExtentsUsed  uint32 `json:"extents_used"`
+	ReadIOs      uint64 `json:"read_ios"`
+	WriteIOs     uint64 `json:"write_ios"`
+	Flushes      uint64 `json:"flushes"`
+}
+
+// OpenResult is the sds_pool_open result.
+type OpenResult struct {
+	Generation   uint64 `json:"generation"`
+	Disks        uint32 `json:"disks"`
+	Volumes      uint32 `json:"volumes"`
+	ExtentsTotal uint32 `json:"extents_total"`
+	ExtentsUsed  uint32 `json:"extents_used"`
+	Recovery     struct {
+		CheckpointGeneration uint64 `json:"checkpoint_generation"`
+		JournalBlocks        uint64 `json:"journal_blocks"`
+		JournalRecords       uint64 `json:"journal_records"`
+		GrainsRescanned      uint64 `json:"grains_rescanned"`
+		MS                   uint64 `json:"ms"`
+	} `json:"recovery"`
+}
+
+// AddDiskResult is the sds_pool_add_disk result.
+type AddDiskResult struct {
+	DiskID uint32 `json:"disk_id"`
+}

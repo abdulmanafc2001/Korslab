@@ -3,6 +3,8 @@
 //	sds-ctl node list
 //	sds-ctl node drain|undrain|remove <id>
 //	sds-ctl placement show --size 1TiB [--replicas 3] [--volume <uuid>]
+//	sds-ctl --rpc /path/sock volume create --name vol1 --size 100GiB
+//	sds-ctl --rpc /path/sock volume list
 package main
 
 import (
@@ -20,7 +22,13 @@ import (
 	"sds/controlplane/internal/schema"
 )
 
-const usage = `usage: sds-ctl [--etcd host:port,...] <command>
+const usage = `usage: sds-ctl [global flags] <command>
+
+global flags:
+  --etcd host:port,...   etcd endpoints for node/placement (default $SDS_ETCD or 127.0.0.1:2379)
+  --rpc PATH             dataplane JSON-RPC Unix socket (default $SDS_RPC or /var/tmp/spdk.sock)
+  --timeout DURATION     dataplane RPC timeout (default 1m)
+  --json                 print raw JSON for volume, pool and nexus commands
 
 commands:
   node list                    show nodes, liveness and placement weight
@@ -29,13 +37,46 @@ commands:
   node remove <id>             delete a stopped node's record
   placement show --size SIZE   show how a volume would be spread (dry run)
            [--replicas N] [--volume UUID]
+
+  pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
+                               open (recover) the pool; --create initializes a formatted Tier 0
+  pool add-disk --path PATH --tier nvme|ssd|hdd [--label LABEL]
+                               format and add a data disk to the open pool
+  pool info                    pool statistics and per-disk usage
+
+  volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any]
+                               create a thin volume (SIZE: 100GiB, 1TiB, ...)
+  volume list                  volumes with allocation, sharing and PG count
+  volume info NAME             volume details plus Nexus UUID and targets
+  volume snapshot VOLUME NAME  create a read-only point-in-time copy
+  volume clone SNAPSHOT NAME   create a writable copy of a snapshot
+  volume restore VOLUME SNAPSHOT
+                               roll a volume back to a snapshot of the same size
+  volume delete NAME           delete a volume, snapshot or clone
+
+  nexus list                   routing of every volume
+  nexus info NAME              UUID, 256 MiB segments, PG count and targets
 `
 
 func main() {
 	endpoints := flag.String("etcd", envOr("SDS_ETCD", "127.0.0.1:2379"), "comma-separated etcd endpoints")
+	rpcSock := flag.String("rpc", envOr("SDS_RPC", "/var/tmp/spdk.sock"), "dataplane JSON-RPC Unix socket")
+	rpcTimeout := flag.Duration("timeout", time.Minute, "dataplane RPC timeout")
+	jsonOut := flag.Bool("json", false, "print raw JSON for volume, pool and nexus commands")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
 	args := flag.Args()
+	if len(args) < 1 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "volume", "pool", "nexus":
+		if err := dataplaneCommand(*rpcSock, *rpcTimeout, *jsonOut, args); err != nil {
+			fail(err)
+		}
+		return
+	}
 	if len(args) < 2 {
 		flag.Usage()
 		os.Exit(2)

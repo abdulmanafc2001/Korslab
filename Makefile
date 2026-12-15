@@ -56,7 +56,7 @@ test: dataplane controlplane
 	cd controlplane && SDS_ETCD_BIN=$(ROOT)/.tools/bin/etcd go test -count=1 ./...
 
 # End to end: thin volume over NVMe/TCP, ext4 image, kill -9, journal replay, verify.
-e2e: dataplane spdk
+e2e: dataplane controlplane spdk
 	scripts/test-nvmf-volume.sh
 
 bench: spdk

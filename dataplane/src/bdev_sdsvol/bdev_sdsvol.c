@@ -1130,6 +1130,8 @@ list_done(struct sv_work *w)
 
 	spdk_json_write_array_begin(j);
 	for (int i = 0; i < lr->n && i < (int)SDS_MAX_VOLUMES; i++) {
+		struct sv_vol *v = vol_by_name(lr->vi[i].name);
+
 		spdk_json_write_object_begin(j);
 		spdk_json_write_named_string(j, "name", lr->vi[i].name);
 		spdk_json_write_named_uint64(j, "id", lr->vi[i].id);
@@ -1138,6 +1140,7 @@ list_done(struct sv_work *w)
 		spdk_json_write_named_string(j, "tier", tier_str(lr->vi[i].tier));
 		spdk_json_write_named_bool(j, "snapshot", lr->vi[i].snapshot);
 		spdk_json_write_named_uint64(j, "shared_mb", lr->vi[i].shared_extents * 4);
+		spdk_json_write_named_uint32(j, "pg_count", v ? sds_nexus_get_pg_count(v->nexus) : 0);
 		if (lr->vi[i].origin_id) {
 			/* The origin may have been deleted since: then only its id is known. */
 			spdk_json_write_named_uint64(j, "origin_id", lr->vi[i].origin_id);
