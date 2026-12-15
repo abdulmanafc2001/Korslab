@@ -1197,6 +1197,94 @@ test_pool_restore(void)
 }
 
 /* ================================================================ pool: online grow */
+/*
+ * Planned reads (for asynchronous readers): segments run in any order give the same
+ * data as sds_vol_read, across holes, grain and extent edges and copy-on-write chains;
+ * a too-small segment array fails cleanly; a corrupt block fails its segment only.
+ */
+static void
+test_pool_read_plan(void)
+{
+	struct sds_blkdev dev;
+	struct sds_crashsim *cs = new_pool_disk(&dev);
+	size_t img = SV_BLOCKS * BS;
+	uint8_t *mv = calloc(1, img), *ms = malloc(img), *buf = malloc(img);
+	struct sds_read_seg segs[SDS_READ_SEGS_MAX(SV_BLOCKS)];
+	struct sds_pool_stats st;
+	struct sds_pool *p;
+	struct sds_rng r;
+	uint64_t v, s1;
+	uint32_t n;
+
+	sds_rng_seed(&r, 0x9ead);
+	CU_ASSERT_FATAL(mv && ms && buf);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_create(p, "vol", SV_BLOCKS * BS, &v), 0);
+	sv_write(p, v, mv, &r, 100, 600);
+	sv_write(p, v, mv, &r, 2048, 1024);
+	CU_ASSERT_EQUAL_FATAL(sds_vol_snapshot(p, v, "s1", &s1), 0);
+	memcpy(ms, mv, img);
+	sv_write(p, v, mv, &r, 103, 1);         /* child extent, one grain copied */
+	sv_write(p, v, mv, &r, 2048 + 64, 16);  /* child extent, grain-aligned */
+	sv_write(p, v, mv, &r, 3000, 40);
+
+	for (int it = 0; it < 400; it++) {
+		uint64_t lba = sds_rng_next(&r) % SV_BLOCKS;
+		uint32_t cnt = 1 + (uint32_t)(sds_rng_next(&r) % (it < 200 ? 64 : 2048));
+		uint64_t id = it % 3 == 2 ? s1 : v;
+		const uint8_t *model = id == s1 ? ms : mv;
+
+		if (cnt > SV_BLOCKS - lba) {
+			cnt = (uint32_t)(SV_BLOCKS - lba);
+		}
+		memset(buf, 0xee, (size_t)cnt * BS);
+		n = 0;
+		CU_ASSERT_EQUAL_FATAL(sds_vol_read_plan(p, id, lba, cnt, buf, segs, SDS_READ_SEGS_MAX(cnt), &n), 0);
+		CU_ASSERT(n <= SDS_READ_SEGS_MAX(cnt));
+		for (uint32_t i = n; i-- > 0;) {
+			CU_ASSERT_EQUAL(sds_pool_read_done(p, sds_read_seg_run(&segs[i])), 0);
+		}
+		CU_ASSERT_EQUAL(memcmp(buf, model + lba * BS, (size_t)cnt * BS), 0);
+	}
+
+	/* Errors: range, and a segment array too small (block 100..699 needs several). */
+	n = 0;
+	CU_ASSERT_EQUAL(sds_vol_read_plan(p, v, SV_BLOCKS - 1, 2, buf, segs, 8, &n), -EINVAL);
+	CU_ASSERT_EQUAL(sds_vol_read_plan(p, v, 96, 32, buf, segs, 1, &n), -ENOSPC);
+	/* Contiguous grains of one extent are merged: blocks 2048..3071 minus the copied grain. */
+	n = 0;
+	CU_ASSERT_EQUAL(sds_vol_read_plan(p, s1, 2048, 1024, buf, segs, SDS_READ_SEGS_MAX(1024), &n), 0);
+	CU_ASSERT_EQUAL(n, 1);
+
+	/* Corrupt block 2048 of the shared parent extent (v reads it through the chain too). */
+	{
+		uint8_t junk[BS];
+
+		n = 0;
+		CU_ASSERT_EQUAL_FATAL(sds_vol_read_plan(p, s1, 2048, 1, buf, segs, 3, &n), 0);
+		CU_ASSERT_EQUAL_FATAL(n, 1);
+		CU_ASSERT_EQUAL(dev.read(dev.ctx, segs[0].phys, 1, junk), 0);
+		junk[7] ^= 0x80;
+		CU_ASSERT_EQUAL(dev.write(dev.ctx, segs[0].phys, 1, junk), 0);
+	}
+	/* One read, two segments: block 100 (extent 0) is fine, block 2048 is not. */
+	n = 0;
+	CU_ASSERT_EQUAL(sds_vol_read_plan(p, s1, 100, 1, buf, segs, 3, &n), 0);
+	CU_ASSERT_EQUAL(sds_vol_read_plan(p, s1, 2048, 16, buf + BS, segs, 3, &n), 0);
+	CU_ASSERT_EQUAL(n, 2);
+	CU_ASSERT_EQUAL(sds_read_seg_run(&segs[0]), 0);
+	CU_ASSERT_EQUAL(sds_read_seg_run(&segs[1]), -EBADMSG);
+	CU_ASSERT_EQUAL(sds_pool_read_done(p, -EBADMSG), -EIO);
+	sds_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.crc_errors, 1);
+	CU_ASSERT_EQUAL(sds_vol_read(p, s1, 2048, 1, buf), -EIO);
+	sds_pool_abandon(p);
+	free(mv);
+	free(ms);
+	free(buf);
+	sds_crashsim_destroy(cs);
+}
+
 static void
 test_pool_grow(void)
 {
@@ -2030,6 +2118,7 @@ main(void)
 	CU_add_test(s, "pool: snapshots, clones, copy-on-write, flattening", test_pool_snapshots);
 	CU_add_test(s, "pool: restore a volume or clone to a snapshot", test_pool_restore);
 	CU_add_test(s, "pool: online grow of thin, thick and cloned volumes", test_pool_grow);
+	CU_add_test(s, "pool: planned reads run in any order", test_pool_read_plan);
 	CU_add_test(s, "pool: metadata mirror survives a damaged copy", test_pool_mirror);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);

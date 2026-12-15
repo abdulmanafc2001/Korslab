@@ -2241,39 +2241,51 @@ check_io(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct v
 	return 0;
 }
 
-/* Blocks [off, off + n) of extent e (its own blocks), verified against the BIR. */
-static int
-read_checked(struct sds_pool *p, const sds_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
-{
-	struct pdisk *d = slot_disk(p, e->extent_id);
-	uint64_t phys = e->phys_ref + off;
-	int rc;
+_Static_assert(SDS_READ_SEGS_MAX(SDS_GRAIN_BLOCKS) == 3, "SDS_READ_SEGS_MAX assumes 16-block grains");
 
-	d->read_ios++;
-	rc = d->dev->read(d->dev->ctx, phys, n, buf);
+int
+sds_read_seg_run(const struct sds_read_seg *s)
+{
+	int rc = s->dev->read(s->dev->ctx, s->phys, s->n, s->buf);
+
 	if (rc) {
 		return rc;
 	}
-	for (uint32_t b = 0; b < n; b++) {
-		if (sds_crc32c((const uint8_t *)buf + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE) != d->bir[phys + b]) {
-			p->st.crc_errors++;
-			return -EIO;
+	for (uint32_t b = 0; b < s->n; b++) {
+		if (sds_crc32c((const uint8_t *)s->buf + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE) != s->crc[b]) {
+			return -EBADMSG;
 		}
 	}
 	return 0;
 }
 
 int
-sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf)
+sds_pool_read_done(struct sds_pool *p, int rc)
+{
+	if (rc == -EBADMSG) {
+		p->st.crc_errors++;
+		return -EIO;
+	}
+	return rc;
+}
+
+/* Blocks [off, off + n) of extent e (its own blocks), verified against the BIR. */
+static int
+read_checked(struct sds_pool *p, const sds_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
+{
+	struct pdisk *d = slot_disk(p, e->extent_id);
+	struct sds_read_seg s = { d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf };
+
+	d->read_ios++;
+	return sds_pool_read_done(p, sds_read_seg_run(&s));
+}
+
+static int
+read_plan(struct sds_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf, struct sds_read_seg *segs,
+	  uint32_t max, uint32_t *nsegs)
 {
 	uint8_t *out = buf;
-	struct vol *v;
-	int rc = check_io(p, vol_id, lba, n, &v);
 
-	if (rc) {
-		return rc;
-	}
-	p->st.reads++;
 	while (n) {
 		uint64_t off = lba % SDS_EXTENT_BLOCKS, extent_id;
 		uint32_t g = (uint32_t)(off / SDS_GRAIN_BLOCKS);
@@ -2292,10 +2304,64 @@ sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void
 		if (!e) {
 			memset(out, 0, (size_t)cnt * SDS_BLOCK_SIZE);
 		} else {
-			rc = read_checked(p, e, off, cnt, out);
-			if (rc) {
-				return rc;
+			struct pdisk *d = slot_disk(p, e->extent_id);
+			uint64_t phys = e->phys_ref + off;
+			struct sds_read_seg *last = *nsegs ? &segs[*nsegs - 1] : NULL;
+
+			if (last && last->dev == d->dev && last->phys + last->n == phys &&
+			    (uint8_t *)last->buf + (size_t)last->n * SDS_BLOCK_SIZE == out) {
+				last->n += cnt; /* contiguous on disk and in buf: one read */
+			} else {
+				if (*nsegs >= max) {
+					return -ENOSPC;
+				}
+				segs[(*nsegs)++] = (struct sds_read_seg){ d->dev, phys, cnt, &d->bir[phys], out };
+				d->read_ios++;
 			}
+		}
+		out += (size_t)cnt * SDS_BLOCK_SIZE;
+		lba += cnt;
+		n -= cnt;
+	}
+	return 0;
+}
+
+int
+sds_vol_read_plan(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf,
+		  struct sds_read_seg *segs, uint32_t max, uint32_t *nsegs)
+{
+	struct vol *v;
+	int rc = check_io(p, vol_id, lba, n, &v);
+
+	if (rc) {
+		return rc;
+	}
+	p->st.reads++;
+	return read_plan(p, v, lba, n, buf, segs, max, nsegs);
+}
+
+int
+sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf)
+{
+	uint8_t *out = buf;
+	struct vol *v;
+	int rc = check_io(p, vol_id, lba, n, &v);
+
+	if (rc) {
+		return rc;
+	}
+	p->st.reads++;
+	/* In pieces of at most one extent, so the segment array stays small. */
+	while (n) {
+		struct sds_read_seg segs[SDS_READ_SEGS_MAX(SDS_EXTENT_BLOCKS)];
+		uint32_t cnt = n < SDS_EXTENT_BLOCKS ? n : SDS_EXTENT_BLOCKS, nsegs = 0;
+
+		rc = read_plan(p, v, lba, cnt, out, segs, SDS_READ_SEGS_MAX(SDS_EXTENT_BLOCKS), &nsegs);
+		for (uint32_t i = 0; rc == 0 && i < nsegs; i++) {
+			rc = sds_pool_read_done(p, sds_read_seg_run(&segs[i]));
+		}
+		if (rc) {
+			return rc;
 		}
 		out += (size_t)cnt * SDS_BLOCK_SIZE;
 		lba += cnt;

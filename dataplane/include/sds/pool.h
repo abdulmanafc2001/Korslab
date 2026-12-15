@@ -257,6 +257,30 @@ int sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nb
 int sds_vol_flush(struct sds_pool *p);
 
 /*
+ * Parallel reads. sds_vol_read_plan resolves a read on the owner thread into disk
+ * segments (blocks that read as zeroes are cleared in buf at once); sds_read_seg_run then
+ * reads and verifies one segment, on any thread. Segments stay valid until the owner calls
+ * anything else on the pool: run them all, then hand each result to sds_pool_read_done on
+ * the owner thread. sds_vol_read is plan + run in one call.
+ */
+struct sds_read_seg {
+	struct sds_blkdev *dev;
+	uint64_t phys;          /* first block on dev */
+	uint32_t n;             /* blocks */
+	const uint32_t *crc;    /* expected CRC32C of each block */
+	void *buf;
+};
+/* Upper bound of the segments of a read of nblocks blocks. */
+#define SDS_READ_SEGS_MAX(nblocks) ((nblocks) / 16u + 2u)
+/* Appends to segs[*nsegs..max); -ENOSPC when max is too small. */
+int sds_vol_read_plan(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nblocks, void *buf,
+		      struct sds_read_seg *segs, uint32_t max, uint32_t *nsegs);
+/* Thread-safe. -EBADMSG: a block does not match its CRC. */
+int sds_read_seg_run(const struct sds_read_seg *s);
+/* Owner thread: counts CRC errors; returns the error to give the client (0, -EIO, ...). */
+int sds_pool_read_done(struct sds_pool *p, int rc);
+
+/*
  * Group commit for a server that has many requests at once (bdev_sdsvol worker):
  *
  *   sds_pool_batch_begin(p);

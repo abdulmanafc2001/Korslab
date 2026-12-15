@@ -8,7 +8,8 @@
  * Known limits of this first version (tracked for Phase 1 follow-up):
  *   - pool disks are files or kernel block devices accessed with pread/pwrite;
  *     the asynchronous SPDK bdev_nvme path replaces it later;
- *   - one worker thread serialises all I/O of the pool.
+ *   - one worker thread serialises all I/O of the pool. It runs on every CPU of the
+ *     process except the reactor cores (see leave_reactor_cores).
  */
 #include "sds/bdev_sdsvol.h"
 #include "sds/blkdev.h"
@@ -16,6 +17,7 @@
 #include "sds/pool.h"
 
 #include "spdk/bdev_module.h"
+#include "spdk/env.h"
 #include "spdk/json.h"
 #include "spdk/jsonrpc.h"
 #include "spdk/log.h"
@@ -25,6 +27,7 @@
 #include "spdk/uuid.h"
 
 #include <pthread.h>
+#include <sched.h>
 
 #define CKPT_INTERVAL_MS 5000 /* spec 3.5: checkpoint every 5 s */
 
@@ -176,6 +179,37 @@ periodic_checkpoint(uint64_t *last_ckpt)
 	*last_ckpt = now_ms();
 }
 
+/*
+ * The worker is created from a reactor thread and would inherit its single-core mask,
+ * sharing that core with the busy-polling reactor: on dev-22 this held reads at ~7.5k
+ * IOPS, against ~200k+ off the reactor core. Move it to every CPU the process may use
+ * except the reactors' cores; keep the inherited mask when no other CPU is left (a
+ * one-core box).
+ */
+static void
+leave_reactor_cores(void)
+{
+	cpu_set_t set;
+	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+	uint32_t core;
+	int rc;
+
+	CPU_ZERO(&set);
+	for (long c = 0; c < ncpu && c < CPU_SETSIZE; c++) {
+		CPU_SET((int)c, &set);
+	}
+	SPDK_ENV_FOREACH_CORE(core) {
+		if (core < CPU_SETSIZE) {
+			CPU_CLR((int)core, &set);
+		}
+	}
+	/* The kernel keeps only the CPUs of our cpuset; EINVAL when none is left. */
+	rc = CPU_COUNT(&set) ? pthread_setaffinity_np(pthread_self(), sizeof(set), &set) : EINVAL;
+	if (rc) {
+		SPDK_NOTICELOG("sds_vol: pool worker shares the reactor cores (%s)\n", spdk_strerror(rc));
+	}
+}
+
 static void *
 worker(void *arg)
 {
@@ -185,6 +219,7 @@ worker(void *arg)
 
 	(void)arg;
 	pthread_setname_np(pthread_self(), "sds_pool");
+	leave_reactor_cores();
 	pthread_mutex_lock(&g.mu);
 	for (;;) {
 		while (TAILQ_EMPTY(&g.q) && !g.stop) {
