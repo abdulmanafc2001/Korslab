@@ -160,7 +160,7 @@ truncate -s 2G hdd.img
 "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 truncate -s 2G nvme2.img
 "$SDS_CTL" --rpc "$SOCK" pool add-disk --path "$WORK/nvme2.img" --tier nvme --label mirror0 --mirror
-"$SDS_CTL" --rpc "$SOCK" pool info | grep -q "mirror" || { echo "pool info does not show the mirror"; exit 1; }
+"$SDS_CTL" --rpc "$SOCK" pool info | grep -c "mirror" >/dev/null || { echo "pool info does not show the mirror"; exit 1; }
 MIRROR_ID=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print([d["disk_id"] for d in json.load(sys.stdin)["disks"] if d.get("metadata_mirror")][0])')
 if "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"metadata_mirror\":true}" >/dev/null 2>&1; then
   echo "second mirror accepted: WRONG"; exit 1
@@ -170,15 +170,17 @@ disks
 check_nexus vol1 1 false
 
 step "2a. the Go CLI drives the same data plane over JSON-RPC"
-"$SDS_CTL" --rpc "$SOCK" volume list | grep -q vol1
+# grep -c, not grep -q: -q stops reading at the first match, and with pipefail an
+# sds-ctl still writing would then fail the test with SIGPIPE (exit 141).
+"$SDS_CTL" --rpc "$SOCK" volume list | grep -c vol1 >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume create --name cli1 --size 1GiB >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume snapshot cli1 cli-snap >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume clone cli-snap cli-clone >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume restore cli1 cli-snap >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume list | grep -q cli1
-"$SDS_CTL" --rpc "$SOCK" volume info cli1 | grep -q "pg_count"
-"$SDS_CTL" --rpc "$SOCK" nexus list | grep -q cli1
-"$SDS_CTL" --rpc "$SOCK" pool info | grep -q "extents"
+"$SDS_CTL" --rpc "$SOCK" volume list | grep -c cli1 >/dev/null
+"$SDS_CTL" --rpc "$SOCK" volume info cli1 | grep -c "pg_count" >/dev/null
+"$SDS_CTL" --rpc "$SOCK" nexus list | grep -c cli1 >/dev/null
+"$SDS_CTL" --rpc "$SOCK" pool info | grep -c "extents" >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume delete cli-clone >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume delete cli-snap >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume delete cli1 >/dev/null
@@ -187,7 +189,7 @@ echo "Go CLI: create/list/info/snapshot/clone/restore/delete ok"
 step "2a2. thick provisioning reserves every extent at creation (spec 4.1)"
 "$SDS_CTL" --rpc "$SOCK" volume create --name thick1 --size 32MiB --thick >/dev/null
 "${RPC[@]}" sds_vol_list | python3 -c 'import json,sys; v=[x for x in json.load(sys.stdin) if x["name"]=="thick1"][0]; assert v.get("thick") and v["allocated_mb"]==32 and v["size_mb"]==32, v; print("  thick1: thick, all 32 MiB reserved at creation")'
-"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -Eq "provisioning: +thick"
+"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -Ec "provisioning: +thick" >/dev/null
 "$SDS_CTL" --rpc "$SOCK" volume delete thick1 >/dev/null
 echo "Go CLI: thick provisioning reserves extents"
 
