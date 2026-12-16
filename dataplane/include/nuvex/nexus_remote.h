@@ -68,6 +68,11 @@ void nvx_remote_target(struct nvx_remote *r, struct nvx_nexus_target *t);
  * member), so remote transfers keep moving.
  */
 void nvx_remote_poll_all(void);
+/*
+ * While a wait polls, call yield(ctx) instead of spinning (e.g. an Argobots ULT
+ * ABT_thread_yield). NULL restores busy-polling.
+ */
+void nvx_remote_set_yield(void (*yield)(void *ctx), void *ctx);
 const char *nvx_remote_trid(const struct nvx_remote *r);
 void nvx_remote_get_stats(const struct nvx_remote *r, struct nvx_remote_stats *st);
 

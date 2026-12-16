@@ -44,6 +44,7 @@
 #include "spdk/util.h"
 #include "spdk/uuid.h"
 
+#include <abt.h>
 #include <pthread.h>
 
 #define RV_TICK_MS        1000u
@@ -53,6 +54,9 @@
 #define RV_LOCAL_OPS      512u    /* local shard commands in flight: a whole write batch */
 #define RV_BATCH_MAX      128u    /* client writes per nvx_nexus_write_batch */
 #define RV_INTENT_CHUNK_KIB 4096u /* default write-intent chunk: 4 MiB */
+/* ULT stack: Argobots defaults to 16 KiB with no guard page, too little for Nexus start
+ * (restore_tracks + start: ~10 KiB) plus SPDK logging and NVMe/TCP submission. */
+#define RV_ULT_STACK      (256u << 10)
 
 struct rv_vol;
 struct rv_member;
@@ -120,6 +124,7 @@ struct rv_req {
 	int rc;
 	TAILQ_ENTRY(rv_req) link;
 };
+TAILQ_HEAD(rv_req_list, rv_req);
 
 static struct {
 	pthread_t thr;
@@ -130,6 +135,12 @@ static struct {
 	TAILQ_HEAD(, rv_req) q;
 	TAILQ_HEAD(, rv_vol) app_vols;
 	TAILQ_HEAD(, rv_vol) nx_vols;
+	/* Nexus (ULT) thread state */
+	ABT_pool pool;
+	ABT_thread_attr attr;          /* RV_ULT_STACK */
+	ABT_mutex vlock;              /* serializes nx_vols list access and housekeeping */
+	int active;                   /* ULTs queued or running; atomic (same OS thread) */
+	bool tick_busy, conn_busy, rebuild_busy, rebuild_pending;
 } X = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
 	.cv = PTHREAD_COND_INITIALIZER,
@@ -137,6 +148,23 @@ static struct {
 	.app_vols = TAILQ_HEAD_INITIALIZER(X.app_vols),
 	.nx_vols = TAILQ_HEAD_INITIALIZER(X.nx_vols),
 };
+
+static void
+rv_sched_yield(void *ctx)
+{
+	(void)ctx;
+	ABT_thread_yield();
+}
+
+static void *
+rv_sched_self(void *ctx)
+{
+	ABT_thread t = ABT_THREAD_NULL;
+
+	(void)ctx;
+	ABT_self_get_thread(&t);
+	return (void *)t;
+}
 
 static int rv_init(void);
 static void rv_fini(void);
@@ -190,10 +218,18 @@ lop_done(struct sv_work *w)
 static int
 l_start(struct rv_member *m, int op, uint64_t lba, uint32_t n, const void *buf, unsigned flags, uint64_t *tag)
 {
-	for (uint32_t k = 0; k < RV_LOCAL_OPS; k++) {
+	/*
+	 * Every slot busy: wait for one (other ULTs' l_wait free them). Failing with -EBUSY
+	 * would read as a member failure and eject a healthy local shard.
+	 */
+	for (uint32_t k = 0;; k++) {
 		uint32_t i = (m->lnext + k) % RV_LOCAL_OPS;
 		struct rv_lop *o = &m->lop[i];
 
+		if (k && k % RV_LOCAL_OPS == 0) {
+			nvx_remote_poll_all();
+			ABT_thread_yield();
+		}
 		if (o->used) {
 			continue;
 		}
@@ -214,7 +250,6 @@ l_start(struct rv_member *m, int op, uint64_t lba, uint32_t n, const void *buf, 
 		sv_call(&o->w, lop_run, lop_done, NULL);
 		return 0;
 	}
-	return -EBUSY;
 }
 
 static int
@@ -231,6 +266,7 @@ l_wait(void *ctx, uint64_t tag)
 	while (!__atomic_load_n(&o->fin, __ATOMIC_ACQUIRE)) {
 		/* Keep remote transfers moving while the local shard works. */
 		nvx_remote_poll_all();
+		ABT_thread_yield();
 	}
 	o->used = false;
 	return o->w.rc;
@@ -336,9 +372,31 @@ rv_reconnect(struct rv_vol *v)
 			if (ok[j] && nvx_nexus_rejoin(v->nexus, pg, mi[k].id) == 0) {
 				SPDK_NOTICELOG("nvx_rvol %s: member %u rejoins PG %u (%" PRIu64 " grains to copy)\n",
 					       v->name, mi[k].id, pg, mi[k].degraded_grains);
+				__atomic_store_n(&X.rebuild_pending, true, __ATOMIC_RELEASE);
 			}
 		}
 	}
+}
+
+/* Some member of some PG is waiting to be rebuilt. */
+static bool
+rv_needs_rebuild(struct rv_vol *v)
+{
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+
+	if (nvx_nexus_is_fenced(v->nexus)) {
+		return false;
+	}
+	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
+		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
+
+		for (int k = 0; k < c; k++) {
+			if (mi[k].state == NVX_NEXUS_REBUILDING) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /* Copy a few degraded grains to every rebuilding member; true while work is left. */
@@ -383,68 +441,235 @@ rv_is_write(const struct rv_req *r)
 /*
  * Group commit: the consecutive client writes at the head of the queue (one volume) go
  * through one nvx_nexus_write_batch: one durable intent update, and every write in flight
- * to every member at once instead of one write after the other.
+ * to every member at once instead of one write after the other. Runs as a ULT.
  */
+struct rv_wbatch {
+	struct rv_vol *v;
+	uint32_t count;
+	struct rv_req *rq[RV_BATCH_MAX];
+	struct nvx_nexus_wreq w[RV_BATCH_MAX];
+	void *bounce[RV_BATCH_MAX];
+};
+
 static void
-rv_run_writes(void *list)
+rv_wbatch_exec(struct rv_wbatch *b)
 {
-	TAILQ_HEAD(, rv_req) *q = list;
-	static __thread struct nvx_nexus_wreq w[RV_BATCH_MAX];
-	static __thread struct rv_req *rq[RV_BATCH_MAX];
-	static __thread void *bounce[RV_BATCH_MAX];
-	struct rv_req *r;
-	struct rv_vol *v = TAILQ_FIRST(q)->v;
-	uint32_t c = 0;
+	uint32_t c = b->count;
 	int rc;
 
-	while ((r = TAILQ_FIRST(q)) != NULL && c < RV_BATCH_MAX && rv_is_write(r) && r->v == v) {
+	for (uint32_t i = 0; i < c; i++) {
+		struct rv_req *r = b->rq[i];
 		struct spdk_bdev_io *io = r->arg;
 		uint32_t n = (uint32_t)io->u.bdev.num_blocks;
 		size_t len = (size_t)n * NVX_BLOCK_SIZE;
 		struct iovec *iov = io->u.bdev.iovs;
 		bool direct = io->u.bdev.iovcnt == 1 && iov[0].iov_len >= len;
 
-		TAILQ_REMOVE(q, r, link);
-		bounce[c] = direct ? NULL : malloc(len);
-		if (!direct && bounce[c]) {
-			spdk_copy_iovs_to_buf(bounce[c], len, iov, io->u.bdev.iovcnt);
+		b->bounce[i] = direct ? NULL : malloc(len);
+		if (!direct && b->bounce[i]) {
+			spdk_copy_iovs_to_buf(b->bounce[i], len, iov, io->u.bdev.iovcnt);
 		}
-		w[c] = (struct nvx_nexus_wreq){ .lba = io->u.bdev.offset_blocks, .nblocks = n,
-						.buf = direct ? iov[0].iov_base : bounce[c] };
-		r->rc = (!direct && !bounce[c]) ? -ENOMEM : 0;
+		b->w[i] = (struct nvx_nexus_wreq){ .lba = io->u.bdev.offset_blocks, .nblocks = n,
+						  .buf = direct ? iov[0].iov_base : b->bounce[i] };
+		r->rc = (!direct && !b->bounce[i]) ? -ENOMEM : 0;
 		if (r->rc) {
-			w[c].nblocks = 0;       /* skipped by the batch */
+			b->w[i].nblocks = 0;       /* skipped by the batch */
 		}
-		rq[c++] = r;
 	}
-	rc = nvx_nexus_write_batch(v->nexus, w, c);
+	rc = nvx_nexus_write_batch(b->v->nexus, b->w, c);
 	for (uint32_t i = 0; i < c; i++) {
-		r = rq[i];
+		struct rv_req *r = b->rq[i];
+
 		if (!r->rc) {
-			r->rc = rc ? rc : w[i].rc;
+			r->rc = rc ? rc : b->w[i].rc;
 		}
-		free(bounce[i]);
+		free(b->bounce[i]);
 		spdk_thread_send_msg(r->thread, rv_done_msg, r);
 	}
+}
+
+static void
+rv_ult_done(void)
+{
+	(void)__atomic_sub_fetch(&X.active, 1, __ATOMIC_SEQ_CST);
+}
+
+static int
+rv_ult_spawn(void (*fn)(void *), void *arg)
+{
+	int rc = ABT_thread_create(X.pool, fn, arg, X.attr, NULL);
+
+	if (rc == 0) {
+		(void)__atomic_add_fetch(&X.active, 1, __ATOMIC_SEQ_CST);
+	}
+	return rc;
+}
+
+static void
+rv_req_exec(struct rv_req *r)
+{
+	r->run(r);
+	if (r->done) {
+		spdk_thread_send_msg(r->thread, rv_done_msg, r);
+	}
+}
+
+static void
+rv_req_ult(void *arg)
+{
+	rv_req_exec(arg);
+	rv_ult_done();
+}
+
+static void
+rv_wbatch_ult(void *arg)
+{
+	struct rv_wbatch *b = arg;
+
+	rv_wbatch_exec(b);
+	free(b);
+	rv_ult_done();
+}
+
+/* Peel consecutive writes of one volume into a batch ULT; every other request is a ULT. */
+static void
+rv_dispatch(struct rv_req_list *batch)
+{
+	struct rv_req *r;
+
+	while ((r = TAILQ_FIRST(batch)) != NULL) {
+		if (rv_is_write(r)) {
+			struct rv_vol *v = r->v;
+			struct rv_wbatch *b = calloc(1, sizeof(*b));
+			struct rv_req *rr;
+			uint32_t c = 0;
+			int rc;
+
+			if (!b) {
+				TAILQ_REMOVE(batch, r, link);
+				r->rc = -ENOMEM;
+				spdk_thread_send_msg(r->thread, rv_done_msg, r);
+				continue;
+			}
+			while ((rr = TAILQ_FIRST(batch)) != NULL && c < RV_BATCH_MAX && rv_is_write(rr) &&
+			       rr->v == v) {
+				TAILQ_REMOVE(batch, rr, link);
+				b->rq[c++] = rr;
+			}
+			b->v = v;
+			b->count = c;
+			rc = rv_ult_spawn(rv_wbatch_ult, b);
+			if (rc) {
+				SPDK_ERRLOG("nvx_rvol %s: write ULT create failed: %s\n", v->name,
+					    spdk_strerror(-rc));
+				rv_wbatch_exec(b);
+				free(b);
+			}
+		} else {
+			int rc;
+
+			TAILQ_REMOVE(batch, r, link);
+			rc = rv_ult_spawn(rv_req_ult, r);
+			if (rc) {
+				SPDK_ERRLOG("nvx_rvol: request ULT create failed: %s\n", spdk_strerror(-rc));
+				rv_req_exec(r);
+			}
+		}
+	}
+}
+
+static void
+rv_tick_ult(void *arg)
+{
+	struct rv_vol *v;
+	uint64_t now = now_ms();
+
+	(void)arg;
+	ABT_mutex_lock(X.vlock);
+	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
+		int rc = nvx_nexus_tick(v->nexus, now);
+
+		if (rc) {
+			SPDK_ERRLOG("nvx_rvol %s: tick: %s\n", v->name, spdk_strerror(-rc));
+		}
+		/* A member left REBUILDING (a failed step, recovery at start): restart the copy. */
+		if (rv_needs_rebuild(v)) {
+			__atomic_store_n(&X.rebuild_pending, true, __ATOMIC_RELEASE);
+		}
+	}
+	ABT_mutex_unlock(X.vlock);
+	__atomic_store_n(&X.tick_busy, false, __ATOMIC_RELEASE);
+	rv_ult_done();
+}
+
+static void
+rv_conn_ult(void *arg)
+{
+	struct rv_vol *v;
+
+	(void)arg;
+	ABT_mutex_lock(X.vlock);
+	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
+		rv_reconnect(v);
+	}
+	ABT_mutex_unlock(X.vlock);
+	__atomic_store_n(&X.conn_busy, false, __ATOMIC_RELEASE);
+	rv_ult_done();
+}
+
+static void
+rv_rebuild_ult(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		struct rv_vol *v;
+		bool more = false;
+
+		ABT_mutex_lock(X.vlock);
+		TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
+			more |= rv_rebuild_step(v);
+		}
+		ABT_mutex_unlock(X.vlock);
+		if (!more) {
+			break;
+		}
+		ABT_thread_yield();
+	}
+	__atomic_store_n(&X.rebuild_busy, false, __ATOMIC_RELEASE);
+	rv_ult_done();
 }
 
 static void *
 rv_thread(void *arg)
 {
+	ABT_xstream xs;
 	uint64_t last_tick = 0, last_conn = now_ms();
-	bool busy = false;
 
 	(void)arg;
 	pthread_setname_np(pthread_self(), "nvx_nexus");
 	sv_leave_reactor_cores();
+	if (ABT_init(0, NULL) != ABT_SUCCESS) {
+		SPDK_ERRLOG("nvx_rvol: Argobots initialization failed\n");
+		return NULL;
+	}
+	ABT_xstream_self(&xs);
+	ABT_xstream_get_main_pools(xs, 1, &X.pool);
+	ABT_mutex_create(&X.vlock);
+	if (ABT_thread_attr_create(&X.attr) != ABT_SUCCESS ||
+	    ABT_thread_attr_set_stacksize(X.attr, RV_ULT_STACK) != ABT_SUCCESS) {
+		SPDK_ERRLOG("nvx_rvol: Argobots thread attributes failed\n");
+		return NULL;
+	}
+	nvx_remote_set_yield(rv_sched_yield, NULL);
 	for (;;) {
-		TAILQ_HEAD(, rv_req) batch = TAILQ_HEAD_INITIALIZER(batch);
+		struct rv_req_list batch = TAILQ_HEAD_INITIALIZER(batch);
 		struct rv_req *r;
-		struct rv_vol *v;
+		bool stop;
 		uint64_t now;
 
 		pthread_mutex_lock(&X.mu);
-		if (TAILQ_EMPTY(&X.q) && !X.stop && !busy) {
+		if (TAILQ_EMPTY(&X.q) && !X.stop &&
+		    __atomic_load_n(&X.active, __ATOMIC_ACQUIRE) == 0) {
 			struct timespec ts;
 
 			clock_gettime(CLOCK_REALTIME, &ts);
@@ -455,47 +680,61 @@ rv_thread(void *arg)
 			}
 			pthread_cond_timedwait(&X.cv, &X.mu, &ts);
 		}
-		if (TAILQ_EMPTY(&X.q) && X.stop) {
-			pthread_mutex_unlock(&X.mu);
-			break;
-		}
+		stop = X.stop;
 		TAILQ_CONCAT(&batch, &X.q, link);
 		pthread_mutex_unlock(&X.mu);
 
-		while ((r = TAILQ_FIRST(&batch)) != NULL) {
-			if (rv_is_write(r)) {
-				rv_run_writes((void *)&batch);
-				continue;
-			}
-			TAILQ_REMOVE(&batch, r, link);
-			r->run(r);
-			if (r->done) {
-				spdk_thread_send_msg(r->thread, rv_done_msg, r);
-			}
+		if ((r = TAILQ_FIRST(&batch)) != NULL) {
+			rv_dispatch(&batch);
 		}
 		nvx_remote_poll_all();
 		now = now_ms();
-		if (now - last_tick >= RV_TICK_MS) {
-			last_tick = now;
-			TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-				int rc = nvx_nexus_tick(v->nexus, now);
-
-				if (rc) {
-					SPDK_ERRLOG("nvx_rvol %s: tick: %s\n", v->name, spdk_strerror(-rc));
+		if (!stop) {
+			if (now - last_tick >= RV_TICK_MS &&
+			    !__atomic_load_n(&X.tick_busy, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&X.tick_busy, true, __ATOMIC_RELEASE);
+				if (rv_ult_spawn(rv_tick_ult, NULL)) {
+					__atomic_store_n(&X.tick_busy, false, __ATOMIC_RELEASE);
+				} else {
+					last_tick = now;
+				}
+			}
+			if (now - last_conn >= RV_RECONNECT_MS &&
+			    !__atomic_load_n(&X.conn_busy, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&X.conn_busy, true, __ATOMIC_RELEASE);
+				if (rv_ult_spawn(rv_conn_ult, NULL)) {
+					__atomic_store_n(&X.conn_busy, false, __ATOMIC_RELEASE);
+				} else {
+					last_conn = now;
+				}
+			}
+			if (!__atomic_load_n(&X.rebuild_busy, __ATOMIC_ACQUIRE) &&
+			    __atomic_exchange_n(&X.rebuild_pending, false, __ATOMIC_ACQ_REL)) {
+				__atomic_store_n(&X.rebuild_busy, true, __ATOMIC_RELEASE);
+				if (rv_ult_spawn(rv_rebuild_ult, NULL)) {
+					__atomic_store_n(&X.rebuild_busy, false, __ATOMIC_RELEASE);
+					__atomic_store_n(&X.rebuild_pending, true, __ATOMIC_RELEASE);
 				}
 			}
 		}
-		if (now - last_conn >= RV_RECONNECT_MS) {
-			last_conn = now;
-			TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-				rv_reconnect(v);
+		if (stop && __atomic_load_n(&X.active, __ATOMIC_ACQUIRE) == 0) {
+			bool done;
+
+			pthread_mutex_lock(&X.mu);
+			done = TAILQ_EMPTY(&X.q);
+			pthread_mutex_unlock(&X.mu);
+			if (done) {
+				break;
 			}
 		}
-		busy = false;
-		TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-			busy |= rv_rebuild_step(v);
+		if (__atomic_load_n(&X.active, __ATOMIC_ACQUIRE) > 0) {
+			ABT_thread_yield();
 		}
 	}
+	nvx_remote_set_yield(NULL, NULL);
+	ABT_thread_attr_free(&X.attr);
+	ABT_mutex_free(&X.vlock);
+	ABT_finalize();
 	return NULL;
 }
 
@@ -693,6 +932,8 @@ rv_create_run(struct rv_req *r)
 		.commit_ctx = v,
 		.persist = true,
 		.intent_chunk_grains = v->intent_chunk_grains,
+		.yield = rv_sched_yield,
+		.self = rv_sched_self,
 	};
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
@@ -774,7 +1015,9 @@ rv_create_run(struct rv_req *r)
 		       " intent grains (%" PRIu64 " re-synced), %" PRIu64 " degraded grains\n", v->name, v->nmem,
 		       v->pg_count, v->rec.header_seq, v->rec.intent_grains, v->rec.resync_grains,
 		       v->rec.degraded_grains);
+	ABT_mutex_lock(X.vlock);
 	TAILQ_INSERT_TAIL(&X.nx_vols, v, nx_link);
+	ABT_mutex_unlock(X.vlock);
 	return;
 fail:
 	rv_teardown(v);
@@ -786,12 +1029,14 @@ rv_teardown_run(struct rv_req *r)
 	struct rv_vol *v = r->v;
 	struct rv_vol *it;
 
+	ABT_mutex_lock(X.vlock);
 	TAILQ_FOREACH(it, &X.nx_vols, nx_link) {
 		if (it == v) {
 			TAILQ_REMOVE(&X.nx_vols, v, nx_link);
 			break;
 		}
 	}
+	ABT_mutex_unlock(X.vlock);
 	rv_teardown(v);
 }
 

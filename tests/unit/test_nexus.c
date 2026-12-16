@@ -7,6 +7,7 @@
 #include "nuvex/rng.h"
 
 #include <CUnit/Basic.h>
+#include <abt.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -553,7 +554,7 @@ struct pend {
 	bool flush;
 	bool live;
 };
-#define MAXPEND 64
+#define MAXPEND 2048
 
 static struct {
 	struct nvx_nexus *n;  /* for the read-side invariant */
@@ -574,7 +575,27 @@ static struct {
 	int bad_waits;        /* wait on an unknown or finished tag */
 	int buf_changed;      /* a write buffer changed between start and wait */
 	int start_fails;
+	bool conc;            /* callers are ULTs: a wait first lets others run (random order) */
+	struct nvx_rng yr;
 } R;
+
+/* Concurrency hooks for the Nexus (opts.yield/self) when R.conc. */
+static void
+t_yield(void *ctx)
+{
+	(void)ctx;
+	ABT_thread_yield();
+}
+
+static void *
+t_self(void *ctx)
+{
+	ABT_thread t = ABT_THREAD_NULL;
+
+	(void)ctx;
+	ABT_self_get_thread(&t);
+	return (void *)t;
+}
 
 static int
 rep_commit(void *ctx, uint32_t pg, const uint32_t *ids, uint32_t count)
@@ -894,6 +915,12 @@ rep_wait(void *ctx, uint64_t tag)
 		return -EIO;
 	}
 	p = &R.pend[tag - 1000];
+	if (R.conc) {
+		/* Other callers run meanwhile: commands complete in a random order. */
+		for (uint64_t k = nvx_rng_below(&R.yr, 4); k > 0; k--) {
+			ABT_thread_yield();
+		}
+	}
 	if (!p->flush && buf_sum(p->buf, (size_t)p->n * BS) != p->sum) {
 		R.buf_changed++;
 	}
@@ -1756,6 +1783,11 @@ pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
 {
 	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
 				    .persist = true, .intent_chunk_grains = g_ichunk };
+
+	if (R.conc) {
+		o.yield = t_yield;
+		o.self = t_self;
+	}
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	struct nvx_nexus *n = NULL;
 	int rc;
@@ -2518,6 +2550,315 @@ test_persist_model(void)
 	CU_ASSERT_EQUAL(bad, 0);
 }
 
+/*
+ * Concurrent crash model: the persist model with up to PC_ULTS operations in flight at
+ * once, each an Argobots ULT; member commands complete in a random order (rep_wait yields
+ * first), so writes, batches, reads, flushes, ticks, rejoins and rebuild steps interleave
+ * at every wait. The same invariants are checked whenever no operation is in flight:
+ * committed sets = in-sync sets, in-sync members identical, every acknowledged write there,
+ * and after a crash the restart re-syncs every divergence.
+ */
+#define PC_ULTS 8
+
+static ABT_thread_attr g_pc_attr;
+
+struct pc {
+	struct nvx_nexus *n;
+	struct rep *reps;
+	uint32_t nrep, pgs;
+	uint64_t blocks;
+	uint32_t *ver, next_ver;
+	bool *unknown;
+	uint64_t now;
+	bool added;
+	int active;
+	struct nvx_rng g;
+};
+
+struct pc_op {
+	struct pc *c;
+	uint64_t r, a, b;     /* the kind and its random arguments, drawn at spawn */
+};
+
+static void
+pc_write(struct pc *c, uint64_t lba, uint32_t cnt)
+{
+	uint32_t v = c->next_ver++;
+	uint8_t *buf = malloc((size_t)cnt * BS);
+	int rc;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+	for (uint32_t i = 0; i < cnt; i++) {
+		fill_block(buf + (size_t)i * BS, lba + i, v);
+	}
+	rc = nvx_nexus_write(c->n, lba, cnt, buf, 0);
+	CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
+	for (uint32_t i = 0; i < cnt; i++) {
+		if (rc == 0 && !R.frozen) {
+			c->ver[lba + i] = v;
+			c->unknown[lba + i] = false;
+		} else {
+			c->unknown[lba + i] = true;
+		}
+	}
+	free(buf);
+}
+
+static void
+pc_run(void *arg)
+{
+	struct pc_op *o = arg;
+	struct pc *c = o->c;
+	struct nvx_nexus *n = c->n;
+	int rc;
+
+	if (o->r < 8) {
+		for (uint32_t pg = 0; pg < c->pgs; pg++) {
+			for (uint32_t i = 0; i < c->nrep; i++) {
+				if (state_of(n, pg, c->reps[i].id) == NVX_NEXUS_REBUILDING) {
+					uint64_t left;
+
+					rc = nvx_nexus_rebuild(n, pg, c->reps[i].id, 1 + (uint32_t)(o->a % 8), &left);
+					CU_ASSERT(rc == 0 || rc == -EIO || rc == -EINVAL || rc == -ESTALE);
+				}
+			}
+		}
+	} else if (o->r < 10) {
+		rc = nvx_nexus_flush(n);
+		CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
+	} else if (o->r < 15) {
+		c->now += o->a % 4000;
+		rc = nvx_nexus_tick(n, c->now);
+		CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
+	} else if (o->r < 30) {
+		model_batch(n, &c->g, c->blocks, &c->next_ver, c->ver, c->unknown);
+	} else if (o->r < 75) {
+		uint64_t lba = o->a % c->blocks;
+		uint32_t cnt = 1 + (uint32_t)(o->b % 40);
+
+		/* Half of the writes land in one small hot zone: overlapping writes in flight. */
+		if (o->b & 64) {
+			lba = (o->a % 96) + 4 * SEG_BLOCKS / 3;
+			lba = lba < c->blocks ? lba : c->blocks - 1;
+		}
+		if (lba + cnt > c->blocks) {
+			cnt = (uint32_t)(c->blocks - lba);
+		}
+		pc_write(c, lba, cnt);
+	} else {
+		uint64_t lba = o->a % c->blocks;
+		uint32_t cnt = 1 + (uint32_t)(o->b % 40);
+		uint8_t *buf;
+
+		if (lba + cnt > c->blocks) {
+			cnt = (uint32_t)(c->blocks - lba);
+		}
+		buf = malloc((size_t)cnt * BS);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+		rc = nvx_nexus_read(n, lba, cnt, buf);
+		CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
+		free(buf);
+	}
+	c->active--;
+	free(o);
+}
+
+static void
+pc_quiesce(struct pc *c)
+{
+	while (c->active) {
+		ABT_thread_yield();
+	}
+}
+
+static int
+persist_conc_run(uint64_t seed, int ops)
+{
+	struct pc c = { .pgs = 3, .nrep = 3, .blocks = 3 * SEG_BLOCKS - 5, .next_ver = 1 };
+	struct rep reps[MAXM];
+	struct nvx_nexus_recovery rec;
+	ABT_xstream xs;
+	ABT_pool pool;
+	int fails = 0;
+
+	c.reps = reps;
+	c.ver = calloc(c.blocks, sizeof(*c.ver));
+	c.unknown = calloc(c.blocks, sizeof(*c.unknown));
+	CU_ASSERT_PTR_NOT_NULL_FATAL(c.ver && c.unknown);
+	CU_ASSERT_EQUAL_FATAL(ABT_xstream_self(&xs), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_xstream_get_main_pools(xs, 1, &pool), ABT_SUCCESS);
+	nvx_rng_seed(&c.g, seed);
+	memset(&R, 0, sizeof(R));
+	R.conc = true;
+	nvx_rng_seed(&R.yr, seed ^ 0x5eedull);
+	for (uint32_t i = 0; i < MAXM; i++) {
+		rep_init(&reps[i], 100 + i, META + c.blocks);
+		reps[i].async = nvx_rng_pct(&c.g, 75);
+	}
+	c.n = pnexus(c.blocks, c.pgs, reps, c.nrep, NULL, &rec, NULL);
+	for (int op = 0; op < ops && !fails; op++) {
+		uint64_t r = nvx_rng_below(&c.g, 100);
+		bool check = false;
+
+		if (R.crash_in == 0 && nvx_rng_below(&c.g, 60) == 0) {
+			R.crash_in = 1 + (int)nvx_rng_below(&c.g, 30);
+		}
+		if (r < 3) {
+			struct rep *x = &reps[nvx_rng_below(&c.g, c.nrep)];
+
+			x->broken = true;
+			x->torn = nvx_rng_pct(&c.g, 50);
+		} else if (r < 5) {
+			reps[nvx_rng_below(&c.g, c.nrep)].fail_meta = true;
+		} else if (r < 10) {
+			/* Repair a member and let it rejoin: an exclusive operation, as a ULT too. */
+			struct rep *x = &reps[nvx_rng_below(&c.g, c.nrep)];
+
+			x->broken = false;
+			x->fail_meta = false;
+			for (uint32_t pg = 0; pg < c.pgs; pg++) {
+				if (state_of(c.n, pg, x->id) == NVX_NEXUS_OUT) {
+					int rc = nvx_nexus_rejoin(c.n, pg, x->id);
+
+					CU_ASSERT(rc == 0 || rc == -EINVAL);
+				}
+			}
+		} else if (r < 11 && !c.added) {
+			struct nvx_nexus_member m = rep_member(&reps[3], false);
+
+			c.added = true;
+			c.nrep = 4;
+			for (uint32_t pg = 0; pg < c.pgs; pg++) {
+				int rc = nvx_nexus_add_member(c.n, pg, &m);
+
+				CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
+			}
+		} else {
+			struct pc_op *o = malloc(sizeof(*o));
+
+			CU_ASSERT_PTR_NOT_NULL_FATAL(o);
+			*o = (struct pc_op){ .c = &c, .r = nvx_rng_below(&c.g, 100), .a = nvx_rng_next(&c.g),
+					     .b = nvx_rng_next(&c.g) };
+			while (c.active >= PC_ULTS) {
+				ABT_thread_yield();
+			}
+			c.active++;
+			CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, pc_run, o, g_pc_attr, NULL),
+					      ABT_SUCCESS);
+		}
+		/* Let the ULTs run a little; check at quiet points (and after a crash). */
+		for (uint64_t k = nvx_rng_below(&c.g, 6); k > 0; k--) {
+			ABT_thread_yield();
+		}
+		check = R.frozen || op % 25 == 24 || nvx_nexus_is_fenced(c.n);
+		if (!check) {
+			continue;
+		}
+		pc_quiesce(&c);
+		async_check();
+		if (R.frozen || nvx_nexus_is_fenced(c.n)) {
+			struct nvx_nexus_stats st;
+			int src;
+
+			nvx_nexus_get_stats(c.n, &st);
+			g_pm.writes += st.writes;
+			g_pm.ejections += st.ejections;
+			g_pm.crashes++;
+			for (uint32_t i = 0; i < c.nrep; i++) {
+				reps[i].broken = reps[i].fail_meta = false;
+			}
+			c.n = restart(c.n, c.blocks, c.pgs, reps, c.nrep, &rec, &src);
+			if (src) {
+				fprintf(stderr, "conc seed %" PRIu64 " op %d: start failed %d\n", seed, op, src);
+				fails++;
+				break;
+			}
+			g_pm.resync += rec.resync_grains;
+			g_pm.intent += rec.intent_grains;
+		}
+		persist_check(c.n, reps, c.nrep, c.ver, c.unknown, c.blocks, &fails);
+		if (R.bad_reads || R.empty_commits) {
+			fprintf(stderr, "conc seed %" PRIu64 " op %d: %d bad reads, %d empty commits\n", seed, op,
+				R.bad_reads, R.empty_commits);
+			fails++;
+		}
+		if (fails) {
+			fprintf(stderr, "conc seed %" PRIu64 " failed at op %d\n", seed, op);
+		}
+	}
+	pc_quiesce(&c);
+	if (!fails) {
+		int src = 0;
+
+		for (uint32_t i = 0; i < c.nrep; i++) {
+			reps[i].broken = reps[i].fail_meta = false;
+		}
+		c.n = restart(c.n, c.blocks, c.pgs, reps, c.nrep, &rec, &src);
+		CU_ASSERT_EQUAL(src, 0);
+		for (uint32_t pg = 0; pg < c.pgs && !src; pg++) {
+			for (uint32_t i = 0; i < c.nrep; i++) {
+				uint64_t left = 1;
+
+				if (state_of(c.n, pg, reps[i].id) == NVX_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(nvx_nexus_rejoin(c.n, pg, reps[i].id), 0);
+				}
+				if (state_of(c.n, pg, reps[i].id) == NVX_NEXUS_REBUILDING) {
+					CU_ASSERT_EQUAL(nvx_nexus_rebuild(c.n, pg, reps[i].id, UINT32_MAX, &left), 0);
+					CU_ASSERT_EQUAL(left, 0);
+				}
+				if (state_of(c.n, pg, reps[i].id) != NVX_NEXUS_IN_SYNC && fails < 5) {
+					fails++;
+					fprintf(stderr, "conc seed %" PRIu64 ": member %u not in sync after rebuild\n",
+						seed, reps[i].id);
+				}
+			}
+		}
+		persist_check(c.n, reps, c.nrep, c.ver, c.unknown, c.blocks, &fails);
+	}
+	R.n = NULL;
+	nvx_nexus_destroy(c.n);
+	R.conc = false;
+	for (uint32_t i = 0; i < MAXM; i++) {
+		rep_fini(&reps[i]);
+	}
+	free(c.ver);
+	free(c.unknown);
+	return fails;
+}
+
+static void
+test_persist_conc(void)
+{
+	const char *e = getenv("NVX_NEXUS_CONC_RUNS");
+	const char *one = getenv("NVX_NEXUS_CONC_SEED");
+	int runs = e ? atoi(e) : 20;
+	int first = one ? atoi(one) : 0;
+	int bad = 0;
+
+	if (one) {
+		runs = 1;
+	}
+	memset(&g_pm, 0, sizeof(g_pm));
+	CU_ASSERT_EQUAL_FATAL(ABT_init(0, NULL), ABT_SUCCESS);
+	/* The data plane's ULT stack (rvol.c RV_ULT_STACK), not Argobots' 16 KiB default. */
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_attr_create(&g_pc_attr), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_attr_set_stacksize(g_pc_attr, 256u << 10), ABT_SUCCESS);
+	for (int i = first; i < first + runs; i++) {
+		if (persist_conc_run(0xc0c00000ull + (uint64_t)i, 1500)) {
+			fprintf(stderr, "concurrent model: seed %d failed\n", i);
+			if (++bad > 3) {
+				break;
+			}
+		}
+	}
+	ABT_thread_attr_free(&g_pc_attr);
+	ABT_finalize();
+	fprintf(stderr, "\n    %d runs: %" PRIu64 " writes, %" PRIu64 " crashes or fences, %" PRIu64
+		" intent grains at restart, %" PRIu64 " re-synced, %" PRIu64 " ejections\n    ", runs, g_pm.writes,
+		g_pm.crashes, g_pm.intent, g_pm.resync, g_pm.ejections);
+	CU_ASSERT_EQUAL(bad, 0);
+}
+
 int
 main(void)
 {
@@ -2553,6 +2894,7 @@ main(void)
 	CU_add_test(s, "persist: failed flush rebuilds everything across a restart", test_persist_flush_failure);
 	CU_add_test(s, "persist: metadata write failure ejects everywhere", test_persist_meta_failure);
 	CU_add_test(s, "persist: randomized crash model", test_persist_model);
+	CU_add_test(s, "persist: concurrent crash model (Argobots ULTs)", test_persist_conc);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
 	int failed = CU_get_number_of_failures();

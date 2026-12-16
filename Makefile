@@ -3,8 +3,10 @@ ROOT      := $(abspath .)
 SPDK_DIR  := $(ROOT)/third_party/spdk
 BUILD_DIR := $(ROOT)/build
 JOBS      ?= $(shell nproc)
+ABT_DIR   := $(ROOT)/third_party/argobots
+ABT_PREFIX := $(ROOT)/.tools/argobots
 ENV       := PATH=$(ROOT)/.tools/bin:$$PATH \
-             PKG_CONFIG_PATH=$(SPDK_DIR)/build/lib/pkgconfig:$(SPDK_DIR)/dpdk/build/lib/pkgconfig
+             PKG_CONFIG_PATH=$(SPDK_DIR)/build/lib/pkgconfig:$(SPDK_DIR)/dpdk/build/lib/pkgconfig:$(ABT_PREFIX)/lib/pkgconfig
 
 # Shared libraries keep link lines simple; tests off to cut build time.
 # (Examples stay on: the SPDK fio plugin is built as an example.)
@@ -16,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk dataplane controlplane smoke test e2e e2e-repl bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -38,11 +40,21 @@ $(SPDK_DIR)/mk/config.mk: $(SPDK_DIR)/configure $(SPDK_STAMP) | $(FIO_DIR)/fio
 spdk: $(SPDK_DIR)/mk/config.mk
 	$(ENV) $(MAKE) -C $(SPDK_DIR) -j$(JOBS)
 
+# Argobots (user-level threads for the Nexus): static, position independent, built out of
+# tree into .tools/argobots so the submodule stays clean apart from autogen output.
+$(ABT_PREFIX)/lib/libabt.a:
+	cd $(ABT_DIR) && ./autogen.sh >/dev/null
+	mkdir -p $(ROOT)/.tools/argobots-build
+	cd $(ROOT)/.tools/argobots-build && $(ABT_DIR)/configure --prefix=$(ABT_PREFIX) --enable-static \
+	  --disable-shared --with-pic --enable-fast=O3 >/dev/null && $(MAKE) -j$(JOBS) install >/dev/null
+
+argobots: $(ABT_PREFIX)/lib/libabt.a
+
 controlplane:
 	cd controlplane && go vet ./... && \
 	go build -ldflags "-X main.version=$$(git describe --always --dirty)" -o $(BUILD_DIR)/ ./cmd/...
 
-$(BUILD_DIR)/build.ninja:
+$(BUILD_DIR)/build.ninja: | $(ABT_PREFIX)/lib/libabt.a
 	$(ENV) meson setup $(BUILD_DIR) dataplane
 
 dataplane: $(BUILD_DIR)/build.ninja

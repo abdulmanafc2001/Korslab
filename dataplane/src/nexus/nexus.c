@@ -17,6 +17,7 @@
  */
 #include "nuvex/nexus.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,8 +128,188 @@ struct nvx_nexus {
 	uint64_t now_ms;
 	uint32_t bad;        /* tracks whose metadata write failed: eject everywhere */
 	void *mbuf;          /* one block, metadata I/O */
+	/* concurrency (opts.yield): see "callers" below */
+	void (*yield)(void *ctx);
+	void *(*self)(void *ctx);
+	void *sched_ctx;
+	void *ctl_owner;     /* control lock: metadata I/O, membership, flush, tick */
+	uint32_t ctl_depth;
+	uint32_t drain;      /* exclusive operations waiting: no new writes */
+	uint32_t wr_inflight;
+	uint32_t i_writing;  /* intent-slot block writes in flight */
+	uint32_t mw_slot;    /* bitmap block being written (one at a time, under ctl) */
+	uint64_t mw_blk;
+	bool mw_active, mw_redirty;
+	uint32_t *ihold;     /* [nblk] writes in flight whose intent bits are in the block */
+	struct nx_range { uint64_t lba, end; } *rng;   /* ranges being written */
+	uint32_t nrng, rngcap;
 	struct nx_pg pgs[NVX_NEXUS_MAX_PGS];
 };
+
+/* ---------------------------------------------------------------- callers
+ * With opts.yield, several callers (ULTs on one OS thread) may be inside the Nexus at
+ * once, switching only where a target waits (or here, in nx_yield). Between two such
+ * points a caller runs alone, so plain flags make the locks:
+ *  - ctl: metadata I/O (shared mbuf, bitmap generations), membership commits, flush, tick.
+ *    Re-entrant for its owner.
+ *  - ranges: a block range is written by one caller at a time, so every member applies
+ *    overlapping writes in the same order.
+ *  - drain: exclusive operations (rebuild, rejoin, add, grow) wait until no write is in
+ *    flight and keep new ones out, so the members a write fanned out to stay right.
+ * Without opts.yield nothing ever waits on these.
+ */
+static void
+nx_yield(struct nvx_nexus *n)
+{
+	assert(n->yield);
+	n->yield(n->sched_ctx);
+}
+
+static void *
+nx_self(const struct nvx_nexus *n)
+{
+	return n->self ? n->self(n->sched_ctx) : NULL;
+}
+
+static bool
+ctl_free(const struct nvx_nexus *n)
+{
+	return n->ctl_depth == 0 || n->ctl_owner == nx_self(n);
+}
+
+static void
+ctl_lock(struct nvx_nexus *n)
+{
+	while (!ctl_free(n)) {
+		nx_yield(n);
+	}
+	n->ctl_owner = nx_self(n);
+	n->ctl_depth++;
+}
+
+static void
+ctl_unlock(struct nvx_nexus *n)
+{
+	assert(n->ctl_depth > 0);
+	if (--n->ctl_depth == 0) {
+		n->ctl_owner = NULL;
+	}
+}
+
+/* Writes in flight are what an exclusive operation waits for. */
+static void
+wr_enter(struct nvx_nexus *n)
+{
+	while (n->drain) {
+		nx_yield(n);
+	}
+	n->wr_inflight++;
+}
+
+static void
+wr_exit(struct nvx_nexus *n)
+{
+	assert(n->wr_inflight > 0);
+	n->wr_inflight--;
+}
+
+/* Exclusive: no write in flight, none starts, and the control lock. */
+static void
+excl_begin(struct nvx_nexus *n)
+{
+	n->drain++;
+	while (n->wr_inflight) {
+		nx_yield(n);
+	}
+	ctl_lock(n);
+}
+
+static void
+excl_end(struct nvx_nexus *n)
+{
+	ctl_unlock(n);
+	n->drain--;
+}
+
+static bool
+rng_busy(const struct nvx_nexus *n, uint64_t lba, uint64_t end)
+{
+	for (uint32_t i = 0; i < n->nrng; i++) {
+		if (lba < n->rng[i].end && n->rng[i].lba < end) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Take every range [r[i].lba, r[i].end) at once (all or none, so no deadlock). */
+static int
+rng_take(struct nvx_nexus *n, const struct nx_range *r, uint32_t c)
+{
+	for (;;) {
+		bool busy = false;
+
+		for (uint32_t i = 0; i < c && !busy; i++) {
+			busy = rng_busy(n, r[i].lba, r[i].end);
+		}
+		if (!busy) {
+			break;
+		}
+		nx_yield(n);
+	}
+	if (n->nrng + c > n->rngcap) {
+		uint32_t cap = n->rngcap ? n->rngcap : 64;
+		struct nx_range *nr;
+
+		while (cap < n->nrng + c) {
+			cap *= 2;
+		}
+		if (!(nr = realloc(n->rng, cap * sizeof(*nr)))) {
+			return -ENOMEM;
+		}
+		n->rng = nr;
+		n->rngcap = cap;
+	}
+	memcpy(n->rng + n->nrng, r, c * sizeof(*r));
+	n->nrng += c;
+	return 0;
+}
+
+static void
+rng_drop(struct nvx_nexus *n, const struct nx_range *r, uint32_t c)
+{
+	for (uint32_t i = 0; i < c; i++) {
+		for (uint32_t j = 0; j < n->nrng; j++) {
+			if (n->rng[j].lba == r[i].lba && n->rng[j].end == r[i].end) {
+				n->rng[j] = n->rng[--n->nrng];
+				break;
+			}
+		}
+	}
+}
+
+/* One logical write (a single write or a whole batch) holds every range it touches
+ * and counts as in flight from start to finish: concurrent overlapping writes run
+ * whole before or whole after it, and a rebuild waits for all of it. */
+static int
+write_lock(struct nvx_nexus *n, const struct nx_range *r, uint32_t c)
+{
+	int rc;
+
+	wr_enter(n);
+	if ((rc = rng_take(n, r, c))) {
+		wr_exit(n);
+		return rc;
+	}
+	return 0;
+}
+
+static void
+write_unlock(struct nvx_nexus *n, const struct nx_range *r, uint32_t c)
+{
+	rng_drop(n, r, c);
+	wr_exit(n);
+}
 
 /* ---------------------------------------------------------------- hashing */
 static uint64_t
@@ -349,6 +530,9 @@ seg_dirty(struct nvx_nexus *n, uint32_t slot, uint64_t s)
 
 	if (!n->persist || b >= n->nblk) {
 		return;
+	}
+	if (n->mw_active && n->mw_slot == slot && n->mw_blk == b) {
+		n->mw_redirty = true;   /* changed while being written: that write is stale */
 	}
 	if (slot == 0) {
 		if (!n->idirty[b]) {
@@ -842,8 +1026,16 @@ slot_flush(struct nvx_nexus *n, uint32_t slot, unsigned flags)
 			continue;
 		}
 		bm_build(n, slot, b, n->mbuf);
-		f = meta_put(n, bm_lba(slot, b), n->mbuf, flags, 0);
-		if (!f) {
+		n->mw_slot = slot;
+		n->mw_blk = b;
+		n->mw_active = true;
+		n->mw_redirty = false;
+		n->i_writing += slot == 0;
+		/* Intent bits are always written FUA: writers rely on them once this completes. */
+		f = meta_put(n, bm_lba(slot, b), n->mbuf, slot == 0 ? flags | NVX_NEXUS_FUA : flags, 0);
+		n->i_writing -= slot == 0;
+		n->mw_active = false;
+		if (!f && !n->mw_redirty) {
 			dirty[b] = 0;
 			if (slot == 0) {
 				n->idirty_n--;
@@ -997,21 +1189,44 @@ settle(struct nvx_nexus *n)
  * members that fail are ejected (then they get no more writes) and the rest retried.
  */
 static int
-slot_sync(struct nvx_nexus *n, uint32_t slot, unsigned flags)
+slot_sync_locked(struct nvx_nexus *n, uint32_t slot, unsigned flags)
 {
-	for (uint32_t i = 0; i <= NVX_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t fails = 0;;) {
 		uint32_t failed = slot_flush(n, slot, flags);
 		int rc;
 
 		if (!failed) {
-			return 0;
+			/* A block that changed while it was written is written again. */
+			uint8_t *dirty = slot == 0 ? n->idirty : n->track[slot - 1].dirty;
+			bool more = false;
+
+			for (uint64_t b = 0; b < n->nblk && !more; b++) {
+				more = dirty[b] != 0;
+			}
+			if (!more) {
+				return 0;
+			}
+			continue;
+		}
+		if (++fails > NVX_NEXUS_MAX_TRACKED) {
+			return -EIO;
 		}
 		n->bad |= failed;
 		if ((rc = settle(n))) {
 			return rc;
 		}
 	}
-	return -EIO;
+}
+
+static int
+slot_sync(struct nvx_nexus *n, uint32_t slot, unsigned flags)
+{
+	int rc;
+
+	ctl_lock(n);
+	rc = slot_sync_locked(n, slot, flags);
+	ctl_unlock(n);
+	return rc;
 }
 
 /* ---------------------------------------------------------------- write intent */
@@ -1049,15 +1264,44 @@ intent_mark(struct nvx_nexus *n, uint64_t lba, uint32_t cnt)
 	return 0;
 }
 
-/* Make new intent bits durable on every member that receives writes, before the data. */
+/*
+ * Make the caller's intent bits durable on every member that receives writes, before the
+ * data. Another caller's intent write in flight may carry them: wait for it; bits set
+ * after it took its copy leave the block dirty, and are written next.
+ */
 static int
 intent_sync(struct nvx_nexus *n)
 {
-	if (!n->persist || !n->idirty_n) {
+	if (!n->persist) {
 		return 0;
 	}
-	n->st.intent_persists++;
-	return slot_sync(n, 0, NVX_NEXUS_FUA);
+	for (;;) {
+		int rc;
+
+		if (!n->idirty_n && !n->i_writing) {
+			return 0;
+		}
+		if (n->idirty_n && ctl_free(n)) {
+			n->st.intent_persists++;
+			if ((rc = slot_sync(n, 0, NVX_NEXUS_FUA))) {
+				return rc;
+			}
+			continue;
+		}
+		nx_yield(n);
+	}
+}
+
+/* Writes in flight per intent bitmap block: tick never clears their bits. */
+static void
+intent_hold(struct nvx_nexus *n, uint64_t lba, uint32_t cnt, int d)
+{
+	uint64_t b = lba / NVX_NEXUS_SEGMENT_BLOCKS / BM_SEGS;
+
+	if (n->persist && n->ihold && b < n->nblk) {
+		n->ihold[b] += (uint32_t)d;
+	}
+	(void)cnt;
 }
 
 /* ---------------------------------------------------------------- lifecycle */
@@ -1122,6 +1366,15 @@ alloc_intent(struct nvx_nexus *n, uint64_t nseg, uint64_t nblk)
 		return -ENOMEM;
 	}
 	n->itime = itime;
+	{
+		uint32_t *ihold = realloc(n->ihold, (nblk ? nblk : 1) * sizeof(*ihold));
+
+		if (!ihold) {
+			return -ENOMEM;
+		}
+		n->ihold = ihold;
+		memset(n->ihold + n->nblk, 0, (nblk - n->nblk) * sizeof(*ihold));
+	}
 	memset(n->idirty + n->nblk, 0, nblk - n->nblk);
 	memset(n->ihas + n->nblk, 0, nblk - n->nblk);
 	memset(n->itime + n->nblk, 0, (nblk - n->nblk) * sizeof(*itime));
@@ -1164,6 +1417,9 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	n->commit_ctx = opts->commit_ctx;
 	n->persist = opts->persist;
 	n->ichunk = opts->intent_chunk_grains ? opts->intent_chunk_grains : 1;
+	n->yield = opts->yield;
+	n->self = opts->self;
+	n->sched_ctx = opts->sched_ctx;
 	n->started = !opts->persist;
 	if (n->persist) {
 		uint64_t nseg = nseg_for(opts->size_blocks);
@@ -1210,6 +1466,8 @@ nvx_nexus_destroy(struct nvx_nexus *n)
 	free(n->idirty);
 	free(n->ihas);
 	free(n->itime);
+	free(n->ihold);
+	free(n->rng);
 	free(n->mbuf);
 	free(n);
 }
@@ -1249,8 +1507,8 @@ find_member(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t *k_out)
 	return NULL;
 }
 
-int
-nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m)
+static int
+nvx_nexus_add_member_impl(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m)
 {
 	struct nx_pg *p;
 	struct nx_member *mem;
@@ -1294,8 +1552,8 @@ nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_me
 	return 0;
 }
 
-int
-nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+static int
+nvx_nexus_rejoin_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 {
 	struct nx_member *mem = find_member(n, pg, id, NULL);
 
@@ -1387,13 +1645,22 @@ read_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *b
 			continue;
 		}
 		if (tried) {
-			if ((rc = commit_pg(n, pg, tried, 0))) {
-				return rc;
-			}
+			ctl_lock(n);
+			/* Another caller may have ejected some of them meanwhile. */
 			for (uint32_t j = 0; j < p->count; j++) {
+				if ((tried & (1u << j)) && p->mem[j].state != NVX_NEXUS_IN_SYNC) {
+					tried &= ~(1u << j);
+				}
+			}
+			rc = tried ? commit_pg(n, pg, tried, 0) : 0;
+			for (uint32_t j = 0; j < p->count && !rc; j++) {
 				if (tried & (1u << j)) {
 					mark_degraded(n, &p->mem[j], lba, cnt);
 				}
+			}
+			ctl_unlock(n);
+			if (rc) {
+				return rc;
 			}
 			n->st.read_failovers++;
 		}
@@ -1440,8 +1707,10 @@ nvx_nexus_read(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 			return -ENODEV;
 		}
 		rc = read_chunk(n, pg, pos, cnt, out + (size_t)done * NVX_BLOCK_SIZE);
-		if (!rc) {
+		if (!rc && n->bad) {
+			ctl_lock(n);
 			rc = settle(n);
+			ctl_unlock(n);
 		}
 		if (rc) {
 			return rc;
@@ -1461,9 +1730,36 @@ nvx_nexus_read(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
  * rebuilding members go OUT; OUT members get the chunk's grains in their degraded bitmap.
  * In a batch, a member may already be OUT through an earlier chunk: nothing more to do.
  */
+static int chunk_done_locked(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f,
+			     const uint32_t *kk, uint32_t c);
+
+/*
+ * Member states are read again under the control lock: another caller may have ejected a
+ * member meanwhile (then it is OUT and only gets the grains marked), and an ejection being
+ * committed must complete before this write may be acknowledged.
+ */
 static int
 chunk_done(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f, const uint32_t *kk,
 	   uint32_t c)
+{
+	bool any = n->bad != 0;
+	int rc;
+
+	for (uint32_t i = 0; i < c && !any; i++) {
+		any = f[i].rc != 0;
+	}
+	if (!any) {
+		return chunk_done_locked(n, pg, lba, cnt, f, kk, c);
+	}
+	ctl_lock(n);
+	rc = chunk_done_locked(n, pg, lba, cnt, f, kk, c);
+	ctl_unlock(n);
+	return rc;
+}
+
+static int
+chunk_done_locked(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f,
+		  const uint32_t *kk, uint32_t c)
 {
 	struct nx_pg *p = &n->pgs[pg];
 	uint32_t failed = 0, ok = 0;
@@ -1533,15 +1829,20 @@ write_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const 
 	uint32_t kk[NVX_NEXUS_MAX_MEMBERS], c;
 	int rc;
 
-	if (n->persist) {
-		if ((rc = intent_mark(n, lba, cnt)) || (rc = intent_sync(n))) {
-			return rc;
-		}
+	intent_hold(n, lba, cnt, 1);
+	if (n->persist && ((rc = intent_mark(n, lba, cnt)) || (rc = intent_sync(n)))) {
+		goto out;
+	}
+	if ((rc = io_check(n))) {
+		goto out;
 	}
 	c = chunk_fan(n, pg, lba, cnt, buf, flags, f, kk);
 	fan_exec(f, c, false);
 	n->st.member_writes += c;
-	return chunk_done(n, pg, lba, cnt, f, kk, c);
+	rc = chunk_done(n, pg, lba, cnt, f, kk, c);
+out:
+	intent_hold(n, lba, cnt, -1);
+	return rc;
 }
 
 /* Shared argument checks of nvx_nexus_write and the batch; 1: nothing to write. */
@@ -1596,6 +1897,7 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 		for (uint32_t i = 0; i < m; i++) {
 			w[idx[i]].rc = -ENOMEM;
 		}
+		nch = 0;
 		goto out;
 	}
 	nch = 0;
@@ -1617,6 +1919,7 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 				cnt = left;
 			}
 			ch[nch++] = (struct wchunk){ .r = idx[i], .pg = route(n, pos), .lba = pos, .cnt = cnt };
+			intent_hold(n, pos, cnt, 1);
 			if (n->persist && (rc = intent_mark(n, pos, cnt)) && !q->rc) {
 				q->rc = rc;
 			}
@@ -1650,6 +1953,12 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 		nfan += c->nf;
 	}
 	/* Every write to every member is in flight before any is waited for. */
+	if ((rc = io_check(n))) {
+		for (uint32_t i = 0; i < m; i++) {
+			w[idx[i]].rc = w[idx[i]].rc ? w[idx[i]].rc : rc;
+		}
+		goto out;
+	}
 	fan_exec(f, nfan, false);
 	n->st.member_writes += nfan;
 	for (uint32_t j = 0; j < nch; j++) {
@@ -1670,16 +1979,29 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 		}
 	}
 out:
+	for (uint32_t j = 0; ch && j < nch; j++) {
+		intent_hold(n, ch[j].lba, ch[j].cnt, -1);
+	}
 	free(ch);
 	free(f);
 	free(kk);
+}
+
+static int
+range_cmp(const void *a, const void *b)
+{
+	const struct nx_range *x = a, *y = b;
+
+	return x->lba < y->lba ? -1 : x->lba > y->lba ? 1 : 0;
 }
 
 int
 nvx_nexus_write_batch(struct nvx_nexus *n, struct nvx_nexus_wreq *w, uint32_t count)
 {
 	uint32_t *idx;
-	uint32_t i = 0;
+	struct nx_range *rg = NULL;
+	uint32_t i = 0, nvalid = 0, nm = 0;
+	bool locked = false;
 	int rc;
 
 	if (!n || (!w && count)) {
@@ -1698,6 +2020,50 @@ nvx_nexus_write_batch(struct nvx_nexus *n, struct nvx_nexus_wreq *w, uint32_t co
 		int c = write_check(n, w[k].lba, w[k].nblocks, w[k].buf);
 
 		w[k].rc = c < 0 ? c : 0;
+		if (w[k].rc == 0 && w[k].nblocks) {
+			nvalid++;
+		}
+	}
+	/* The whole batch holds the union of its ranges: overlapping writes by others run
+	 * entirely before or after it, so the acknowledged order is the applied order. */
+	if (nvalid) {
+		uint32_t j = 0;
+
+		if (!(rg = malloc(nvalid * sizeof(*rg)))) {
+			for (uint32_t k = 0; k < count; k++) {
+				if (w[k].rc == 0 && w[k].nblocks) {
+					w[k].rc = -ENOMEM;
+				}
+			}
+			free(idx);
+			return 0;
+		}
+		for (uint32_t k = 0; k < count; k++) {
+			if (w[k].rc == 0 && w[k].nblocks) {
+				rg[j++] = (struct nx_range){ .lba = w[k].lba, .end = w[k].lba + w[k].nblocks };
+			}
+		}
+		qsort(rg, nvalid, sizeof(*rg), range_cmp);
+		for (j = 0; j < nvalid; j++) {
+			if (nm && rg[j].lba <= rg[nm - 1].end) {
+				if (rg[j].end > rg[nm - 1].end) {
+					rg[nm - 1].end = rg[j].end;
+				}
+			} else {
+				rg[nm++] = rg[j];
+			}
+		}
+		if ((rc = write_lock(n, rg, nm))) {
+			for (uint32_t k = 0; k < count; k++) {
+				if (w[k].rc == 0 && w[k].nblocks) {
+					w[k].rc = rc;
+				}
+			}
+			free(rg);
+			free(idx);
+			return 0;
+		}
+		locked = true;
 	}
 	/* Waves of disjoint writes, in order: a write overlapping an earlier one waits for it. */
 	while (i < count) {
@@ -1731,6 +2097,10 @@ nvx_nexus_write_batch(struct nvx_nexus *n, struct nvx_nexus_wreq *w, uint32_t co
 		}
 		write_wave(n, w, idx, m);
 	}
+	if (locked) {
+		write_unlock(n, rg, nm);
+	}
+	free(rg);
 	free(idx);
 	return 0;
 }
@@ -1739,6 +2109,7 @@ int
 nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags)
 {
 	const uint8_t *in = buf;
+	struct nx_range r = { .lba = lba, .end = lba + nblocks };
 	uint64_t pos = lba;
 	uint32_t left = nblocks;
 	uint64_t done = 0;
@@ -1764,6 +2135,9 @@ nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 	if (spans_segments(lba, nblocks)) {
 		n->st.split_ios++;
 	}
+	if ((rc = write_lock(n, &r, 1))) {
+		return rc;
+	}
 	while (left) {
 		uint64_t off = pos % NVX_NEXUS_SEGMENT_BLOCKS;
 		uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - off);
@@ -1774,18 +2148,20 @@ nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 		}
 		pg = route(n, pos);
 		if (n->pgs[pg].count == 0) {
-			return -ENODEV;
+			rc = -ENODEV;
+			break;
 		}
 		rc = write_chunk(n, pg, pos, cnt, in + (size_t)done * NVX_BLOCK_SIZE, flags);
 		if (rc) {
-			return rc;
+			break;
 		}
 		n->st.child_ios++;
 		pos += cnt;
 		left -= cnt;
 		done += cnt;
 	}
-	return 0;
+	write_unlock(n, &r, 1);
+	return rc;
 }
 
 /*
@@ -1951,8 +2327,8 @@ do_flush(struct nvx_nexus *n)
 	return nseen ? 0 : -ENODEV;
 }
 
-int
-nvx_nexus_flush(struct nvx_nexus *n)
+static int
+nvx_nexus_flush_impl(struct nvx_nexus *n)
 {
 	int rc;
 
@@ -2011,8 +2387,8 @@ meta_copy_to(struct nvx_nexus *n, const struct nx_member *mem)
 	return 0;
 }
 
-int
-nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
+static int
+nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
 {
 	uint32_t k;
 	struct nx_member *mem = find_member(n, pg, id, &k);
@@ -2125,8 +2501,8 @@ out:
 }
 
 /* ---------------------------------------------------------------- housekeeping */
-int
-nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
+static int
+nvx_nexus_tick_impl(struct nvx_nexus *n, uint64_t now_ms)
 {
 	bool any = false, hdr = false;
 	int rc;
@@ -2139,7 +2515,7 @@ nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
 		return 0;
 	}
 	for (uint64_t b = 0; b < n->nblk && !any; b++) {
-		any = n->ihas[b] && now_ms >= n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS;
+		any = n->ihas[b] && !n->ihold[b] && now_ms >= n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS;
 	}
 	if (!any) {
 		return 0;
@@ -2166,7 +2542,8 @@ nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
 	}
 	/* 3. Clear the idle blocks (a lost clear only costs a re-sync after a crash). */
 	for (uint64_t b = 0; b < n->nblk; b++) {
-		if (!n->ihas[b] || now_ms < n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS) {
+		/* A write still in flight there keeps its bits (it may have waited long). */
+		if (!n->ihas[b] || n->ihold[b] || now_ms < n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS) {
 			continue;
 		}
 		for (uint32_t j = 0; j < BM_SEGS; j++) {
@@ -2323,8 +2700,8 @@ restore_tracks(struct nvx_nexus *n, const meta_hdr_t *h, bool *recorded)
 	return 0;
 }
 
-int
-nvx_nexus_start(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rs)
+static int
+nvx_nexus_start_impl(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rs)
 {
 	struct nvx_nexus_recovery r = { 0 };
 	struct dmem d[NVX_NEXUS_MAX_TRACKED];
@@ -2622,8 +2999,8 @@ nvx_nexus_is_fenced(const struct nvx_nexus *n)
  * any PG is OUT (or REBUILDING) in every new PG, and the new PGs' in-sync sets are
  * committed before the new size is published.
  */
-int
-nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
+static int
+nvx_nexus_grow_impl(struct nvx_nexus *n, uint64_t size_blocks)
 {
 	uint32_t pgs;
 	uint64_t nseg;
@@ -2748,4 +3125,104 @@ void
 nvx_nexus_get_stats(const struct nvx_nexus *n, struct nvx_nexus_stats *st)
 {
 	*st = n->st;
+}
+
+/* ---------------------------------------------------------------- locked entry points */
+
+int
+nvx_nexus_flush(struct nvx_nexus *n)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	ctl_lock(n);
+	rc = nvx_nexus_flush_impl(n);
+	ctl_unlock(n);
+	return rc;
+}
+
+int
+nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	ctl_lock(n);
+	rc = nvx_nexus_tick_impl(n, now_ms);
+	ctl_unlock(n);
+	return rc;
+}
+
+int
+nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_rebuild_impl(n, pg, id, max_grains, left);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_rejoin_impl(n, pg, id);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_add_member_impl(n, pg, m);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_grow_impl(n, size_blocks);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_start(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rs)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_start_impl(n, in_sync, rs);
+	excl_end(n);
+	return rc;
 }

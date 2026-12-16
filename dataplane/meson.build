@@ -73,10 +73,14 @@ test_pool = executable('test_pool', '../tests/unit/test_pool.c',
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('pool', test_pool, timeout : 1200)
 
+# Argobots (user-level threads): the Nexus thread of replicated volumes, and the
+# concurrent model test. Static, from .tools/argobots (make argobots).
+abt = dependency('argobots', static : true)
+
 test_nexus = executable('test_nexus', '../tests/unit/test_nexus.c',
-  dependencies : [nexus_dep, cunit],
+  dependencies : [nexus_dep, cunit, abt],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
-test('nexus', test_nexus, timeout : 300)
+test('nexus', test_nexus, timeout : 600)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
@@ -113,9 +117,9 @@ nexus_remote_dep = declare_dependency(link_with : nexus_remote_lib,
 bdev_nvxvol_lib = static_library('nvx_bdev_nvxvol',
   'src/bdev_nvxvol/bdev_nvxvol.c', 'src/bdev_nvxvol/bdev_nvxvol_rpc.c', 'src/bdev_nvxvol/rvol.c',
   include_directories : nvx_inc,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt])
 bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.

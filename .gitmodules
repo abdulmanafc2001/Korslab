@@ -4,3 +4,7 @@
 [submodule "third_party/fio"]
 	path = third_party/fio
 	url = https://github.com/axboe/fio.git
+[submodule "third_party/argobots"]
+	path = third_party/argobots
+	url = https://github.com/pmodels/argobots.git
+	ignore = dirty

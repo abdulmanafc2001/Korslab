@@ -145,6 +145,15 @@ struct nvx_nexus_opts {
 	 * (each costs a FUA write on every member) for a larger re-sync after a Nexus crash.
 	 */
 	uint32_t intent_chunk_grains;
+	/*
+	 * Concurrency (optional): callers on one OS thread as cooperative user-level threads
+	 * (Argobots ULTs). A target's wait may then switch to another caller, which may enter
+	 * the Nexus too. yield() lets other callers run; self() names the current caller.
+	 * NULL: callers are serialized (one call at a time).
+	 */
+	void (*yield)(void *ctx);
+	void *(*self)(void *ctx);
+	void *sched_ctx;
 };
 
 /* A PG's committed in-sync set, as the control plane recorded it. */

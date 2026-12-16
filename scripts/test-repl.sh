@@ -266,12 +266,14 @@ for run in $PERF_RUNS; do
   IFS=: read -r target wl qd <<<"$run"
   log="perf-$target-$wl-q$qd.log"
   [[ $target == rvol ]] && rpc a nvx_rvol_info '{"name":"rvol1"}' >stats-before.json
+  cg0=$(cat /sys/fs/cgroup/cpu.stat 2>/dev/null || true)
   "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json "init-$target.json" -q "$qd" -o 4096 \
     -w "$wl" -t 5 >"$log" 2>&1 || { tail -20 "$log"; fail "bdevperf"; }
+  cg1=$(cat /sys/fs/cgroup/cpu.stat 2>/dev/null || true)
   [[ $target == rvol ]] && rpc a nvx_rvol_info '{"name":"rvol1"}' >stats-after.json
-  python3 - "$target" "$wl" "$qd" "$log" <<'PY'
+  python3 - "$target" "$wl" "$qd" "$log" "$cg0" "$cg1" <<'PY'
 import json, os, sys
-target, wl, qd, path = sys.argv[1:5]
+target, wl, qd, path, cg0, cg1 = sys.argv[1:7]
 for line in open(path, errors="replace"):
     t = line.strip()
     if t.startswith("Total") and ":" in t:
@@ -287,6 +289,15 @@ if target == "rvol" and os.path.exists("stats-after.json"):
     print("         per client I/O: " + ", ".join(f"{k} {d[k] / n:.3f}" for k in
           ("member_writes", "intent_persists", "intent_clears", "flushes") ) + f"  ({d['writes']} writes, {d['reads']} reads)")
     os.remove("stats-after.json")
+# A CPU-limited container (cgroup v2 cpu.max) is paused once it used its quota for the period
+c0 = dict(l.split() for l in cg0.splitlines() if len(l.split()) == 2)
+c1 = dict(l.split() for l in cg1.splitlines() if len(l.split()) == 2)
+if "nr_periods" in c0 and "nr_periods" in c1:
+    per = int(c1["nr_periods"]) - int(c0["nr_periods"]) or 1
+    thr = int(c1["nr_throttled"]) - int(c0["nr_throttled"])
+    tus = int(c1.get("throttled_usec", 0)) - int(c0.get("throttled_usec", 0))
+    cpu = (int(c1["usage_usec"]) - int(c0["usage_usec"])) / (per * 100000)
+    print(f"         cgroup: throttled in {thr}/{per} periods ({100 * thr / per:.0f}%), paused {tus / 1000:.0f} ms, {cpu:.2f} CPUs busy")
 PY
 done
 summary

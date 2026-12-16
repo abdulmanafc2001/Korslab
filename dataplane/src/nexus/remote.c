@@ -57,6 +57,24 @@ static __thread struct remote_list g_remotes;
 static __thread bool g_remotes_init;
 /* Controllers being detached in the background, polled by nvx_remote_poll_all(). */
 static __thread struct spdk_nvme_detach_ctx *g_detach;
+/* Optional cooperative yield while waiting (NULL: busy-poll). */
+static __thread void (*g_yield)(void *ctx);
+static __thread void *g_yield_ctx;
+
+void
+nvx_remote_set_yield(void (*yield)(void *ctx), void *ctx)
+{
+	g_yield = yield;
+	g_yield_ctx = ctx;
+}
+
+static void
+remote_yield(void)
+{
+	if (g_yield) {
+		g_yield(g_yield_ctx);
+	}
+}
 
 static struct remote_list *
 remotes(void)
@@ -222,6 +240,9 @@ connect_wait(struct nvx_remote *r, uint32_t ms)
 	while (rc == -EINPROGRESS && now_ms() < end) {
 		nvx_remote_poll_all();
 		rc = r->qp ? 0 : r->probe ? -EINPROGRESS : -ECONNREFUSED;
+		if (rc == -EINPROGRESS && now_ms() < end) {
+			remote_yield();
+		}
 	}
 	return rc == -EINPROGRESS ? -ETIMEDOUT : rc;
 }
@@ -274,6 +295,7 @@ nvx_remote_destroy(struct nvx_remote *r)
 	TAILQ_REMOVE(remotes(), r, link);
 	/* A probe cannot be cancelled: let it end (its own timeouts bound it), then drop it. */
 	while (r->probe && spdk_nvme_probe_poll_async(r->probe) == -EAGAIN) {
+		remote_yield();
 	}
 	if (r->attached) {
 		release_ctrlr(r->attached);
@@ -411,10 +433,35 @@ r_wait(void *ctx, uint64_t tag)
 			r->st.timeouts++;
 			fail_conn(r, "I/O timeout");
 		}
+		if (!s->done) {
+			remote_yield();
+		}
 	}
 	rc = s->rc;
 	s->used = false;
 	return rc;
+}
+
+/*
+ * A free command slot. With a yield set (concurrent ULTs) wait for one: -EBUSY would
+ * read as a member failure and eject a healthy remote. The connection may fail meanwhile.
+ */
+static int
+slot_wait(struct nvx_remote *r, uint64_t *tag, struct slot **out)
+{
+	for (;;) {
+		if (!r->qp) {
+			return -EIO;
+		}
+		if ((*out = slot_get(r, tag)) != NULL) {
+			return 0;
+		}
+		if (!g_yield) {
+			return -EBUSY;
+		}
+		nvx_remote_poll_all();
+		remote_yield();
+	}
 }
 
 static int
@@ -422,6 +469,7 @@ r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsign
 {
 	struct nvx_remote *r = ctx;
 	struct slot *s;
+	int rc;
 
 	if (!r->qp) {
 		return -EIO;
@@ -429,8 +477,8 @@ r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsign
 	if (lba + nblocks > r->blocks) {
 		return -EINVAL;
 	}
-	if (!(s = slot_get(r, tag))) {
-		return -EBUSY;
+	if ((rc = slot_wait(r, tag, &s))) {
+		return rc;
 	}
 	s->then_flush = (flags & NVX_NEXUS_FUA) != 0;
 	r->st.writes++;
@@ -442,12 +490,13 @@ r_start_flush(void *ctx, uint64_t *tag)
 {
 	struct nvx_remote *r = ctx;
 	struct slot *s;
+	int rc;
 
 	if (!r->qp) {
 		return -EIO;
 	}
-	if (!(s = slot_get(r, tag))) {
-		return -EBUSY;
+	if ((rc = slot_wait(r, tag, &s))) {
+		return rc;
 	}
 	r->st.flushes++;
 	return submit_rc(r, s, spdk_nvme_ns_cmd_flush(r->ns, r->qp, cmd_done, s));
@@ -467,8 +516,8 @@ r_read(void *ctx, uint64_t lba, uint32_t nblocks, void *buf)
 	if (lba + nblocks > r->blocks) {
 		return -EINVAL;
 	}
-	if (!(s = slot_get(r, &tag))) {
-		return -EBUSY;
+	if ((rc = slot_wait(r, &tag, &s))) {
+		return rc;
 	}
 	r->st.reads++;
 	if ((rc = submit_rc(r, s, spdk_nvme_ns_cmd_read(r->ns, r->qp, buf, lba, nblocks, cmd_done, s, 0)))) {
