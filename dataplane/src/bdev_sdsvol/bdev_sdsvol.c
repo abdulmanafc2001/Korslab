@@ -9,9 +9,10 @@
  *   - pool disks are files or kernel block devices accessed with pread/pwrite;
  *     the asynchronous SPDK bdev_nvme path replaces it later;
  *   - one worker thread serialises all I/O of the pool. It runs on every CPU of the
- *     process except the reactor cores (see leave_reactor_cores).
+ *     process except the reactor cores (see sv_leave_reactor_cores).
  */
 #include "sds/bdev_sdsvol.h"
+#include "bdev_sdsvol_internal.h"
 #include "sds/blkdev.h"
 #include "sds/nexus.h"
 #include "sds/pool.h"
@@ -31,32 +32,12 @@
 
 #define CKPT_INTERVAL_MS 5000 /* spec 3.5: checkpoint every 5 s */
 
-struct sv_work;
-typedef void (*sv_fn)(struct sv_work *w);
-
-/* Request for the worker. Lives in the bdev_io driver context for I/O. */
-struct sv_work {
-	sv_fn run;               /* on the worker */
-	sv_fn done;              /* back on `thread` */
-	struct spdk_thread *thread;
-	int rc;
-	void *arg;               /* bdev_io or jsonrpc request */
-	char name[SDS_VOL_NAME_MAX + 1];
-	uint64_t size_bytes, vol_id;
-	uint64_t src_id;         /* snapshot / clone / restore source */
-	char src_name[SDS_VOL_NAME_MAX + 1];
-	bool snap;
-	uint8_t tier;
-	bool thick;
-	uint16_t disk_id;
-	TAILQ_ENTRY(sv_work) link;
-};
-
 struct sv_vol {
 	struct spdk_bdev bdev;
 	uint64_t vol_id;
 	bool snap;                     /* read-only snapshot: writes are not supported */
 	bool thick;                    /* all extents were reserved at creation */
+	uint32_t shard_users;          /* replicated volumes using it as their local shard */
 	struct sds_nexus *nexus;       /* client-facing router for this volume */
 	TAILQ_ENTRY(sv_vol) link;
 };
@@ -186,8 +167,8 @@ periodic_checkpoint(uint64_t *last_ckpt)
  * except the reactors' cores; keep the inherited mask when no other CPU is left (a
  * one-core box).
  */
-static void
-leave_reactor_cores(void)
+void
+sv_leave_reactor_cores(void)
 {
 	cpu_set_t set;
 	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
@@ -219,7 +200,7 @@ worker(void *arg)
 
 	(void)arg;
 	pthread_setname_np(pthread_self(), "sds_pool");
-	leave_reactor_cores();
+	sv_leave_reactor_cores();
 	pthread_mutex_lock(&g.mu);
 	for (;;) {
 		while (TAILQ_EMPTY(&g.q) && !g.stop) {
@@ -242,7 +223,11 @@ worker(void *arg)
 		run_batch((void *)&batch);
 		while ((w = TAILQ_FIRST(&batch)) != NULL) {
 			TAILQ_REMOVE(&batch, w, link);
-			spdk_thread_send_msg(w->thread, done_msg, w);
+			if (w->thread) {
+				spdk_thread_send_msg(w->thread, done_msg, w);
+			} else {
+				w->done(w);     /* sv_call: the caller polls; w is not touched after */
+			}
 		}
 		/* Under constant load too: the timer bounds recovery work (journal, dirty grains). */
 		periodic_checkpoint(&last_ckpt);
@@ -263,6 +248,25 @@ submit(struct sv_work *w, sv_fn run, sv_fn done, void *arg)
 	TAILQ_INSERT_TAIL(&g.q, w, link);
 	pthread_cond_signal(&g.cv);
 	pthread_mutex_unlock(&g.mu);
+}
+
+void
+sv_call(struct sv_work *w, sv_fn run, sv_fn done, void *arg)
+{
+	w->run = run;
+	w->done = done;
+	w->arg = arg;
+	w->thread = NULL;
+	pthread_mutex_lock(&g.mu);
+	TAILQ_INSERT_TAIL(&g.q, w, link);
+	pthread_cond_signal(&g.cv);
+	pthread_mutex_unlock(&g.mu);
+}
+
+struct sds_pool *
+sv_pool(void)
+{
+	return g.pool;
 }
 
 /* ---------------------------------------------------------------- I/O */
@@ -1249,6 +1253,10 @@ bdev_sdsvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req)
 		send_err(req, -ENOENT);
 		return;
 	}
+	if (v->shard_users) {
+		send_err(req, -EBUSY);
+		return;
+	}
 	w = calloc(1, sizeof(*w));
 	if (!w) {
 		send_err(req, -ENOMEM);
@@ -1397,4 +1405,39 @@ bdev_sdsvol_nexus_info(const char *name, struct spdk_jsonrpc_request *req)
 	j = spdk_jsonrpc_begin_result(req);
 	write_nexus(j, v);
 	spdk_jsonrpc_end_result(req, j);
+}
+
+/* ---------------------------------------------------------------- shards of replicated volumes */
+int
+sv_shard_get(const char *name, uint64_t *vol_id, uint64_t *blocks)
+{
+	struct sv_vol *v;
+
+	if (!g.open) {
+		return -ENODEV;
+	}
+	v = vol_by_name(name);
+	if (!v) {
+		return -ENOENT;
+	}
+	if (v->snap) {
+		return -EROFS;
+	}
+	v->shard_users++;
+	*vol_id = v->vol_id;
+	*blocks = v->bdev.blockcnt;
+	return 0;
+}
+
+void
+sv_shard_put(uint64_t vol_id)
+{
+	struct sv_vol *v;
+
+	TAILQ_FOREACH(v, &g.vols, link) {
+		if (v->vol_id == vol_id && v->shard_users) {
+			v->shard_users--;
+			return;
+		}
+	}
 }

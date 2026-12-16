@@ -33,7 +33,7 @@
 #define BM_SEGS    (BM_GRAINS / SEG_GRAINS)       /* 4 */
 #define HDR_MAGIC  0x484d584eu                    /* "NXMH" */
 #define BLK_MAGIC  0x424d584eu                    /* "NXMB" */
-#define META_VERSION 1u
+#define META_VERSION 2u
 
 _Static_assert(BM_BASE + (SDS_NEXUS_MAX_PERSIST_BLOCKS / SDS_NEXUS_GRAIN_BLOCKS / BM_GRAINS) * NSLOT ==
 	       SDS_NEXUS_META_BLOCKS, "metadata range layout");
@@ -45,6 +45,7 @@ typedef struct __attribute__((packed)) {
 	uint8_t  used;
 	uint8_t  pad[7];
 	uint8_t  all_deg[SDS_NEXUS_MAX_PGS / 8]; /* PGs where every grain is degraded */
+	uint8_t  in_pg[SDS_NEXUS_MAX_PGS / 8];   /* PGs this id is a member of: elsewhere no bits */
 } meta_slot_t;
 
 typedef struct __attribute__((packed)) {
@@ -457,6 +458,30 @@ mark_out_members(struct sds_nexus *n, struct nx_pg *p, uint64_t lba, uint32_t nb
 	}
 }
 
+/*
+ * A member that stops receiving writes may have lost every write it acknowledged since
+ * its last flush (a crash loses its write cache). Those are exactly the grains whose
+ * intent bit is still set: a bit clears only after every member flushed its grain. So
+ * they all count as degraded for it, whether or not this Nexus wrote them since.
+ */
+static void
+mark_intent_degraded(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
+{
+	if (!n->persist || !n->iseg) {
+		return;
+	}
+	for (uint64_t s = 0; s < n->nseg; s++) {
+		if (!n->iseg[s] || seg_pg(n, s) != pg) {
+			continue;
+		}
+		for (uint32_t b = 0; b < SEG_GRAINS; b++) {
+			if (n->iseg[s][b >> 3] & (1u << (b & 7))) {
+				mark_degraded(n, mem, ((uint64_t)s * SEG_GRAINS + b) * SDS_NEXUS_GRAIN_BLOCKS, 1);
+			}
+		}
+	}
+}
+
 /* Turn "all degraded" into real bits over every grain of the PG. */
 static int
 expand_all(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
@@ -561,6 +586,76 @@ m_write(struct sds_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t
 	return t->write ? t->write(t->ctx, n->moff + lba, cnt, buf, flags) : -ENOTSUP;
 }
 
+/*
+ * Fan-out (spec 5.5: a write goes to every member in parallel). Asynchronous targets get
+ * their command first, then the synchronous ones run theirs while those are in flight,
+ * then every started command is waited for. f[i].rc gets each target's result.
+ */
+struct fan {
+	const struct sds_nexus_target *t;
+	uint64_t lba;          /* write: member block, count, data, flags */
+	uint32_t nb;
+	const void *buf;
+	unsigned flags;
+	uint64_t tag;
+	int rc;
+	bool started;
+};
+
+static bool
+fan_async(const struct sds_nexus_target *t, bool flush)
+{
+	return t->wait && (flush ? t->start_flush != NULL : t->start_write != NULL);
+}
+
+/* Each entry carries its own write (lba, nb, buf, flags); a flush ignores them. */
+static void
+fan_exec(struct fan *f, uint32_t c, bool flush)
+{
+	for (uint32_t i = 0; i < c; i++) {
+		const struct sds_nexus_target *t = f[i].t;
+
+		f[i].started = false;
+		f[i].rc = 0;
+		if (!fan_async(t, flush)) {
+			continue;
+		}
+		f[i].rc = flush ? t->start_flush(t->ctx, &f[i].tag) :
+			  t->start_write(t->ctx, f[i].lba, f[i].nb, f[i].buf, f[i].flags, &f[i].tag);
+		f[i].started = f[i].rc == 0;
+	}
+	for (uint32_t i = 0; i < c; i++) {
+		const struct sds_nexus_target *t = f[i].t;
+
+		if (fan_async(t, flush)) {
+			continue;
+		}
+		if (flush) {
+			f[i].rc = t->flush ? t->flush(t->ctx) : 0;
+		} else {
+			f[i].rc = t->write ? t->write(t->ctx, f[i].lba, f[i].nb, f[i].buf, f[i].flags) : -ENOTSUP;
+		}
+	}
+	for (uint32_t i = 0; i < c; i++) {
+		if (f[i].started) {
+			f[i].rc = f[i].t->wait(f[i].t->ctx, f[i].tag);
+		}
+	}
+}
+
+/* The same write (or a flush) on every target in f[0..c). */
+static void
+fan_run(struct fan *f, uint32_t c, bool flush, uint64_t lba, uint32_t nb, const void *buf, unsigned flags)
+{
+	for (uint32_t i = 0; i < c; i++) {
+		f[i].lba = lba;
+		f[i].nb = nb;
+		f[i].buf = buf;
+		f[i].flags = flags;
+	}
+	fan_exec(f, c, flush);
+}
+
 /* One entry per distinct member id (= one shard) over every PG. */
 struct dmem {
 	uint32_t ti;                        /* track index */
@@ -600,18 +695,22 @@ static uint32_t
 meta_put(struct sds_nexus *n, uint64_t mlba, const void *buf, unsigned flags, uint32_t skip)
 {
 	struct dmem d[SDS_NEXUS_MAX_TRACKED];
-	uint32_t c = dm_collect(n, d), failed = 0;
+	struct fan f[SDS_NEXUS_MAX_TRACKED];
+	uint32_t ti[SDS_NEXUS_MAX_TRACKED];
+	uint32_t c = dm_collect(n, d), nf = 0, failed = 0;
 
 	for (uint32_t i = 0; i < c; i++) {
-		int rc;
-
 		if (!d[i].nonout || (skip & (1u << d[i].ti))) {
 			continue;
 		}
-		rc = d[i].t->write ? d[i].t->write(d[i].t->ctx, mlba, 1, buf, flags) : -ENOTSUP;
-		n->st.meta_writes++;
-		if (rc) {
-			failed |= 1u << d[i].ti;
+		ti[nf] = d[i].ti;
+		f[nf++].t = d[i].t;
+	}
+	fan_run(f, nf, false, mlba, 1, buf, flags);
+	n->st.meta_writes += nf;
+	for (uint32_t i = 0; i < nf; i++) {
+		if (f[i].rc) {
+			failed |= 1u << ti[i];
 		}
 	}
 	return failed;
@@ -642,7 +741,11 @@ hdr_build(struct sds_nexus *n, meta_hdr_t *h)
 			for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
 				const struct nx_member *mem = &n->pgs[pg].mem[k];
 
-				if (mem->m.id == t->id && (mem->all_degraded || mem->exp_pending)) {
+				if (mem->m.id != t->id) {
+					continue;
+				}
+				h->slot[i].in_pg[pg >> 3] |= (uint8_t)(1u << (pg & 7));
+				if (mem->all_degraded || mem->exp_pending) {
 					h->slot[i].all_deg[pg >> 3] |= (uint8_t)(1u << (pg & 7));
 				}
 			}
@@ -815,6 +918,7 @@ commit_pg(struct sds_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 			p->mem[k].state = SDS_NEXUS_OUT;
 			p->mem[k].fresh = false;
 			n->st.ejections++;
+			mark_intent_degraded(n, pg, &p->mem[k]);
 		}
 		if (add & (1u << k)) {
 			p->mem[k].state = SDS_NEXUS_IN_SYNC;
@@ -838,11 +942,12 @@ in_sync_count(const struct nx_pg *p)
 }
 
 static void
-rebuild_failed(struct sds_nexus *n, struct nx_member *mem)
+rebuild_failed(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
 {
 	mem->state = SDS_NEXUS_OUT;
 	mem->fresh = false;
 	n->st.rebuild_failures++;
+	mark_intent_degraded(n, pg, mem);
 }
 
 /*
@@ -867,7 +972,7 @@ settle(struct sds_nexus *n)
 				if (p->mem[k].state == SDS_NEXUS_IN_SYNC) {
 					drop |= 1u << k;
 				} else if (p->mem[k].state == SDS_NEXUS_REBUILDING) {
-					rebuild_failed(n, &p->mem[k]);
+					rebuild_failed(n, pg, &p->mem[k]);
 				}
 			}
 			if (drop) {
@@ -1218,7 +1323,8 @@ static bool
 same_target(const struct sds_nexus_target *a, const struct sds_nexus_target *b)
 {
 	return a->ctx == b->ctx && a->read == b->read && a->write == b->write &&
-	       a->prepare_write == b->prepare_write && a->flush == b->flush;
+	       a->prepare_write == b->prepare_write && a->flush == b->flush &&
+	       a->start_write == b->start_write && a->start_flush == b->start_flush && a->wait == b->wait;
 }
 
 /* Common entry checks of the I/O calls. */
@@ -1338,43 +1444,40 @@ sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 }
 
 /*
- * Write one chunk to every in-sync and rebuilding member (spec 5.5). Failed in-sync
- * members are ejected by a commit before this returns success; when all in-sync
- * members fail, the write fails and the set is unchanged. Persist mode: the grains'
- * intent bits are durable on every member before the data goes out.
+ * Results of one chunk's fan-out (f[0..c), member indexes kk): request errors end it;
+ * failed in-sync members are ejected by a commit before the write may be acknowledged
+ * (when every in-sync member failed, the write fails and the set is unchanged); failed
+ * rebuilding members go OUT; OUT members get the chunk's grains in their degraded bitmap.
+ * In a batch, a member may already be OUT through an earlier chunk: nothing more to do.
  */
 static int
-write_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags)
+chunk_done(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f, const uint32_t *kk,
+	   uint32_t c)
 {
 	struct nx_pg *p = &n->pgs[pg];
 	uint32_t failed = 0, ok = 0;
 	int err = 0;
 	int rc;
 
-	if (n->persist) {
-		if ((rc = intent_mark(n, lba, cnt)) || (rc = intent_sync(n))) {
-			return rc;
+	for (uint32_t i = 0; i < c; i++) {
+		if (f[i].rc && !member_fault(f[i].rc)) {
+			return f[i].rc;
 		}
 	}
-	for (uint32_t k = 0; k < p->count; k++) {
+	for (uint32_t i = 0; i < c; i++) {
+		uint32_t k = kk[i];
 		struct nx_member *mem = &p->mem[k];
 
-		if (mem->state == SDS_NEXUS_OUT) {
-			continue;
-		}
-		rc = m_write(n, mem, lba, cnt, buf, flags);
+		rc = f[i].rc;
 		if (rc == 0) {
 			ok += mem->state == SDS_NEXUS_IN_SYNC;
 			continue;
 		}
-		if (!member_fault(rc)) {
-			return rc;
-		}
 		if (mem->state == SDS_NEXUS_IN_SYNC) {
 			failed |= 1u << k;
 			err = err ? err : rc;
-		} else {
-			rebuild_failed(n, mem);
+		} else if (mem->state == SDS_NEXUS_REBUILDING) {
+			rebuild_failed(n, pg, mem);
 		}
 	}
 	if (failed) {
@@ -1387,6 +1490,238 @@ write_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const 
 	}
 	mark_out_members(n, p, lba, cnt);
 	return settle(n);
+}
+
+/* Members of the PG that receive writes, as fan entries for one chunk. */
+static uint32_t
+chunk_fan(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags,
+	  struct fan *f, uint32_t *kk)
+{
+	struct nx_pg *p = &n->pgs[pg];
+	uint32_t c = 0;
+
+	for (uint32_t k = 0; k < p->count; k++) {
+		if (p->mem[k].state != SDS_NEXUS_OUT) {
+			kk[c] = k;
+			f[c] = (struct fan){ .t = &p->mem[k].m.target, .lba = n->moff + lba, .nb = cnt, .buf = buf,
+					     .flags = flags };
+			c++;
+		}
+	}
+	return c;
+}
+
+/*
+ * Write one chunk to every in-sync and rebuilding member (spec 5.5). Persist mode: the
+ * grains' intent bits are durable on every member before the data goes out.
+ */
+static int
+write_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags)
+{
+	struct fan f[SDS_NEXUS_MAX_MEMBERS];
+	uint32_t kk[SDS_NEXUS_MAX_MEMBERS], c;
+	int rc;
+
+	if (n->persist) {
+		if ((rc = intent_mark(n, lba, cnt)) || (rc = intent_sync(n))) {
+			return rc;
+		}
+	}
+	c = chunk_fan(n, pg, lba, cnt, buf, flags, f, kk);
+	fan_exec(f, c, false);
+	n->st.member_writes += c;
+	return chunk_done(n, pg, lba, cnt, f, kk, c);
+}
+
+/* Shared argument checks of sds_nexus_write and the batch; 1: nothing to write. */
+static int
+write_check(const struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf)
+{
+	if (!buf && nblocks) {
+		return -EINVAL;
+	}
+	if (nblocks == 0) {
+		return 1;
+	}
+	if (!in_range(n, lba, nblocks)) {
+		return -EINVAL;
+	}
+	return n->read_only ? -EROFS : 0;
+}
+
+static bool
+overlaps(const struct sds_nexus_wreq *a, const struct sds_nexus_wreq *b)
+{
+	return a->lba < b->lba + b->nblocks && b->lba < a->lba + a->nblocks;
+}
+
+struct wchunk {
+	uint32_t r;            /* request index */
+	uint32_t pg;
+	uint64_t lba;
+	uint32_t cnt;
+	uint32_t f0, nf;       /* its fan entries */
+};
+
+/* One wave: requests idx[0..m) of w, pairwise disjoint, all valid. */
+static void
+write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, uint32_t m)
+{
+	uint32_t nch = 0, nfan = 0;
+	struct wchunk *ch;
+	struct fan *f;
+	uint32_t *kk;
+	int rc;
+
+	for (uint32_t i = 0; i < m; i++) {
+		const struct sds_nexus_wreq *q = &w[idx[i]];
+
+		nch += (uint32_t)((q->lba + q->nblocks - 1) / SDS_NEXUS_SEGMENT_BLOCKS - q->lba / SDS_NEXUS_SEGMENT_BLOCKS) + 1;
+	}
+	ch = malloc(nch * sizeof(*ch));
+	f = malloc((size_t)nch * SDS_NEXUS_MAX_MEMBERS * sizeof(*f));
+	kk = malloc((size_t)nch * SDS_NEXUS_MAX_MEMBERS * sizeof(*kk));
+	if (!ch || !f || !kk) {
+		for (uint32_t i = 0; i < m; i++) {
+			w[idx[i]].rc = -ENOMEM;
+		}
+		goto out;
+	}
+	nch = 0;
+	for (uint32_t i = 0; i < m; i++) {
+		struct sds_nexus_wreq *q = &w[idx[i]];
+		uint64_t pos = q->lba;
+		uint32_t left = q->nblocks;
+
+		n->st.writes++;
+		n->st.bytes_written += (uint64_t)q->nblocks * SDS_BLOCK_SIZE;
+		if (spans_segments(q->lba, q->nblocks)) {
+			n->st.split_ios++;
+		}
+		while (left) {
+			uint64_t off = pos % SDS_NEXUS_SEGMENT_BLOCKS;
+			uint32_t cnt = (uint32_t)(SDS_NEXUS_SEGMENT_BLOCKS - off);
+
+			if (cnt > left) {
+				cnt = left;
+			}
+			ch[nch++] = (struct wchunk){ .r = idx[i], .pg = route(n, pos), .lba = pos, .cnt = cnt };
+			if (n->persist && (rc = intent_mark(n, pos, cnt)) && !q->rc) {
+				q->rc = rc;
+			}
+			pos += cnt;
+			left -= cnt;
+		}
+	}
+	/* One durable intent update for the whole wave. */
+	if (n->persist && (rc = intent_sync(n))) {
+		for (uint32_t i = 0; i < m; i++) {
+			w[idx[i]].rc = w[idx[i]].rc ? w[idx[i]].rc : rc;
+		}
+		goto out;
+	}
+	for (uint32_t j = 0; j < nch; j++) {
+		struct wchunk *c = &ch[j];
+		const struct sds_nexus_wreq *q = &w[c->r];
+
+		c->f0 = nfan;
+		c->nf = 0;
+		if (q->rc) {
+			continue;
+		}
+		if (n->pgs[c->pg].count == 0) {
+			w[c->r].rc = -ENODEV;
+			continue;
+		}
+		c->nf = chunk_fan(n, c->pg, c->lba, c->cnt,
+				  (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * SDS_BLOCK_SIZE, q->flags, f + nfan,
+				  kk + nfan);
+		nfan += c->nf;
+	}
+	/* Every write to every member is in flight before any is waited for. */
+	fan_exec(f, nfan, false);
+	n->st.member_writes += nfan;
+	for (uint32_t j = 0; j < nch; j++) {
+		struct wchunk *c = &ch[j];
+
+		if (!c->nf) {
+			continue;
+		}
+		if ((rc = io_check(n))) {
+			w[c->r].rc = w[c->r].rc ? w[c->r].rc : rc;
+			continue;
+		}
+		rc = chunk_done(n, c->pg, c->lba, c->cnt, f + c->f0, kk + c->f0, c->nf);
+		if (rc) {
+			w[c->r].rc = w[c->r].rc ? w[c->r].rc : rc;
+		} else {
+			n->st.child_ios++;
+		}
+	}
+out:
+	free(ch);
+	free(f);
+	free(kk);
+}
+
+int
+sds_nexus_write_batch(struct sds_nexus *n, struct sds_nexus_wreq *w, uint32_t count)
+{
+	uint32_t *idx;
+	uint32_t i = 0;
+	int rc;
+
+	if (!n || (!w && count)) {
+		return -EINVAL;
+	}
+	if ((rc = io_check(n))) {
+		return rc;
+	}
+	if (!count) {
+		return 0;
+	}
+	if (!(idx = malloc(count * sizeof(*idx)))) {
+		return -ENOMEM;
+	}
+	for (uint32_t k = 0; k < count; k++) {
+		int c = write_check(n, w[k].lba, w[k].nblocks, w[k].buf);
+
+		w[k].rc = c < 0 ? c : 0;
+	}
+	/* Waves of disjoint writes, in order: a write overlapping an earlier one waits for it. */
+	while (i < count) {
+		uint32_t m = 0;
+
+		for (; i < count; i++) {
+			bool clash = false;
+
+			if (w[i].rc || w[i].nblocks == 0) {
+				continue;
+			}
+			for (uint32_t k = 0; k < m && !clash; k++) {
+				clash = overlaps(&w[idx[k]], &w[i]);
+			}
+			if (clash) {
+				break;
+			}
+			idx[m++] = i;
+		}
+		if (m == 0) {
+			continue;
+		}
+		if ((rc = io_check(n))) {
+			for (uint32_t k = 0; k < m; k++) {
+				w[idx[k]].rc = rc;
+			}
+			for (; i < count; i++) {
+				w[i].rc = w[i].rc ? w[i].rc : rc;
+			}
+			break;
+		}
+		write_wave(n, w, idx, m);
+	}
+	free(idx);
+	return 0;
 }
 
 int
@@ -1515,7 +1850,30 @@ do_flush(struct sds_nexus *n)
 	size_t nseen = 0;
 	int ret = 0;
 
+	static __thread struct fan f[MAXT];
+
 	n->st.flushes++;
+	/* Every distinct target once, all in parallel. */
+	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
+		for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
+			const struct sds_nexus_target *t = &n->pgs[pg].mem[k].m.target;
+			size_t i;
+
+			if (n->pgs[pg].mem[k].state == SDS_NEXUS_OUT) {
+				continue;
+			}
+			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
+			}
+			if (i == nseen) {
+				seen[nseen] = t;
+				f[nseen++].t = t;
+			}
+		}
+	}
+	fan_run(f, (uint32_t)nseen, true, 0, 0, NULL, 0);
+	for (size_t i = 0; i < nseen; i++) {
+		seen_rc[i] = f[i].rc;
+	}
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
 		struct nx_pg *p = &n->pgs[pg];
 		uint32_t failed = 0, ok = 0;
@@ -1532,11 +1890,6 @@ do_flush(struct sds_nexus *n)
 			}
 			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
 			}
-			if (i == nseen) {
-				seen[nseen] = t;
-				seen_rc[nseen] = t->flush ? t->flush(t->ctx) : 0;
-				nseen++;
-			}
 			rc = seen_rc[i];
 			if (rc == 0) {
 				ok += mem->state == SDS_NEXUS_IN_SYNC;
@@ -1550,7 +1903,7 @@ do_flush(struct sds_nexus *n)
 				failed |= 1u << k;
 				err = err ? err : rc;
 			} else {
-				rebuild_failed(n, mem);
+				rebuild_failed(n, pg, mem);
 				mem->all_degraded = true;
 			}
 		}
@@ -1654,7 +2007,8 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 	struct nx_member *mem = find_member(n, pg, id, &k);
 	struct nx_track *t;
 	uint8_t *buf = NULL;
-	uint32_t budget = max_grains;
+	uint64_t *done = NULL;
+	uint32_t budget = max_grains, ndone = 0;
 	uint64_t tg;
 	int rc = 0;
 
@@ -1678,21 +2032,23 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 	if (mem->all_degraded && (rc = expand_all(n, pg, mem))) {
 		goto out;
 	}
-	if (mem->degraded && !(buf = malloc((size_t)SDS_NEXUS_GRAIN_BLOCKS * SDS_BLOCK_SIZE))) {
+	if (mem->degraded && (!(buf = malloc((size_t)SDS_NEXUS_GRAIN_BLOCKS * SDS_BLOCK_SIZE)) ||
+			      !(done = malloc((size_t)(budget < mem->degraded ? budget : mem->degraded) *
+					      sizeof(*done))))) {
 		rc = -ENOMEM;
 		goto out;
 	}
-	for (uint64_t s = 0; s < n->nseg && budget && mem->degraded; s++) {
+	/* Copy up to `budget` grains; their bits stay set until the member flushed them. */
+	for (uint64_t s = 0; s < n->nseg && ndone < budget && mem->degraded; s++) {
 		if (!t->seg[s] || seg_pg(n, s) != pg) {
 			continue;
 		}
-		for (uint32_t b = 0; b < SEG_GRAINS && budget; b++) {
-			uint8_t m = (uint8_t)(1u << (b & 7));
+		for (uint32_t b = 0; b < SEG_GRAINS && ndone < budget; b++) {
 			uint64_t g = (uint64_t)s * SEG_GRAINS + b;
 			uint64_t lba = g * SDS_NEXUS_GRAIN_BLOCKS;
 			uint32_t cnt = SDS_NEXUS_GRAIN_BLOCKS;
 
-			if (!(t->seg[s][b >> 3] & m)) {
+			if (!(t->seg[s][b >> 3] & (1u << (b & 7)))) {
 				continue;
 			}
 			if (g < tg) {
@@ -1705,16 +2061,29 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 				if (mem->fresh && all_zero(buf, (size_t)cnt * SDS_BLOCK_SIZE)) {
 					n->st.rebuild_zero_skips++;
 				} else if ((rc = m_write(n, mem, lba, cnt, buf, 0))) {
-					rebuild_failed(n, mem);
+					rebuild_failed(n, pg, mem);
 					goto out;
 				}
 			}
-			t->seg[s][b >> 3] &= (uint8_t)~m;
-			seg_dirty(n, track_slot(n, t), s);
-			mem->degraded--;
-			n->st.rebuild_grains++;
-			budget--;
+			done[ndone++] = g;
 		}
+	}
+	/* A crash of the member before this flush loses the copies: only now do they count. */
+	if (ndone && mem->m.target.flush && (rc = mem->m.target.flush(mem->m.target.ctx))) {
+		rebuild_failed(n, pg, mem);
+		goto out;
+	}
+	for (uint32_t i = 0; i < ndone; i++) {
+		uint64_t s = done[i] / SEG_GRAINS;
+		uint32_t b = (uint32_t)(done[i] % SEG_GRAINS);
+
+		if (!t->seg[s] || !(t->seg[s][b >> 3] & (1u << (b & 7)))) {
+			continue;
+		}
+		t->seg[s][b >> 3] &= (uint8_t)~(1u << (b & 7));
+		seg_dirty(n, track_slot(n, t), s);
+		mem->degraded--;
+		n->st.rebuild_grains++;
 		if (seg_empty(t->seg[s])) {
 			track_free_seg(n, t, s);
 		}
@@ -1723,7 +2092,7 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 		/* Copied data (and the bitmaps) must be durable on the member before it serves reads. */
 		if ((rc = meta_copy_to(n, mem)) ||
 		    (mem->m.target.flush && (rc = mem->m.target.flush(mem->m.target.ctx)))) {
-			rebuild_failed(n, mem);
+			rebuild_failed(n, pg, mem);
 			mem->all_degraded = true;
 			goto out;
 		}
@@ -1737,6 +2106,7 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 	}
 out:
 	free(buf);
+	free(done);
 	if (left) {
 		*left = mem->state == SDS_NEXUS_IN_SYNC ? 0 : mem->degraded + (mem->all_degraded ? 1 : 0);
 	}
@@ -2028,13 +2398,22 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 			if (ti < 0 || !recorded[ti]) {
 				all = true;
 			} else if (h->pg_count == n->pg_count) {
-				all = h->slot[ti].all_deg[pg >> 3] & (1u << (pg & 7));
+				/*
+				 * Not a member of this PG when the header was written (an add that
+				 * the crash cut short): its bitmap says nothing about the PG.
+				 */
+				all = (h->slot[ti].all_deg[pg >> 3] & (1u << (pg & 7))) ||
+				      !(h->slot[ti].in_pg[pg >> 3] & (1u << (pg & 7)));
 			} else {
 				/* PG numbering changed since (grow): any PG in "all" counts for all. */
+				bool member = false;
+
 				all = false;
 				for (uint32_t q = 0; q < SDS_NEXUS_MAX_PGS / 8; q++) {
 					all |= h->slot[ti].all_deg[q] != 0;
+					member |= h->slot[ti].in_pg[q] != 0;
 				}
+				all |= !member;
 			}
 			mem->all_degraded = all;
 		}

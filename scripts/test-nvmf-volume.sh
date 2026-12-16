@@ -49,9 +49,14 @@ done
 
 TGT_PID=""
 HOST_PID=""
+STARTED=()
 cleanup() {
   [[ -n "$HOST_PID" ]] && kill -9 "$HOST_PID" 2>/dev/null || true
   [[ -n "$TGT_PID" ]] && kill -9 "$TGT_PID" 2>/dev/null || true
+  wait 2>/dev/null
+  # SPDK leaves a trace file in /dev/shm per process; a killed one never removes its own
+  for p in "${STARTED[@]}"; do rm -f -- /dev/shm/*_trace.pid"$p"; done
+  true
 }
 trap cleanup EXIT
 
@@ -59,7 +64,7 @@ step() { printf '\n== %s\n' "$*"; }
 
 start_target() {
   "$BUILD/sds_dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
-  TGT_PID=$!
+  TGT_PID=$!; STARTED+=("$!")
   for _ in $(seq 100); do
     [[ -S "$SOCK" ]] && "${RPC[@]}" spdk_get_version >/dev/null 2>&1 && return 0
     kill -0 "$TGT_PID" 2>/dev/null || { tail -20 "$WORK/target.log"; echo "target died"; exit 1; }
@@ -351,7 +356,7 @@ host_mb() {
 }
 "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m 0x2 -r "$WORK/host.sock" -z --json initiator.json \
   -q 1 -o 4096 -w read -t 1 >host.log 2>&1 &
-HOST_PID=$!
+HOST_PID=$!; STARTED+=("$!")
 for _ in $(seq 100); do host_mb >/dev/null 2>&1 && break; sleep 0.1; done
 [[ "$(host_mb)" == 1024 ]] || { tail -20 host.log; echo "host does not see vol1 as 1024 MiB"; exit 1; }
 if "${RPC[@]}" sds_vol_grow '{"name":"vol1","size_mb":512}' >/dev/null 2>&1; then

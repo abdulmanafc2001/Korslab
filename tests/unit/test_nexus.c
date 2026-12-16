@@ -530,8 +530,30 @@ struct rep {
 	bool torn;            /* a failing write first applies its first half */
 	bool fail_meta;       /* writes to the hidden metadata range fail */
 	int fail_flush;
+	bool async;           /* also offers start_write/start_flush/wait (a remote member) */
 	uint64_t reads, writes;
+	/* Write cache: grains written since the last flush, and their last durable content. */
+	uint8_t **dur;        /* NULL entry: durable content is zeroes */
+	bool *vd;             /* grain has unflushed changes */
+	uint64_t *vlist;
+	uint64_t nv, vcap;
+	bool lost;            /* lost power; the Nexus has not noticed yet */
+	uint64_t *lostb;      /* client blocks whose unflushed writes were lost */
+	uint64_t nlost, lostcap;
 };
+
+/* A started, not yet waited-for command of an async member. */
+struct pend {
+	struct rep *r;
+	uint64_t lba;
+	uint32_t n;
+	const void *buf;
+	uint64_t sum;         /* buffer checksum at start: the buffer must not change */
+	unsigned flags;
+	bool flush;
+	bool live;
+};
+#define MAXPEND 64
 
 static struct {
 	struct sds_nexus *n;  /* for the read-side invariant */
@@ -544,6 +566,14 @@ static struct {
 	uint64_t moff;        /* persist mode: member block of client block 0 */
 	int crash_in;         /* >0: the Nexus dies during that many-th member write */
 	bool frozen;          /* the Nexus died: its member I/O and commits have no effect */
+	struct pend pend[MAXPEND];
+	int outstanding;      /* started, not yet waited for */
+	int max_outstanding;
+	int out_at_sync;      /* most async commands in flight while a sync member wrote */
+	bool in_wait;
+	int bad_waits;        /* wait on an unknown or finished tag */
+	int buf_changed;      /* a write buffer changed between start and wait */
+	int start_fails;
 } R;
 
 static int
@@ -572,7 +602,9 @@ rep_init(struct rep *r, uint32_t id, uint64_t blocks)
 	r->id = id;
 	r->blocks = blocks;
 	r->grain = calloc(blocks / GB + 1, sizeof(*r->grain));
-	CU_ASSERT_PTR_NOT_NULL_FATAL(r->grain);
+	r->dur = calloc(blocks / GB + 1, sizeof(*r->dur));
+	r->vd = calloc(blocks / GB + 1, sizeof(*r->vd));
+	CU_ASSERT_PTR_NOT_NULL_FATAL(r->grain && r->dur && r->vd);
 }
 
 static void
@@ -580,8 +612,78 @@ rep_fini(struct rep *r)
 {
 	for (uint64_t g = 0; g <= r->blocks / GB; g++) {
 		free(r->grain[g]);
+		free(r->dur[g]);
 	}
 	free(r->grain);
+	free(r->dur);
+	free(r->vd);
+	free(r->vlist);
+	free(r->lostb);
+}
+
+/* The grain's current content becomes durable. */
+static void
+rep_persist_grain(struct rep *r, uint64_t g)
+{
+	if (!r->grain[g]) {
+		free(r->dur[g]);
+		r->dur[g] = NULL;
+	} else {
+		if (!r->dur[g]) {
+			r->dur[g] = malloc((size_t)GB * BS);
+			CU_ASSERT_PTR_NOT_NULL_FATAL(r->dur[g]);
+		}
+		memcpy(r->dur[g], r->grain[g], (size_t)GB * BS);
+	}
+	r->vd[g] = false;
+}
+
+/* FLUSH: everything written so far is durable. */
+static void
+rep_persist_all(struct rep *r)
+{
+	for (uint64_t i = 0; i < r->nv; i++) {
+		if (r->vd[r->vlist[i]]) {
+			rep_persist_grain(r, r->vlist[i]);
+		}
+	}
+	r->nv = 0;
+}
+
+/* Power loss: every unflushed grain goes back to its durable content. */
+static void
+rep_power_loss(struct rep *r)
+{
+	for (uint64_t i = 0; i < r->nv; i++) {
+		uint64_t g = r->vlist[i];
+
+		if (!r->vd[g]) {
+			continue;
+		}
+		if (!r->dur[g]) {
+			free(r->grain[g]);
+			r->grain[g] = NULL;
+		} else {
+			memcpy(r->grain[g], r->dur[g], (size_t)GB * BS);
+		}
+		r->vd[g] = false;
+		for (uint64_t b = 0; b < GB; b++) {
+			uint64_t lba = g * GB + b;
+
+			if (lba < R.moff || lba - R.moff >= r->blocks - R.moff) {
+				continue;
+			}
+			if (r->nlost == r->lostcap) {
+				r->lostcap = r->lostcap ? 2 * r->lostcap : 1024;
+				r->lostb = realloc(r->lostb, r->lostcap * sizeof(*r->lostb));
+				CU_ASSERT_PTR_NOT_NULL_FATAL(r->lostb);
+			}
+			r->lostb[r->nlost++] = lba - R.moff;
+		}
+	}
+	r->nv = 0;
+	r->lost = true;
+	r->broken = true;
 }
 
 static uint8_t *
@@ -598,11 +700,27 @@ rep_block(struct rep *r, uint64_t lba, bool alloc)
 static void
 rep_put(struct rep *r, uint64_t lba, uint32_t n, const uint8_t *buf)
 {
-	for (uint32_t i = 0; i < n; i++) {
-		uint8_t *b = rep_block(r, lba + i, true);
+	static const uint8_t zero[BS];
 
-		CU_ASSERT_PTR_NOT_NULL_FATAL(b);
-		memcpy(b, buf + (size_t)i * BS, BS);
+	for (uint32_t i = 0; i < n; i++) {
+		const uint8_t *src = buf + (size_t)i * BS;
+		/* Zeroes into an unallocated grain change nothing (keeps rebuilt replicas sparse). */
+		uint8_t *b = rep_block(r, lba + i, memcmp(src, zero, BS) != 0);
+		uint64_t g = (lba + i) / GB;
+
+		if (!b) {
+			continue;
+		}
+		memcpy(b, src, BS);
+		if (!r->vd[g]) {
+			r->vd[g] = true;
+			if (r->nv == r->vcap) {
+				r->vcap = r->vcap ? 2 * r->vcap : 1024;
+				r->vlist = realloc(r->vlist, r->vcap * sizeof(*r->vlist));
+				CU_ASSERT_PTR_NOT_NULL_FATAL(r->vlist);
+			}
+			r->vlist[r->nv++] = g;
+		}
 	}
 }
 
@@ -667,8 +785,10 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 {
 	struct rep *r = ctx;
 
-	(void)flags;
 	r->writes++;
+	if (!R.in_wait && R.outstanding > R.out_at_sync) {
+		R.out_at_sync = R.outstanding;
+	}
 	if (R.frozen) {
 		return 0;
 	}
@@ -693,6 +813,11 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 		return -EIO;
 	}
 	rep_put(r, lba, n, buf);
+	if (flags & SDS_NEXUS_FUA) {
+		for (uint64_t g = lba / GB; g <= (lba + n - 1) / GB; g++) {
+			rep_persist_grain(r, g);
+		}
+	}
 	return 0;
 }
 
@@ -704,17 +829,106 @@ rep_flush(void *ctx)
 	if (R.frozen) {
 		return 0;
 	}
-	return r->broken ? -EIO : r->fail_flush;
+	if (r->broken || r->fail_flush) {
+		return r->broken ? -EIO : r->fail_flush;
+	}
+	rep_persist_all(r);
+	return 0;
+}
+
+static uint64_t
+buf_sum(const void *buf, size_t len)
+{
+	const uint8_t *b = buf;
+	uint64_t h = 1469598103934665603ull;
+
+	for (size_t i = 0; i < len; i++) {
+		h = (h ^ b[i]) * 1099511628211ull;
+	}
+	return h;
+}
+
+static int
+rep_start(struct rep *r, bool flush, uint64_t lba, uint32_t n, const void *buf, unsigned flags, uint64_t *tag)
+{
+	uint32_t i;
+
+	if (r->broken && r->async && !flush && (lba ^ n) % 7 == 0) {
+		/* A dead connection can refuse the command outright. */
+		R.start_fails++;
+		return -EIO;
+	}
+	for (i = 0; i < MAXPEND && R.pend[i].live; i++) {
+	}
+	CU_ASSERT_FATAL(i < MAXPEND);
+	R.pend[i] = (struct pend){ .r = r, .lba = lba, .n = n, .buf = buf, .flags = flags, .flush = flush,
+				   .live = true, .sum = flush ? 0 : buf_sum(buf, (size_t)n * BS) };
+	*tag = 1000 + i;
+	if (++R.outstanding > R.max_outstanding) {
+		R.max_outstanding = R.outstanding;
+	}
+	return 0;
+}
+
+static int
+rep_start_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags, uint64_t *tag)
+{
+	return rep_start(ctx, false, lba, n, buf, flags, tag);
+}
+
+static int
+rep_start_flush(void *ctx, uint64_t *tag)
+{
+	return rep_start(ctx, true, 0, 0, NULL, 0, tag);
+}
+
+/* The command takes effect when the Nexus waits for it (in flight until then). */
+static int
+rep_wait(void *ctx, uint64_t tag)
+{
+	struct pend *p;
+	int rc;
+
+	if (tag < 1000 || tag >= 1000 + MAXPEND || !R.pend[tag - 1000].live || R.pend[tag - 1000].r != ctx) {
+		R.bad_waits++;
+		return -EIO;
+	}
+	p = &R.pend[tag - 1000];
+	if (!p->flush && buf_sum(p->buf, (size_t)p->n * BS) != p->sum) {
+		R.buf_changed++;
+	}
+	R.in_wait = true;
+	rc = p->flush ? rep_flush(p->r) : rep_write(p->r, p->lba, p->n, p->buf, p->flags);
+	R.in_wait = false;
+	p->live = false;
+	R.outstanding--;
+	return rc;
 }
 
 static struct sds_nexus_member
 rep_member(struct rep *r, bool local)
 {
-	return (struct sds_nexus_member){
+	struct sds_nexus_member m = {
 		.id = r->id,
 		.local = local,
 		.target = { .ctx = r, .read = rep_read, .write = rep_write, .flush = rep_flush },
 	};
+
+	if (r->async) {
+		m.target.start_write = rep_start_write;
+		m.target.start_flush = rep_start_flush;
+		m.target.wait = rep_wait;
+	}
+	return m;
+}
+
+/* After every Nexus call: nothing left in flight, no misuse of the async interface. */
+static void
+async_check(void)
+{
+	CU_ASSERT_EQUAL(R.outstanding, 0);
+	CU_ASSERT_EQUAL(R.bad_waits, 0);
+	CU_ASSERT_EQUAL(R.buf_changed, 0);
 }
 
 /* Block content: lba and a version, so any block can be checked without a copy. */
@@ -766,6 +980,192 @@ rep_equal(struct rep *a, struct rep *b, uint64_t lba, uint32_t n)
 		}
 	}
 	return true;
+}
+
+/*
+ * Remote (async) members get their write before the local one runs, so all copies are in
+ * flight together; the buffer stays untouched until every one completed; a remote that
+ * fails (at start or at completion) is ejected like a local one.
+ */
+static struct sds_nexus *pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
+				const struct sds_nexus_pg_in_sync *in_sync, struct sds_nexus_recovery *rec,
+				int *start_rc);
+
+static void
+test_repl_async_fanout(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_stats st;
+	uint8_t buf[16 * BS];
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&r[i], 10 + i, blocks);
+	}
+	r[1].async = r[2].async = true;
+	n = repl_nexus(blocks, 1, r, 3);
+	for (uint32_t i = 0; i < 16; i++) {
+		fill_block(buf + i * BS, 64 + i, 1);
+	}
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 64, 16, buf, 0), 0);
+	CU_ASSERT_EQUAL(R.out_at_sync, 2);       /* both remotes in flight during the local write */
+	CU_ASSERT_EQUAL(R.max_outstanding, 2);
+	async_check();
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 0, 200) && rep_equal(&r[0], &r[2], 0, 200));
+	CU_ASSERT_EQUAL(r[1].writes, 1);
+	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	async_check();
+
+	/* A remote fails at completion: ejected before the ack. */
+	r[2].broken = true;
+	fill_block(buf, 64, 2);
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 64, 1, buf, 0), 0);
+	async_check();
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 64, 1));
+	/* A remote refuses the command at start (lba ^ n divisible by 7): ejected too. */
+	r[1].broken = true;
+	fill_block(buf, 6, 2);
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 6, 1, buf, 0), 0);      /* 6 ^ 1 = 7 */
+	async_check();
+	CU_ASSERT_EQUAL(R.start_fails, 1);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 10), SDS_NEXUS_IN_SYNC);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.ejections, 2);
+	sds_nexus_destroy(n);
+
+	/* Persist mode: intent bits and headers fan out the same way. */
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+		rep_init(&r[i], 10 + i, SDS_NEXUS_META_BLOCKS + blocks);
+	}
+	r[1].async = r[2].async = true;
+	memset(&R, 0, sizeof(R));
+	n = pnexus(blocks, 1, r, 3, NULL, NULL, NULL);
+	CU_ASSERT_EQUAL(R.out_at_sync, 2);       /* the new-volume header */
+	R.out_at_sync = 0;
+	fill_block(buf, 5, 1);
+	CU_ASSERT_EQUAL(sds_nexus_write(n, 5, 1, buf, SDS_NEXUS_FUA), 0);
+	CU_ASSERT_EQUAL(R.out_at_sync, 2);
+	async_check();
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_persists, 1);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], SDS_NEXUS_META_BLOCKS + 5, 1));
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, 1100));     /* headers and intent blocks */
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 10000), 0);
+	async_check();
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* Check every member holds version ver of [lba, lba+cnt). */
+static bool
+reps_hold(struct rep *r, uint32_t nrep, uint64_t moff, uint64_t lba, uint32_t cnt, uint32_t ver)
+{
+	uint8_t want[BS], got[BS];
+
+	for (uint32_t i = 0; i < nrep; i++) {
+		for (uint32_t b = 0; b < cnt; b++) {
+			fill_block(want, lba + b, ver);
+			rep_get(&r[i], moff + lba + b, 1, got);
+			if (memcmp(want, got, BS)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/*
+ * Batch writes: disjoint writes go out together (one wave), an overlapping write waits
+ * for the earlier one, so every member ends with the batch-order result; a member that
+ * fails is ejected once; in persist mode one intent update covers the wave.
+ */
+static void
+test_repl_batch(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_stats st;
+	uint8_t b[6][16 * BS];
+	struct sds_nexus_wreq w[6] = {
+		{ .lba = 0, .nblocks = 16 },  { .lba = 32, .nblocks = 16 }, { .lba = 8, .nblocks = 4 },
+		{ .lba = 100, .nblocks = 1 }, { .lba = 0, .nblocks = 4 },   { .lba = blocks, .nblocks = 1 },
+	};
+	const uint32_t ver[6] = { 1, 1, 2, 1, 3, 1 };
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&r[i], 10 + i, blocks);
+	}
+	r[1].async = r[2].async = true;
+	n = repl_nexus(blocks, 1, r, 3);
+	for (uint32_t k = 0; k < 6; k++) {
+		for (uint32_t i = 0; i < w[k].nblocks && w[k].lba + i < blocks; i++) {
+			fill_block(b[k] + i * BS, w[k].lba + i, ver[k]);
+		}
+		w[k].buf = b[k];
+	}
+	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 6), 0);
+	async_check();
+	for (uint32_t k = 0; k < 5; k++) {
+		CU_ASSERT_EQUAL(w[k].rc, 0);
+	}
+	CU_ASSERT_EQUAL(w[5].rc, -EINVAL);
+	/* Wave 1 = writes 0, 1, 3: three chunks to two remote members, all in flight at once. */
+	CU_ASSERT_EQUAL(R.max_outstanding, 6);
+	CU_ASSERT_EQUAL(R.out_at_sync, 6);
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 0, 4, 3));
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 4, 4, 1));
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 8, 4, 2));
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 12, 4, 1));
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 32, 16, 1));
+	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 100, 1, 1));
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.writes, 5);
+
+	/* A remote fails under a batch: ejected by one commit, every write acknowledged. */
+	r[2].broken = true;
+	for (uint32_t k = 0; k < 3; k++) {
+		w[k].rc = 99;
+	}
+	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 3), 0);
+	async_check();
+	CU_ASSERT(w[0].rc == 0 && w[1].rc == 0 && w[2].rc == 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(R.commits, 1);
+	CU_ASSERT_EQUAL(sds_nexus_get_members(n, 0, (struct sds_nexus_member_info[SDS_NEXUS_MAX_MEMBERS]){}, 5), 3);
+	sds_nexus_destroy(n);
+
+	/* Persist mode: one durable intent update for a wave of writes to four new grains. */
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+		rep_init(&r[i], 10 + i, SDS_NEXUS_META_BLOCKS + blocks);
+	}
+	r[1].async = r[2].async = true;
+	memset(&R, 0, sizeof(R));
+	n = pnexus(blocks, 1, r, 3, NULL, NULL, NULL);
+	for (uint32_t k = 0; k < 4; k++) {
+		w[k] = (struct sds_nexus_wreq){ .lba = 64 * k, .nblocks = 1, .buf = b[k] };
+		fill_block(b[k], 64 * k, 7);
+	}
+	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 4), 0);
+	async_check();
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_persists, 1);
+	CU_ASSERT_EQUAL(st.intent_sets, 4);
+	for (uint32_t k = 0; k < 4; k++) {
+		CU_ASSERT_EQUAL(w[k].rc, 0);
+		CU_ASSERT_TRUE(reps_hold(r, 3, SDS_NEXUS_META_BLOCKS, 64 * k, 1, 7));
+	}
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
 }
 
 /* Writes reach every member; a failed member is ejected before the ack; rejoin copies only what it missed. */
@@ -1085,8 +1485,8 @@ check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 				memset(want, 0, BS);
 			}
 			for (uint32_t i = 0; i < nrep; i++) {
-				if (!insync[pg][i]) {
-					continue;
+				if (!insync[pg][i] || reps[i].lost) {
+					continue;   /* a powered-off member serves nothing until it is noticed */
 				}
 				rep_get(&reps[i], R.moff + lba, 1, got);
 				if (memcmp(want, got, BS) && *fails < 5) {
@@ -1096,6 +1496,53 @@ check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 				}
 			}
 		}
+	}
+}
+
+/*
+ * A model step: a batch of 2-8 random writes, often overlapping (the zones are small).
+ * Each acknowledged write sets its blocks' expected version, in batch order.
+ */
+static void
+model_batch(struct sds_nexus *n, struct sds_rng *g, uint64_t blocks, uint32_t *next_ver, uint32_t *ver,
+	    bool *unknown)
+{
+	struct sds_nexus_wreq w[8];
+	uint8_t *b[8];
+	uint32_t v[8];
+	uint32_t cnt = 2 + (uint32_t)sds_rng_below(g, 7);
+	int rc;
+
+	for (uint32_t k = 0; k < cnt; k++) {
+		uint64_t lba = zone_lba(g, blocks);
+		uint32_t nb = 1 + (uint32_t)sds_rng_below(g, 24);
+
+		if (lba + nb > blocks) {
+			nb = (uint32_t)(blocks - lba);
+		}
+		v[k] = (*next_ver)++;
+		b[k] = malloc((size_t)nb * BS);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b[k]);
+		for (uint32_t i = 0; i < nb; i++) {
+			fill_block(b[k] + (size_t)i * BS, lba + i, v[k]);
+		}
+		w[k] = (struct sds_nexus_wreq){ .lba = lba, .nblocks = nb, .buf = b[k] };
+	}
+	rc = sds_nexus_write_batch(n, w, cnt);
+	CU_ASSERT(rc == 0 || rc == -ESTALE);
+	for (uint32_t k = 0; k < cnt; k++) {
+		int r = rc ? rc : w[k].rc;
+
+		CU_ASSERT(r == 0 || r == -EIO || r == -ESTALE);
+		for (uint32_t i = 0; i < w[k].nblocks; i++) {
+			if (r == 0 && !R.frozen) {
+				ver[w[k].lba + i] = v[k];
+				unknown[w[k].lba + i] = false;
+			} else {
+				unknown[w[k].lba + i] = true;
+			}
+		}
+		free(b[k]);
 	}
 }
 
@@ -1121,11 +1568,14 @@ repl_model_run(uint64_t seed, int ops)
 	sds_rng_seed(&g, seed);
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_init(&reps[i], 100 + i, blocks);
+		reps[i].async = sds_rng_pct(&g, 50);
 	}
 	n = repl_nexus(blocks, 3, reps, nrep);
 	pgs = sds_nexus_get_pg_count(n);
 	for (int op = 0; op < ops && !fails; op++) {
 		uint64_t r = sds_rng_below(&g, 100);
+
+		async_check();
 
 		if (r < 3) {
 			/* Break a member; sometimes its failing writes are torn. */
@@ -1174,6 +1624,8 @@ repl_model_run(uint64_t seed, int ops)
 			for (uint32_t pg = 0; pg < pgs; pg++) {
 				CU_ASSERT_EQUAL(sds_nexus_add_member(n, pg, &m), 0);
 			}
+		} else if (r < 30) {
+			model_batch(n, &g, blocks, &next_ver, ver, unknown);
 		} else if (r < 60) {
 			uint64_t lba = zone_lba(&g, blocks);
 			uint32_t cnt = 1 + (uint32_t)sds_rng_below(&g, 40);
@@ -1528,7 +1980,8 @@ test_persist_degraded_restart(void)
 	write_ver(n, 100, 8, 2, 0);                /* ejects member 12 */
 	write_ver(n, 3000, 1, 2, 0);
 	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
-	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 2);
+	/* Grains 6 and 187, plus 0 and 1: written before, not flushed yet (intent), so 12 may have lost them. */
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 4);
 	r[2].broken = false;
 	/* 1: crash before any clear: the intent bits alone carry the marks. */
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
@@ -1558,6 +2011,45 @@ test_persist_degraded_restart(void)
 	R.n = NULL;
 	sds_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/*
+ * A crash cuts an add short: the new member reached one PG, not the other. The restart
+ * lists it in both; in the other the header has no bits for it, which must not mean "nothing missing".
+ */
+static void
+test_persist_partial_add_restart(void)
+{
+	const uint64_t blocks = 2 * SEG_BLOCKS;
+	struct rep r[4];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	struct sds_nexus_member m;
+
+	prep_init(r, 4, blocks);
+	n = pnexus(blocks, 2, r, 3, NULL, &rec, NULL);
+	write_ver(n, 0, 64, 1, 0);
+	write_ver(n, SEG_BLOCKS, 64, 1, 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* intent bits cleared: they hide nothing */
+	m = rep_member(&r[3], false);
+	/* Added only to the PG that does not hold segment 0, whose data it then misses. */
+	CU_ASSERT_EQUAL(sds_nexus_add_member(n, 1 - sds_nexus_segment_to_pg(g_uuid, 0, 2), &m), 0);
+	n = restart(n, blocks, 2, r, 4, &rec, NULL);
+	for (uint32_t pg = 0; pg < 2; pg++) {
+		uint64_t left = 1;
+
+		CU_ASSERT_EQUAL(state_of(n, pg, 13), SDS_NEXUS_OUT);
+		CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, 13), 0);
+		CU_ASSERT_EQUAL(sds_nexus_rebuild(n, pg, 13, UINT32_MAX, &left), 0);
+		CU_ASSERT_EQUAL(left, 0);
+		CU_ASSERT_EQUAL(state_of(n, pg, 13), SDS_NEXUS_IN_SYNC);
+	}
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[3], 0, blocks));
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 4; i++) {
 		rep_fini(&r[i]);
 	}
 }
@@ -1685,7 +2177,7 @@ test_persist_meta_failure(void)
  * bitmaps alone and must equal the in-sync copy.
  */
 static struct {
-	uint64_t crashes, resync, intent, clears, meta_failures, rebuilt, writes, ejections;
+	uint64_t crashes, resync, intent, clears, meta_failures, rebuilt, writes, ejections, power_losses;
 } g_pm;
 
 static int
@@ -1701,7 +2193,7 @@ persist_check(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 		int first = -1;
 
 		for (uint32_t i = 0; i < nrep; i++) {
-			if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC) {
+			if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC || reps[i].lost) {
 				continue;
 			}
 			if (first < 0) {
@@ -1715,6 +2207,27 @@ persist_check(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 		}
 	}
 	return *fails;
+}
+
+/*
+ * The Nexus restarts and connects to every member afresh. A member that lost power without
+ * the old Nexus noticing is in its committed set again; acknowledged but unflushed writes
+ * it lost may legitimately be lost (write-cache semantics) if it is the re-sync source,
+ * so those blocks are no longer checked for one exact version.
+ */
+static void
+power_restart(struct rep *reps, uint32_t nrep, bool *unknown)
+{
+	for (uint32_t i = 0; i < nrep; i++) {
+		if (reps[i].lost) {
+			for (uint64_t k = 0; k < reps[i].nlost; k++) {
+				unknown[reps[i].lostb[k]] = true;
+			}
+			reps[i].lost = false;
+			reps[i].nlost = 0;
+		}
+		reps[i].broken = reps[i].fail_meta = false;
+	}
 }
 
 static int
@@ -1740,6 +2253,7 @@ persist_model_run(uint64_t seed, int ops)
 	memset(&R, 0, sizeof(R));
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_init(&reps[i], 100 + i, META + blocks);
+		reps[i].async = sds_rng_pct(&g, 50);
 	}
 	n = pnexus(blocks, pgs, reps, nrep, NULL, &rec, NULL);
 	for (int op = 0; op < ops && !fails; op++) {
@@ -1747,6 +2261,8 @@ persist_model_run(uint64_t seed, int ops)
 		uint64_t wlba = 0;
 		uint32_t wcnt = 0;
 		int rc = 0;
+
+		async_check();
 
 		if (R.crash_in == 0 && sds_rng_below(&g, 40) == 0) {
 			R.crash_in = 1 + (int)sds_rng_below(&g, 12);
@@ -1756,11 +2272,30 @@ persist_model_run(uint64_t seed, int ops)
 
 			x->broken = true;
 			x->torn = sds_rng_pct(&g, 50);
+			if (sds_rng_pct(&g, 40)) {
+				/* Its node loses power: unflushed writes are gone. */
+				rep_power_loss(x);
+				g_pm.power_losses++;
+			}
 		} else if (r < 5) {
 			reps[sds_rng_below(&g, nrep)].fail_meta = true;
 		} else if (r < 10) {
 			struct rep *x = &reps[sds_rng_below(&g, nrep)];
 
+			if (x->lost) {
+				/* Back after a power loss: only once the Nexus saw it fail everywhere. */
+				for (uint32_t pg = 0; pg < pgs; pg++) {
+					if (state_of(n, pg, x->id) != SDS_NEXUS_OUT) {
+						x = NULL;
+						break;
+					}
+				}
+				if (!x) {
+					continue;
+				}
+				x->lost = false;
+				x->nlost = 0;
+			}
 			x->broken = false;
 			x->fail_meta = false;
 			for (uint32_t pg = 0; pg < pgs; pg++) {
@@ -1800,6 +2335,8 @@ persist_model_run(uint64_t seed, int ops)
 				rc = sds_nexus_add_member(n, pg, &m);
 				CU_ASSERT(rc == 0 || rc == -EIO);
 			}
+		} else if (r < 40) {
+			model_batch(n, &g, blocks, &next_ver, ver, unknown);
 		} else if (r < 70) {
 			uint32_t v = next_ver++;
 
@@ -1841,9 +2378,7 @@ persist_model_run(uint64_t seed, int ops)
 			g_pm.writes += st.writes;
 			g_pm.ejections += st.ejections;
 			g_pm.crashes++;
-			for (uint32_t i = 0; i < nrep; i++) {
-				reps[i].broken = reps[i].fail_meta = false;
-			}
+			power_restart(reps, nrep, unknown);
 			n = restart(n, blocks, pgs, reps, nrep, &rec, &src);
 			if (src) {
 				fprintf(stderr, "seed %" PRIu64 " op %d: start failed %d\n", seed, op, src);
@@ -1872,9 +2407,7 @@ persist_model_run(uint64_t seed, int ops)
 		g_pm.meta_failures += st.meta_failures;
 		g_pm.writes += st.writes;
 		g_pm.ejections += st.ejections;
-		for (uint32_t i = 0; i < nrep; i++) {
-			reps[i].broken = reps[i].fail_meta = false;
-		}
+		power_restart(reps, nrep, unknown);
 		n = restart(n, blocks, pgs, reps, nrep, &rec, &src);
 		CU_ASSERT_EQUAL(src, 0);
 		for (uint32_t pg = 0; pg < pgs && !src; pg++) {
@@ -1932,8 +2465,8 @@ test_persist_model(void)
 	}
 	fprintf(stderr, "\n    %d runs: %" PRIu64 " writes, %" PRIu64 " crashes, %" PRIu64 " intent grains at restart, "
 		"%" PRIu64 " re-synced, %" PRIu64 " ejections (%" PRIu64 " metadata), %" PRIu64
-		" grains rebuilt at the end\n    ", runs, g_pm.writes, g_pm.crashes, g_pm.intent, g_pm.resync,
-		g_pm.ejections, g_pm.meta_failures, g_pm.rebuilt);
+		" grains rebuilt at the end, %" PRIu64 " member power losses\n    ", runs, g_pm.writes, g_pm.crashes,
+		g_pm.intent, g_pm.resync, g_pm.ejections, g_pm.meta_failures, g_pm.rebuilt, g_pm.power_losses);
 	CU_ASSERT_EQUAL(bad, 0);
 }
 
@@ -1960,10 +2493,13 @@ main(void)
 	CU_add_test(s, "replication: read failover from the local member", test_repl_read_failover);
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
+	CU_add_test(s, "replication: remote members get writes in parallel", test_repl_async_fanout);
+	CU_add_test(s, "replication: batched writes go out together, in order", test_repl_batch);
 	CU_add_test(s, "replication: randomized fault model", test_repl_model);
 	CU_add_test(s, "persist: in-flight write re-synced after a crash", test_persist_intent_resync);
 	CU_add_test(s, "persist: intent bits clear after 5 s idle", test_persist_tick);
 	CU_add_test(s, "persist: degraded grains survive restarts", test_persist_degraded_restart);
+	CU_add_test(s, "persist: a crash during an add leaves no blind PG", test_persist_partial_add_restart);
 	CU_add_test(s, "persist: a rejoined member carries the bitmaps", test_persist_rejoin_gets_bitmaps);
 	CU_add_test(s, "persist: failed flush rebuilds everything across a restart", test_persist_flush_failure);
 	CU_add_test(s, "persist: metadata write failure ejects everywhere", test_persist_meta_failure);

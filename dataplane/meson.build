@@ -101,12 +101,21 @@ test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_paralle
   args : ['--no-huge', '-s', '512', '--json', crashsim_json, '--cycles', '200', '--tear'])
 
 # ---------------------------------------------------------------- pool volumes as SPDK bdevs (Week 13)
-bdev_sdsvol_lib = static_library('sds_bdev_sdsvol',
-  'src/bdev_sdsvol/bdev_sdsvol.c', 'src/bdev_sdsvol/bdev_sdsvol_rpc.c',
+# Remote Nexus members: SPDK NVMe/TCP initiator (Phase 2 M3).
+spdk_nvme_deps = [dependency('spdk_nvme'), dependency('spdk_sock_posix'), dependency('spdk_sock')]
+nexus_remote_lib = static_library('sds_nexus_remote',
+  'src/nexus/remote.c',
   include_directories : sds_inc,
-  dependencies : [pool_dep, nexus_dep, spdk_bdev_deps])
+  dependencies : [spdk_nvme_deps, spdk_bdev_deps])
+nexus_remote_dep = declare_dependency(link_with : nexus_remote_lib,
+  dependencies : [nexus_dep, spdk_nvme_deps])
+
+bdev_sdsvol_lib = static_library('sds_bdev_sdsvol',
+  'src/bdev_sdsvol/bdev_sdsvol.c', 'src/bdev_sdsvol/bdev_sdsvol_rpc.c', 'src/bdev_sdsvol/rvol.c',
+  include_directories : sds_inc,
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
 bdev_sdsvol_dep = declare_dependency(link_whole : bdev_sdsvol_lib,
-  dependencies : [pool_dep, nexus_dep, spdk_bdev_deps])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.

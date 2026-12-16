@@ -87,6 +87,18 @@ struct sds_nexus_target {
 	/* Optional: allocate extents and journal write intent before the data (group commit). */
 	int (*prepare_write)(void *ctx, uint64_t lba, uint32_t nblocks);
 	int (*flush)(void *ctx);
+	/*
+	 * Optional asynchronous forms (remote members), used for fan-out: start_write and
+	 * start_flush queue the command and return at once with a tag (or fail without
+	 * queueing); wait() blocks until that command completed and returns its result. The
+	 * Nexus waits for every started command exactly once, before returning to its
+	 * caller, and keeps the write buffer valid until then. Members with these get their
+	 * command before the synchronous members run theirs, so the two overlap.
+	 */
+	int (*start_write)(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags,
+			   uint64_t *tag);
+	int (*start_flush)(void *ctx, uint64_t *tag);
+	int (*wait)(void *ctx, uint64_t tag);
 };
 
 enum sds_nexus_member_state {
@@ -234,6 +246,24 @@ bool sds_nexus_is_fenced(const struct sds_nexus *n);
 int sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf);
 int sds_nexus_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags);
 int sds_nexus_prepare_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks);
+
+/* One write of sds_nexus_write_batch; rc is its result (as sds_nexus_write would return). */
+struct sds_nexus_wreq {
+	uint64_t lba;
+	uint32_t nblocks;
+	unsigned flags;
+	const void *buf;
+	int rc;
+};
+/*
+ * Group commit of several writes: in persist mode their intent bits are made durable
+ * together, then every write goes to every member before any of them is waited for
+ * (writes to members overlap). Same rules per write as sds_nexus_write: each is
+ * acknowledged (rc 0) only when every in-sync member has it. A write that overlaps an
+ * earlier one of the batch runs after it, so members see them in batch order. Returns 0
+ * with per-write results, or an error of the whole call (-EINVAL, -ESTALE, -EAGAIN).
+ */
+int sds_nexus_write_batch(struct sds_nexus *n, struct sds_nexus_wreq *w, uint32_t count);
 int sds_nexus_flush(struct sds_nexus *n);
 
 uint32_t sds_nexus_get_pg_count(const struct sds_nexus *n);
