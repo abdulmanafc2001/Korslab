@@ -528,6 +528,7 @@ struct rep {
 	uint8_t **grain;
 	bool broken;          /* every I/O fails with -EIO */
 	bool torn;            /* a failing write first applies its first half */
+	bool fail_meta;       /* writes to the hidden metadata range fail */
 	int fail_flush;
 	uint64_t reads, writes;
 };
@@ -540,12 +541,18 @@ static struct {
 	uint32_t cnt[SDS_NEXUS_MAX_PGS];
 	int bad_reads;        /* reads served by a member that is not IN_SYNC */
 	int empty_commits;
+	uint64_t moff;        /* persist mode: member block of client block 0 */
+	int crash_in;         /* >0: the Nexus dies during that many-th member write */
+	bool frozen;          /* the Nexus died: its member I/O and commits have no effect */
 } R;
 
 static int
 rep_commit(void *ctx, uint32_t pg, const uint32_t *ids, uint32_t count)
 {
 	(void)ctx;
+	if (R.frozen) {
+		return 0;
+	}
 	if (count == 0) {
 		R.empty_commits++;
 	}
@@ -633,8 +640,12 @@ rep_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 	struct rep *r = ctx;
 
 	r->reads++;
-	if (R.n) {
-		uint32_t pg = sds_nexus_segment_to_pg(sds_nexus_get_uuid(R.n), lba / SEG_BLOCKS,
+	if (R.frozen) {
+		memset(buf, 0, (size_t)n * BS);
+		return 0;
+	}
+	if (R.n && lba >= R.moff) {
+		uint32_t pg = sds_nexus_segment_to_pg(sds_nexus_get_uuid(R.n), (lba - R.moff) / SEG_BLOCKS,
 						      sds_nexus_get_pg_count(R.n));
 
 		if (state_of(R.n, pg, r->id) != SDS_NEXUS_IN_SYNC) {
@@ -658,8 +669,22 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 
 	(void)flags;
 	r->writes++;
+	if (R.frozen) {
+		return 0;
+	}
 	if (lba + n > r->blocks) {
 		return -EINVAL;
+	}
+	if (R.crash_in > 0 && --R.crash_in == 0) {
+		/* The Nexus dies while this write is in flight: half of it lands. */
+		if (!r->broken) {
+			rep_put(r, lba, n / 2, buf);
+		}
+		R.frozen = true;
+		return 0;
+	}
+	if (r->fail_meta && lba < R.moff) {
+		return -EIO;
 	}
 	if (r->broken) {
 		if (r->torn && n > 1) {
@@ -676,6 +701,9 @@ rep_flush(void *ctx)
 {
 	struct rep *r = ctx;
 
+	if (R.frozen) {
+		return 0;
+	}
 	return r->broken ? -EIO : r->fail_flush;
 }
 
@@ -1060,7 +1088,7 @@ check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 				if (!insync[pg][i]) {
 					continue;
 				}
-				rep_get(&reps[i], lba, 1, got);
+				rep_get(&reps[i], R.moff + lba, 1, got);
 				if (memcmp(want, got, BS) && *fails < 5) {
 					(*fails)++;
 					fprintf(stderr, "member %u lba %" PRIu64 " differs from acked version %u\n",
@@ -1264,6 +1292,651 @@ test_repl_model(void)
 	CU_ASSERT_EQUAL(bad, 0);
 }
 
+/* ================================================================ persistent bitmaps (spec 5.6) */
+#define META SDS_NEXUS_META_BLOCKS
+
+/* A persist-mode Nexus over reps[0..nrep); in_sync NULL = new volume. */
+static struct sds_nexus *
+pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
+       const struct sds_nexus_pg_in_sync *in_sync, struct sds_nexus_recovery *rec, int *start_rc)
+{
+	struct sds_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
+				    .persist = true };
+	struct sds_nexus_member m[SDS_NEXUS_MAX_MEMBERS];
+	struct sds_nexus *n = NULL;
+	int rc;
+
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	R.n = NULL;
+	R.moff = META;
+	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	for (uint32_t i = 0; i < nrep; i++) {
+		m[i] = rep_member(&reps[i], i == 0);
+	}
+	for (uint32_t pg = 0; pg < sds_nexus_get_pg_count(n); pg++) {
+		CU_ASSERT_EQUAL_FATAL(sds_nexus_set_members(n, pg, m, nrep), 0);
+		if (!in_sync) {
+			R.cnt[pg] = nrep;
+			for (uint32_t i = 0; i < nrep; i++) {
+				R.ids[pg][i] = m[i].id;
+			}
+		}
+	}
+	{
+		uint8_t b[BS];
+
+		CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, b), -EAGAIN);
+	}
+	rc = sds_nexus_start(n, in_sync, rec);
+	if (start_rc) {
+		*start_rc = rc;
+	} else {
+		CU_ASSERT_EQUAL_FATAL(rc, 0);
+	}
+	R.n = n;
+	return n;
+}
+
+/* The control plane's committed sets, as rep_commit recorded them. */
+static void
+committed(uint32_t pgs, struct sds_nexus_pg_in_sync *is)
+{
+	for (uint32_t pg = 0; pg < pgs; pg++) {
+		is[pg].count = R.cnt[pg];
+		memcpy(is[pg].ids, R.ids[pg], sizeof(is[pg].ids));
+	}
+}
+
+/* Simulated Nexus crash and restart on the same replicas. */
+static struct sds_nexus *
+restart(struct sds_nexus *old, uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
+	struct sds_nexus_recovery *rec, int *start_rc)
+{
+	struct sds_nexus_pg_in_sync is[SDS_NEXUS_MAX_PGS];
+
+	R.n = NULL;
+	sds_nexus_destroy(old);
+	R.frozen = false;
+	R.crash_in = 0;
+	committed(pg_count, is);
+	return pnexus(blocks, pg_count, reps, nrep, is, rec, start_rc);
+}
+
+static void
+prep_init(struct rep *r, uint32_t n, uint64_t blocks)
+{
+	memset(&R, 0, sizeof(R));
+	for (uint32_t i = 0; i < n; i++) {
+		rep_init(&r[i], 10 + i, META + blocks);
+	}
+}
+
+static void
+write_ver(struct sds_nexus *n, uint64_t lba, uint32_t cnt, uint32_t ver, int want)
+{
+	uint8_t *buf = malloc((size_t)cnt * BS);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+	for (uint32_t i = 0; i < cnt; i++) {
+		fill_block(buf + (size_t)i * BS, lba + i, ver);
+	}
+	CU_ASSERT_EQUAL(sds_nexus_write(n, lba, cnt, buf, 0), want);
+	free(buf);
+}
+
+static uint64_t
+degraded_of(struct sds_nexus *n, uint32_t pg, uint32_t id)
+{
+	struct sds_nexus_member_info mi[SDS_NEXUS_MAX_MEMBERS];
+	int c = sds_nexus_get_members(n, pg, mi, SDS_NEXUS_MAX_MEMBERS);
+
+	for (int k = 0; k < c; k++) {
+		if (mi[k].id == id) {
+			return mi[k].degraded_grains;
+		}
+	}
+	return UINT64_MAX;
+}
+
+/* Client range of two replicas: equal grain by grain (unallocated = zeroes). */
+static bool
+grains_equal(struct rep *a, struct rep *b, uint64_t lba, uint64_t nblocks)
+{
+	static const uint8_t zero[GB * BS];
+
+	for (uint64_t g = (R.moff + lba) / GB; g < (R.moff + lba + nblocks) / GB; g++) {
+		const uint8_t *x = a->grain[g] ? a->grain[g] : zero;
+		const uint8_t *y = b->grain[g] ? b->grain[g] : zero;
+
+		if (x != y && memcmp(x, y, GB * BS)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* An in-flight write that reached one member only is made identical on every member. */
+static void
+test_persist_intent_resync(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	struct sds_nexus_stats st;
+	uint8_t b[8 * BS];
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	write_ver(n, 100, 8, 1, 0);
+	write_ver(n, 104, 4, 2, 0);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_sets, 1);       /* grain 6, once */
+	CU_ASSERT_EQUAL(st.intent_persists, 1);
+	/* Crash with a write in flight on member 10 only, and garbage outside any intent grain. */
+	for (uint32_t i = 0; i < 8; i++) {
+		fill_block(b + i * BS, 100 + i, 3);
+	}
+	rep_put(&r[0], META + 100, 8, b);
+	fill_block(b, 2000, 9);
+	rep_put(&r[1], META + 2000, 1, b);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 1);
+	CU_ASSERT_EQUAL(rec.resync_grains, 1);
+	CU_ASSERT_EQUAL(rec.ejected, 0);
+	CU_ASSERT_EQUAL(rec.header_seq, 1);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], META + 96, 16) && rep_equal(&r[0], &r[2], META + 96, 16));
+	/* Only intent grains are touched. */
+	CU_ASSERT_FALSE(rep_equal(&r[0], &r[1], META + 2000, 1));
+	/* The restart cleared every intent bit: a second crash has nothing to re-sync. */
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 0);
+	/* A torn intent block reads as "every grain in its range": all of them are re-synced. */
+	write_ver(n, 0, 1, 4, 0);
+	for (uint32_t i = 0; i < 3; i++) {
+		uint8_t *blk = rep_block(&r[i], 1024, false);      /* intent slot, bitmap block 0 */
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(blk);
+		blk[100] ^= 0x40;
+	}
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.torn_blocks, 3);
+	CU_ASSERT_EQUAL(rec.intent_grains, blocks / GB);
+	CU_ASSERT_EQUAL(rec.resync_grains, blocks / GB);
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[1], 0, blocks) && grains_equal(&r[0], &r[2], 0, blocks));
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* Intent bits clear after 5 s idle, and only after a flush of every member. */
+static void
+test_persist_tick(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	struct sds_nexus_stats st;
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 1000), 0);
+	write_ver(n, 0, 4, 1, 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 5999), 0);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_clears, 0);
+	write_ver(n, 16, 4, 1, 0);                 /* same bitmap block: idle again from 5999 */
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 10000), 0);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_clears, 0);
+	CU_ASSERT_EQUAL(st.flushes, 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 11000), 0);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_clears, 1);
+	CU_ASSERT_EQUAL(st.flushes, 1);
+	/* Cleared on disk too. */
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 0);
+	/* A write after the clear sets (and persists) the bit again. */
+	write_ver(n, 0, 1, 2, 0);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 1);
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* The grains an OUT member misses survive restarts, before and after the intent bits clear. */
+static void
+test_persist_degraded_restart(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	uint64_t left = 1;
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	write_ver(n, 0, 32, 1, 0);
+	r[2].broken = true;
+	write_ver(n, 100, 8, 2, 0);                /* ejects member 12 */
+	write_ver(n, 3000, 1, 2, 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 2);
+	r[2].broken = false;
+	/* 1: crash before any clear: the intent bits alone carry the marks. */
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 4);  /* + grains 0 and 1, written before (intent) */
+	CU_ASSERT_EQUAL(rec.resync_grains, 4);
+	/* 2: more writes, a clear, then a crash: the degraded bitmap was persisted first. */
+	write_ver(n, 2000, 1, 3, 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 0);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 5);
+	/* Rejoin: exactly those grains are copied and the member is identical. */
+	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 100, &left), 0);
+	CU_ASSERT_EQUAL(left, 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[2], 0, blocks));
+	/* The rejoined member got the bitmaps: it alone can recover the volume. */
+	write_ver(n, 500, 1, 4, 0);
+	r[0].broken = r[1].broken = true;
+	write_ver(n, 600, 1, 4, 0);                /* 10 and 11 are ejected */
+	r[0].broken = r[1].broken = false;
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(state_of(n, 0, 10), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 10), 2);  /* 500 (intent) and 600 */
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/*
+ * A member that rejoins gets the bitmaps it missed while OUT: once it is the only in-sync
+ * member, a restart must still know every grain another OUT member misses.
+ */
+static void
+test_persist_rejoin_gets_bitmaps(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	uint64_t left = 1;
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	r[2].broken = true;
+	write_ver(n, 100, 1, 1, 0);                /* 12 OUT, misses grain 6 */
+	r[1].broken = true;
+	write_ver(n, 200, 1, 1, 0);                /* 11 OUT; both miss grain 12 */
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* bitmaps reach member 10 only */
+	r[1].broken = false;
+	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 11), 0);
+	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 11, 100, &left), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_IN_SYNC);
+	r[0].broken = true;
+	write_ver(n, 300, 1, 1, 0);                /* 10 OUT: 11 is the only in-sync member */
+	r[0].broken = false;
+	r[2].broken = false;
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 3);  /* grains 6, 12 and 18 */
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 10), 1);  /* grain 18 */
+	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 100, &left), 0);
+	CU_ASSERT_TRUE(grains_equal(&r[1], &r[2], 0, blocks));
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* A failed flush means "rebuild everything", and that survives a restart. */
+static void
+test_persist_flush_failure(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	uint64_t left = 1;
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	write_ver(n, 0, 64, 1, 0);
+	r[2].fail_flush = -EIO;
+	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	r[2].fail_flush = 0;
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
+	/* Expanded bits stay "all" until durable: a crash in between still rebuilds everything. */
+	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 10, &left), 0);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
+	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 10, &left), 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* nothing idle to clear: no flush */
+	write_ver(n, 4000, 1, 2, 0);
+	CU_ASSERT_EQUAL(sds_nexus_tick(n, 200000), 0);   /* now the expanded bits are durable */
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB - 10);
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* A member that cannot store metadata is ejected from every PG before the data goes out. */
+static void
+test_persist_meta_failure(void)
+{
+	const uint64_t blocks = 2 * SEG_BLOCKS;
+	struct rep r[3];
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	struct sds_nexus_stats st;
+	uint32_t pg0;
+
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 2, r, 3, NULL, &rec, NULL);
+	pg0 = sds_nexus_segment_to_pg(g_uuid, 0, 2);
+	r[1].fail_meta = true;
+	write_ver(n, 0, 4, 1, 0);
+	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.meta_failures, 1);
+	for (uint32_t pg = 0; pg < 2; pg++) {
+		CU_ASSERT_EQUAL(state_of(n, pg, 11), SDS_NEXUS_OUT);
+		CU_ASSERT_EQUAL(R.cnt[pg], 2);
+	}
+	CU_ASSERT_EQUAL(degraded_of(n, pg0, 11), 1);
+	r[1].fail_meta = false;
+	/* Not every member may fail: the last in-sync one cannot be ejected. */
+	r[0].fail_meta = r[2].fail_meta = true;
+	write_ver(n, 16, 1, 1, -EIO);
+	r[0].fail_meta = r[2].fail_meta = false;
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/*
+ * Randomized crash model: the model of repl_model_run plus clock ticks and Nexus crashes at
+ * a random member write (data or metadata). After every restart: the committed sets equal
+ * the in-sync sets, in-sync members are identical over the whole volume, every acknowledged
+ * write is there; at the end every member is repaired and rebuilt from the persisted
+ * bitmaps alone and must equal the in-sync copy.
+ */
+static struct {
+	uint64_t crashes, resync, intent, clears, meta_failures, rebuilt, writes, ejections;
+} g_pm;
+
+static int
+persist_check(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32_t *ver, const bool *unknown,
+	      uint64_t blocks, int *fails)
+{
+	uint32_t pgs = sds_nexus_get_pg_count(n);
+
+	check_members(n, reps, nrep, ver, unknown, blocks, fails);
+	for (uint64_t s = 0; s * SEG_BLOCKS < blocks; s++) {
+		uint32_t pg = sds_nexus_segment_to_pg(g_uuid, s, pgs);
+		uint64_t len = blocks - s * SEG_BLOCKS < SEG_BLOCKS ? blocks - s * SEG_BLOCKS : SEG_BLOCKS;
+		int first = -1;
+
+		for (uint32_t i = 0; i < nrep; i++) {
+			if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC) {
+				continue;
+			}
+			if (first < 0) {
+				first = (int)i;
+			} else if (!grains_equal(&reps[first], &reps[i], s * SEG_BLOCKS, len & ~(uint64_t)(GB - 1)) &&
+				   *fails < 5) {
+				(*fails)++;
+				fprintf(stderr, "segment %" PRIu64 ": in-sync members %u and %u differ\n", s,
+					reps[first].id, reps[i].id);
+			}
+		}
+	}
+	return *fails;
+}
+
+static int
+persist_model_run(uint64_t seed, int ops)
+{
+	const uint64_t blocks = 3 * SEG_BLOCKS - 5;
+	const uint32_t pgs = 3;
+	struct rep reps[MAXM];
+	uint32_t nrep = 3;
+	uint32_t *ver = calloc(blocks, sizeof(*ver));
+	bool *unknown = calloc(blocks, sizeof(*unknown));
+	uint8_t *buf = malloc(64 * BS);
+	struct sds_rng g;
+	struct sds_nexus *n;
+	struct sds_nexus_recovery rec;
+	uint32_t next_ver = 1;
+	uint64_t now = 0;
+	int fails = 0;
+	bool added = false;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(ver && unknown && buf);
+	sds_rng_seed(&g, seed);
+	memset(&R, 0, sizeof(R));
+	for (uint32_t i = 0; i < MAXM; i++) {
+		rep_init(&reps[i], 100 + i, META + blocks);
+	}
+	n = pnexus(blocks, pgs, reps, nrep, NULL, &rec, NULL);
+	for (int op = 0; op < ops && !fails; op++) {
+		uint64_t r = sds_rng_below(&g, 100);
+		uint64_t wlba = 0;
+		uint32_t wcnt = 0;
+		int rc = 0;
+
+		if (R.crash_in == 0 && sds_rng_below(&g, 40) == 0) {
+			R.crash_in = 1 + (int)sds_rng_below(&g, 12);
+		}
+		if (r < 3) {
+			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+
+			x->broken = true;
+			x->torn = sds_rng_pct(&g, 50);
+		} else if (r < 5) {
+			reps[sds_rng_below(&g, nrep)].fail_meta = true;
+		} else if (r < 10) {
+			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+
+			x->broken = false;
+			x->fail_meta = false;
+			for (uint32_t pg = 0; pg < pgs; pg++) {
+				if (state_of(n, pg, x->id) == SDS_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, x->id), 0);
+				}
+			}
+		} else if (r < 20) {
+			for (uint32_t pg = 0; pg < pgs; pg++) {
+				for (uint32_t i = 0; i < nrep; i++) {
+					if (state_of(n, pg, reps[i].id) == SDS_NEXUS_REBUILDING) {
+						uint64_t left;
+
+						rc = sds_nexus_rebuild(n, pg, reps[i].id, 1 + (uint32_t)sds_rng_below(&g, 8),
+								       &left);
+						CU_ASSERT(rc == 0 || rc == -EIO);
+					}
+				}
+			}
+		} else if (r < 22) {
+			reps[sds_rng_below(&g, nrep)].fail_flush = sds_rng_pct(&g, 50) ? -EIO : 0;
+			rc = sds_nexus_flush(n);
+			for (uint32_t i = 0; i < nrep; i++) {
+				reps[i].fail_flush = 0;
+			}
+			CU_ASSERT(rc == 0 || rc == -EIO);
+		} else if (r < 27) {
+			now += sds_rng_below(&g, 4000);
+			rc = sds_nexus_tick(n, now);
+			CU_ASSERT(rc == 0 || rc == -EIO);
+		} else if (r < 28 && !added) {
+			struct sds_nexus_member m = rep_member(&reps[3], false);
+
+			nrep = 4;
+			added = true;
+			for (uint32_t pg = 0; pg < pgs; pg++) {
+				rc = sds_nexus_add_member(n, pg, &m);
+				CU_ASSERT(rc == 0 || rc == -EIO);
+			}
+		} else if (r < 70) {
+			uint32_t v = next_ver++;
+
+			wlba = zone_lba(&g, blocks);
+			wcnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+			if (wlba + wcnt > blocks) {
+				wcnt = (uint32_t)(blocks - wlba);
+			}
+			for (uint32_t i = 0; i < wcnt; i++) {
+				fill_block(buf + (size_t)i * BS, wlba + i, v);
+			}
+			rc = sds_nexus_write(n, wlba, wcnt, buf, 0);
+			CU_ASSERT(rc == 0 || rc == -EIO);
+			for (uint32_t i = 0; i < wcnt; i++) {
+				if (rc == 0 && !R.frozen) {
+					ver[wlba + i] = v;
+					unknown[wlba + i] = false;
+				} else {
+					unknown[wlba + i] = true;
+				}
+			}
+		} else {
+			uint64_t lba = zone_lba(&g, blocks);
+			uint32_t cnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+
+			if (lba + cnt > blocks) {
+				cnt = (uint32_t)(blocks - lba);
+			}
+			rc = sds_nexus_read(n, lba, cnt, buf);
+			CU_ASSERT(rc == 0 || rc == -EIO);
+		}
+		if (R.frozen) {
+			/* The Nexus died mid-operation. Its node restarts; replicas are reachable. */
+			struct sds_nexus_stats st;
+			int src;
+
+			sds_nexus_get_stats(n, &st);
+			g_pm.meta_failures += st.meta_failures;
+			g_pm.writes += st.writes;
+			g_pm.ejections += st.ejections;
+			g_pm.crashes++;
+			for (uint32_t i = 0; i < nrep; i++) {
+				reps[i].broken = reps[i].fail_meta = false;
+			}
+			n = restart(n, blocks, pgs, reps, nrep, &rec, &src);
+			if (src) {
+				fprintf(stderr, "seed %" PRIu64 " op %d: start failed %d\n", seed, op, src);
+				fails++;
+				break;
+			}
+			g_pm.resync += rec.resync_grains;
+			g_pm.intent += rec.intent_grains;
+		}
+		persist_check(n, reps, nrep, ver, unknown, blocks, &fails);
+		if (R.bad_reads || R.empty_commits) {
+			fprintf(stderr, "seed %" PRIu64 " op %d: %d reads from a non-in-sync member, %d empty commits\n",
+				seed, op, R.bad_reads, R.empty_commits);
+			fails++;
+		}
+		if (fails) {
+			fprintf(stderr, "seed %" PRIu64 " failed at op %d (r=%" PRIu64 ")\n", seed, op, r);
+		}
+	}
+	/* Final: one more crash, then repair everything and rebuild from the persisted bitmaps. */
+	if (!fails) {
+		struct sds_nexus_stats st;
+		int src = 0;
+
+		sds_nexus_get_stats(n, &st);
+		g_pm.meta_failures += st.meta_failures;
+		g_pm.writes += st.writes;
+		g_pm.ejections += st.ejections;
+		for (uint32_t i = 0; i < nrep; i++) {
+			reps[i].broken = reps[i].fail_meta = false;
+		}
+		n = restart(n, blocks, pgs, reps, nrep, &rec, &src);
+		CU_ASSERT_EQUAL(src, 0);
+		for (uint32_t pg = 0; pg < pgs && !src; pg++) {
+			for (uint32_t i = 0; i < nrep; i++) {
+				uint64_t left = 1;
+
+				if (state_of(n, pg, reps[i].id) == SDS_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, reps[i].id), 0);
+				}
+				if (state_of(n, pg, reps[i].id) == SDS_NEXUS_REBUILDING) {
+					CU_ASSERT_EQUAL(sds_nexus_rebuild(n, pg, reps[i].id, UINT32_MAX, &left), 0);
+					CU_ASSERT_EQUAL(left, 0);
+				}
+				if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC && fails < 5) {
+					fails++;
+					fprintf(stderr, "seed %" PRIu64 ": member %u not in sync after rebuild\n", seed,
+						reps[i].id);
+				}
+			}
+		}
+		persist_check(n, reps, nrep, ver, unknown, blocks, &fails);
+		sds_nexus_get_stats(n, &st);
+		g_pm.rebuilt += st.rebuild_grains;
+	}
+	R.n = NULL;
+	sds_nexus_destroy(n);
+	for (uint32_t i = 0; i < MAXM; i++) {
+		rep_fini(&reps[i]);
+	}
+	free(ver);
+	free(unknown);
+	free(buf);
+	return fails;
+}
+
+static void
+test_persist_model(void)
+{
+	const char *e = getenv("SDS_NEXUS_PERSIST_RUNS");
+	const char *one = getenv("SDS_NEXUS_PERSIST_SEED");
+	int runs = e ? atoi(e) : 30;
+	int first = one ? atoi(one) : 0;
+	int bad = 0;
+
+	if (one) {
+		runs = 1;
+	}
+	for (int i = first; i < first + runs; i++) {
+		if (persist_model_run(0xc0a50000ull + (uint64_t)i, 1500)) {
+			fprintf(stderr, "persist model: seed %d failed\n", i);
+			if (++bad > 3) {
+				break;
+			}
+		}
+	}
+	fprintf(stderr, "\n    %d runs: %" PRIu64 " writes, %" PRIu64 " crashes, %" PRIu64 " intent grains at restart, "
+		"%" PRIu64 " re-synced, %" PRIu64 " ejections (%" PRIu64 " metadata), %" PRIu64
+		" grains rebuilt at the end\n    ", runs, g_pm.writes, g_pm.crashes, g_pm.intent, g_pm.resync,
+		g_pm.ejections, g_pm.meta_failures, g_pm.rebuilt);
+	CU_ASSERT_EQUAL(bad, 0);
+}
+
 int
 main(void)
 {
@@ -1288,6 +1961,13 @@ main(void)
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
 	CU_add_test(s, "replication: randomized fault model", test_repl_model);
+	CU_add_test(s, "persist: in-flight write re-synced after a crash", test_persist_intent_resync);
+	CU_add_test(s, "persist: intent bits clear after 5 s idle", test_persist_tick);
+	CU_add_test(s, "persist: degraded grains survive restarts", test_persist_degraded_restart);
+	CU_add_test(s, "persist: a rejoined member carries the bitmaps", test_persist_rejoin_gets_bitmaps);
+	CU_add_test(s, "persist: failed flush rebuilds everything across a restart", test_persist_flush_failure);
+	CU_add_test(s, "persist: metadata write failure ejects everywhere", test_persist_meta_failure);
+	CU_add_test(s, "persist: randomized crash model", test_persist_model);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
 	int failed = CU_get_number_of_failures();

@@ -36,6 +36,25 @@
  * commit fails, another Nexus owns the volume: this one is fenced and fails every I/O
  * with -ESTALE from then on. The in-sync set is never committed empty: when every
  * in-sync member fails, the I/O fails and the set is unchanged.
+ *
+ * Persistent bitmaps (spec 5.6, opts.persist). Each member keeps a hidden metadata range
+ * of SDS_NEXUS_META_BLOCKS blocks at the front of its namespace; client block b lives at
+ * member block SDS_NEXUS_META_BLOCKS + b, so growing a volume never moves the metadata.
+ * The range holds two header copies (slot table, generation) and, per 64 KiB grain:
+ *   write-intent bitmap  a bit is written (FUA) to every member that receives writes
+ *                        before the first write to a clean grain; it is cleared only
+ *                        after the grain was idle SDS_NEXUS_INTENT_IDLE_MS and every
+ *                        member flushed it (sds_nexus_tick). After a Nexus crash,
+ *                        sds_nexus_start re-syncs exactly those grains from one in-sync
+ *                        member to the others, before any client I/O;
+ *   degraded bitmaps     the grains each OUT member misses, written lazily: an intent bit
+ *                        is never cleared before the degraded bits of its grain are
+ *                        durable, and on restart every intent grain counts as degraded for
+ *                        every OUT member, so rebuild state survives a restart.
+ * Bitmap blocks carry the metadata id, their slot's incarnation and a CRC: stale blocks
+ * read as clear, torn blocks as fully set (conservative). A member that fails a metadata
+ * write is ejected from every PG. A member rejoining the in-sync set first gets the
+ * current bitmaps, so any in-sync member can serve them after a failover.
  */
 #ifndef SDS_NEXUS_H
 #define SDS_NEXUS_H
@@ -51,6 +70,12 @@
 #define SDS_NEXUS_MAX_MEMBERS    5u     /* replicas per PG (R <= 5) */
 #define SDS_NEXUS_MAX_TRACKED    16u    /* distinct members with a degraded bitmap */
 #define SDS_NEXUS_GRAIN_BLOCKS   16u    /* 64 KiB: degraded / rebuild unit (spec 3.1) */
+#define SDS_NEXUS_FUA            1u     /* write flag: durable on completion (= SDS_IO_FUA) */
+
+/* Persist mode: hidden range at the front of every member (2 headers + 17 bitmap slots). */
+#define SDS_NEXUS_META_BLOCKS        1115136ull     /* 4.25 GiB of thin address space */
+#define SDS_NEXUS_MAX_PERSIST_BLOCKS (1ull << 34)   /* 64 TiB: largest persistent volume */
+#define SDS_NEXUS_INTENT_IDLE_MS     5000u          /* intent bits clear after 5 s idle */
 
 struct sds_nexus;
 
@@ -99,6 +124,22 @@ struct sds_nexus_opts {
 	const struct sds_nexus_target *target; /* default for every PG; may be NULL */
 	sds_nexus_commit_fn commit_in_sync;    /* NULL: membership changes always commit */
 	void *commit_ctx;
+	bool persist;                   /* persistent bitmaps; I/O waits for sds_nexus_start */
+};
+
+/* A PG's committed in-sync set, as the control plane recorded it. */
+struct sds_nexus_pg_in_sync {
+	uint32_t count;
+	uint32_t ids[SDS_NEXUS_MAX_MEMBERS];
+};
+
+struct sds_nexus_recovery {
+	uint64_t header_seq;            /* header generation found (0: new volume) */
+	uint64_t intent_grains;         /* grains with a write-intent bit */
+	uint64_t resync_grains;         /* intent grains copied to the other in-sync members */
+	uint64_t degraded_grains;       /* grains OUT members still need, after recovery */
+	uint64_t torn_blocks;           /* bitmap blocks that failed their CRC (read as set) */
+	uint32_t ejected;               /* members that failed during recovery */
 };
 
 struct sds_nexus_stats {
@@ -116,6 +157,12 @@ struct sds_nexus_stats {
 	uint64_t rebuild_grains;      /* grains copied by sds_nexus_rebuild */
 	uint64_t rebuild_zero_skips;  /* zero grains not written to a fresh member */
 	uint64_t rejoins;             /* members that became IN_SYNC again */
+	uint64_t intent_sets;         /* grains whose intent bit was set (persist mode) */
+	uint64_t intent_persists;     /* synchronous intent flushes before a write */
+	uint64_t intent_clears;       /* bitmap blocks whose intent bits were cleared */
+	uint64_t meta_writes;         /* metadata blocks written to members */
+	uint64_t meta_failures;       /* members ejected after a metadata write failed */
+	uint64_t header_writes;
 };
 
 /* Spec 3.1: pg_count = clamp(ceil(size_bytes / 64 GiB), 1, 256). */
@@ -133,12 +180,32 @@ uint32_t sds_nexus_segment_to_pg(const uint8_t volume_uuid[16], uint64_t segment
 int sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts);
 void sds_nexus_destroy(struct sds_nexus *n);
 
+/*
+ * Persist mode only, after the members of every PG are set and before any I/O (which
+ * fails with -EAGAIN until then).
+ *   in_sync == NULL: a new volume. Writes fresh metadata to every member.
+ *   otherwise: in_sync[pg] (one entry per PG) is the committed in-sync set. Reads the
+ *   newest header and the bitmaps from the members, makes every member not in the set
+ *   OUT with the grains it misses, re-syncs every grain with a write-intent bit and
+ *   writes the new state. Members that fail are ejected. -EUCLEAN: no valid header;
+ *   -EIO: a PG would lose its last in-sync member.
+ */
+int sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
+		    struct sds_nexus_recovery *rs);
+/*
+ * Housekeeping, about once a second, with a monotonic clock: in persist mode clears the
+ * intent bits of grains idle for SDS_NEXUS_INTENT_IDLE_MS (degraded bits, then a flush of
+ * every member, then the clear). Returns 0 or the error of that flush.
+ */
+int sds_nexus_tick(struct sds_nexus *n, uint64_t now_ms);
+
 /* Route one PG to a single local in-sync member with id 0 (unreplicated). */
 int sds_nexus_set_target(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_target *target);
 
 /*
  * Replace a PG's members, all IN_SYNC (the control plane's view after an election).
  * Degraded bitmaps of ids that are no longer a member of any PG are dropped.
+ * Persist mode: only before sds_nexus_start (-EBUSY after).
  */
 int sds_nexus_set_members(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m,
 			  uint32_t count);
