@@ -1,4 +1,4 @@
-module sds/controlplane
+module nuvex/controlplane
 
 go 1.26.0
 

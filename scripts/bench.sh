@@ -2,9 +2,9 @@
 # Standard storage benchmarks (spec 12.1 performance gates) against an SPDK bdev.
 #
 #   scripts/bench.sh                          # bdevperf, RAM disk, no hugepages (dev/WSL2)
-#   SDS_BENCH_RUNTIME=30 scripts/bench.sh
-#   SDS_BENCH_TOOL=fio scripts/bench.sh       # fio + SPDK plugin; needs hugepages (servers)
-#   SDS_BENCH_JSON=nvme.json SDS_BENCH_BDEV=Nvme0n1 SDS_BENCH_TOOL=fio scripts/bench.sh
+#   NVX_BENCH_RUNTIME=30 scripts/bench.sh
+#   NVX_BENCH_TOOL=fio scripts/bench.sh       # fio + SPDK plugin; needs hugepages (servers)
+#   NVX_BENCH_JSON=nvme.json NVX_BENCH_BDEV=Nvme0n1 NVX_BENCH_TOOL=fio scripts/bench.sh
 #
 # Six profiles: 4k random read/write at QD1 (latency) and QD128 (IOPS), 128k
 # sequential read/write at QD32 (bandwidth). Results: build/bench/<UTC>-<sha>-<tool>.json
@@ -14,11 +14,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPDK="$ROOT/third_party/spdk"
-TOOL="${SDS_BENCH_TOOL:-bdevperf}"
-JSONCFG="${SDS_BENCH_JSON:-$ROOT/tests/bench/bdev.json}"
-BDEV="${SDS_BENCH_BDEV:-Malloc0}"
-RUNTIME="${SDS_BENCH_RUNTIME:-5}"
-MEM="${SDS_BENCH_MEM:-2048}"
+TOOL="${NVX_BENCH_TOOL:-bdevperf}"
+JSONCFG="${NVX_BENCH_JSON:-$ROOT/tests/bench/bdev.json}"
+BDEV="${NVX_BENCH_BDEV:-Malloc0}"
+RUNTIME="${NVX_BENCH_RUNTIME:-5}"
+MEM="${NVX_BENCH_MEM:-2048}"
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 out="$ROOT/build/bench"; mkdir -p "$out"
@@ -53,7 +53,7 @@ fio)
       --runtime="$RUNTIME" --norandommap=1 --randrepeat=0 --rw="$rw" --bs="$bs" --iodepth="$qd"
   done <<<"$PROFILES"
   ;;
-*) echo "unknown SDS_BENCH_TOOL=$TOOL (bdevperf|fio)"; exit 2 ;;
+*) echo "unknown NVX_BENCH_TOOL=$TOOL (bdevperf|fio)"; exit 2 ;;
 esac
 
 python3 - "$TOOL" "$tmp" "$res" "$sha" "$BDEV" "$RUNTIME" <<'PY'

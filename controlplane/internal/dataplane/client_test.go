@@ -45,7 +45,7 @@ func reply(req map[string]any, result any) string {
 
 func TestCallSendsParams(t *testing.T) {
 	sock := fakeServer(t, func(req map[string]any) string {
-		if req["method"] != "sds_vol_create" {
+		if req["method"] != "nvx_vol_create" {
 			t.Errorf("method = %v", req["method"])
 		}
 		p, ok := req["params"].(map[string]any)
@@ -62,7 +62,7 @@ func TestCallSendsParams(t *testing.T) {
 	}
 	defer c.Close()
 	var name string
-	if err := c.Call("sds_vol_create", map[string]any{"name": "vol1", "size_mb": 1024}, &name); err != nil {
+	if err := c.Call("nvx_vol_create", map[string]any{"name": "vol1", "size_mb": 1024}, &name); err != nil {
 		t.Fatal(err)
 	}
 	if name != "vol1" {
@@ -83,7 +83,7 @@ func TestCallOmitsNilParams(t *testing.T) {
 	}
 	defer c.Close()
 	var ok bool
-	if err := c.Call("sds_vol_list", nil, &ok); err != nil {
+	if err := c.Call("nvx_vol_list", nil, &ok); err != nil {
 		t.Fatal(err)
 	}
 	if !ok {
@@ -105,7 +105,7 @@ func TestCallSkipsNotificationsAndReturnsRPCError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	err = c.Call("sds_vol_create", map[string]any{"name": "vol1"}, nil)
+	err = c.Call("nvx_vol_create", map[string]any{"name": "vol1"}, nil)
 	var rpcErr *RPCError
 	if !errors.As(err, &rpcErr) {
 		t.Fatalf("err = %v, want *RPCError", err)
@@ -128,7 +128,7 @@ func TestCallDecodesVolumeList(t *testing.T) {
 	}
 	defer c.Close()
 	var vols []Volume
-	if err := c.Call("sds_vol_list", nil, &vols); err != nil {
+	if err := c.Call("nvx_vol_list", nil, &vols); err != nil {
 		t.Fatal(err)
 	}
 	if len(vols) != 1 || vols[0].Name != "vol1" || vols[0].PGCount != 1 {
@@ -146,7 +146,7 @@ func TestCallTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	err = c.Call("sds_vol_list", nil, nil)
+	err = c.Call("nvx_vol_list", nil, nil)
 	var nerr net.Error
 	if !errors.As(err, &nerr) || !nerr.Timeout() {
 		t.Fatalf("err = %v, want a timeout", err)

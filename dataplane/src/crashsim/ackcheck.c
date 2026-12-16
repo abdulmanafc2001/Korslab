@@ -1,5 +1,5 @@
-#include "sds/ackcheck.h"
-#include "sds/crashsim.h"
+#include "nuvex/ackcheck.h"
+#include "nuvex/crashsim.h"
 
 #include "spdk/crc32.h"
 
@@ -15,7 +15,7 @@ struct ac_block {
 	bool dirty;         /* touched since last verify */
 };
 
-struct sds_ackcheck {
+struct nvx_ackcheck {
 	uint64_t num_blocks;
 	struct ac_block *b;
 	uint64_t *dirty;    /* list of dirty LBAs */
@@ -23,17 +23,17 @@ struct sds_ackcheck {
 };
 
 uint32_t
-sds_crc32c_block(const void *buf4k)
+nvx_crc32c_block(const void *buf4k)
 {
-	return spdk_crc32c_update(buf4k, SDS_CS_BLOCK_SIZE, ~0u) ^ ~0u;
+	return spdk_crc32c_update(buf4k, NVX_CS_BLOCK_SIZE, ~0u) ^ ~0u;
 }
 
-struct sds_ackcheck *
-sds_ackcheck_create(uint64_t num_blocks)
+struct nvx_ackcheck *
+nvx_ackcheck_create(uint64_t num_blocks)
 {
-	struct sds_ackcheck *ac = calloc(1, sizeof(*ac));
-	static const uint8_t zero[SDS_CS_BLOCK_SIZE];
-	uint32_t zcrc = sds_crc32c_block(zero);
+	struct nvx_ackcheck *ac = calloc(1, sizeof(*ac));
+	static const uint8_t zero[NVX_CS_BLOCK_SIZE];
+	uint32_t zcrc = nvx_crc32c_block(zero);
 
 	if (!ac) {
 		return NULL;
@@ -42,7 +42,7 @@ sds_ackcheck_create(uint64_t num_blocks)
 	ac->b = calloc(num_blocks, sizeof(*ac->b));
 	ac->dirty = calloc(num_blocks, sizeof(*ac->dirty));
 	if (!ac->b || !ac->dirty) {
-		sds_ackcheck_destroy(ac);
+		nvx_ackcheck_destroy(ac);
 		return NULL;
 	}
 	for (uint64_t i = 0; i < num_blocks; i++) {
@@ -52,7 +52,7 @@ sds_ackcheck_create(uint64_t num_blocks)
 }
 
 void
-sds_ackcheck_destroy(struct sds_ackcheck *ac)
+nvx_ackcheck_destroy(struct nvx_ackcheck *ac)
 {
 	if (!ac) {
 		return;
@@ -68,7 +68,7 @@ sds_ackcheck_destroy(struct sds_ackcheck *ac)
 }
 
 static void
-mark_dirty(struct sds_ackcheck *ac, uint64_t lba)
+mark_dirty(struct nvx_ackcheck *ac, uint64_t lba)
 {
 	if (!ac->b[lba].dirty) {
 		ac->b[lba].dirty = true;
@@ -77,7 +77,7 @@ mark_dirty(struct sds_ackcheck *ac, uint64_t lba)
 }
 
 int
-sds_ackcheck_on_write_ack(struct sds_ackcheck *ac, uint64_t lba, uint32_t nblocks, const void *buf, int durable)
+nvx_ackcheck_on_write_ack(struct nvx_ackcheck *ac, uint64_t lba, uint32_t nblocks, const void *buf, int durable)
 {
 	const uint8_t *p = buf;
 
@@ -86,7 +86,7 @@ sds_ackcheck_on_write_ack(struct sds_ackcheck *ac, uint64_t lba, uint32_t nblock
 	}
 	for (uint32_t i = 0; i < nblocks; i++) {
 		struct ac_block *b = &ac->b[lba + i];
-		uint32_t crc = sds_crc32c_block(p + (size_t)i * SDS_CS_BLOCK_SIZE);
+		uint32_t crc = nvx_crc32c_block(p + (size_t)i * NVX_CS_BLOCK_SIZE);
 
 		mark_dirty(ac, lba + i);
 		if (durable) {
@@ -110,7 +110,7 @@ sds_ackcheck_on_write_ack(struct sds_ackcheck *ac, uint64_t lba, uint32_t nblock
 }
 
 void
-sds_ackcheck_set_durable(struct sds_ackcheck *ac, uint64_t lba, uint32_t crc)
+nvx_ackcheck_set_durable(struct nvx_ackcheck *ac, uint64_t lba, uint32_t crc)
 {
 	if (lba < ac->num_blocks) {
 		ac->b[lba].durable = crc;
@@ -119,7 +119,7 @@ sds_ackcheck_set_durable(struct sds_ackcheck *ac, uint64_t lba, uint32_t crc)
 }
 
 void
-sds_ackcheck_on_flush_ack(struct sds_ackcheck *ac)
+nvx_ackcheck_on_flush_ack(struct nvx_ackcheck *ac)
 {
 	for (uint64_t i = 0; i < ac->ndirty; i++) {
 		struct ac_block *b = &ac->b[ac->dirty[i]];
@@ -146,8 +146,8 @@ acceptable(const struct ac_block *b, uint32_t crc)
 }
 
 static int
-check_one(struct sds_ackcheck *ac, uint64_t lba, uint8_t *buf, sds_ackcheck_read_fn read_fn, void *ctx,
-	  struct sds_ackcheck_report *rep)
+check_one(struct nvx_ackcheck *ac, uint64_t lba, uint8_t *buf, nvx_ackcheck_read_fn read_fn, void *ctx,
+	  struct nvx_ackcheck_report *rep)
 {
 	struct ac_block *b = &ac->b[lba];
 	uint32_t crc;
@@ -156,7 +156,7 @@ check_one(struct sds_ackcheck *ac, uint64_t lba, uint8_t *buf, sds_ackcheck_read
 	if (rc) {
 		return rc;
 	}
-	crc = sds_crc32c_block(buf);
+	crc = nvx_crc32c_block(buf);
 	rep->blocks_checked++;
 	if (!acceptable(b, crc)) {
 		if (rep->violations++ == 0) {
@@ -173,10 +173,10 @@ check_one(struct sds_ackcheck *ac, uint64_t lba, uint8_t *buf, sds_ackcheck_read
 }
 
 int
-sds_ackcheck_verify(struct sds_ackcheck *ac, int full, sds_ackcheck_read_fn read_fn, void *ctx,
-		    struct sds_ackcheck_report *rep)
+nvx_ackcheck_verify(struct nvx_ackcheck *ac, int full, nvx_ackcheck_read_fn read_fn, void *ctx,
+		    struct nvx_ackcheck_report *rep)
 {
-	uint8_t *buf = malloc(SDS_CS_BLOCK_SIZE);
+	uint8_t *buf = malloc(NVX_CS_BLOCK_SIZE);
 	int rc = 0;
 
 	memset(rep, 0, sizeof(*rep));

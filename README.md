@@ -1,6 +1,37 @@
-# Custom C / SPDK Distributed Storage Engine
+<p align="center">
+  <img src="docs/assets/nuvex-icon.png" alt="Nuvex" width="220">
+</p>
 
-Specification: `docs/Low-Level Architecture_ Custom C_SPDK Distributed Storage System v4.3.pdf`
+# Nuvex
+
+**Nuvex is a distributed block storage system written in C and Go, built on SPDK.**
+It pools the NVMe, SSD and HDD disks of many servers into one storage cluster and serves
+virtual disks (volumes) to Kubernetes pods, virtual machines and bare-metal hosts over
+NVMe/TCP. Every volume is kept in several copies on different servers, so a disk or a whole
+server can fail without losing data or stopping I/O.
+
+### What it does
+- **Fast data path:** C11 + SPDK (user-space NVMe, polling, no kernel in the I/O path).
+- **Volumes:** thin or thick, any size, grown online while hosts stay connected.
+- **Snapshots, clones and restore:** grain-level copy-on-write (64 KiB grains).
+- **Tiers:** NVMe, SSD and HDD disks in one pool; each volume picks its tier.
+- **Crash safety:** a write-intent journal with CRC checks; every recovery path is tested
+  by a crash simulator (10,000+ power-cut cycles, zero data errors).
+- **Replication (Nexus):** each volume is split into 256 MiB segments spread over placement
+  groups; every write goes to all copies in parallel. A failed or slow copy is dropped
+  within seconds and later catches up by copying only the pieces it missed.
+- **Control plane:** Go agent and `nuvctl` CLI, cluster state in etcd, rack-aware placement
+  (Jump Hash + weighted HRW).
+
+### Status
+| Phase | What | State |
+|---|---|---|
+| 0 | Tooling, crash simulator, on-disk format | done |
+| 1 | Single-node pool: journal, volumes, multi-disk tiers, snapshots/clones, online grow | done |
+| 2 | Replication: Nexus engine, persistent bitmaps, remote copies over NVMe/TCP | in progress |
+| 2+ | etcd-driven membership, fencing, CSI driver, erasure coding, RWX (NFS) | planned |
+
+Specification: `docs/Low-Level Architecture_ Nuvex Distributed Storage System v4.3.pdf`
 (generated from `docs/src/build_spec_v4.3.py`).
 
 ## Layout
@@ -29,23 +60,25 @@ Requires Go 1.26+ for the control plane.
 ## Tools
 | Command | What |
 |---|---|
-| `build/sds_dataplane -r sock` | storage node daemon: pool volumes (`sds_pool_open {path, data_paths}`, `sds_pool_add_disk {path, tier, metadata_mirror?}`, `sds_vol_create {name, size_mb, tier?, thick?}`, `sds_vol_snapshot {volume, name}`, `sds_vol_clone {snapshot, name}`, `sds_vol_restore {volume, snapshot}`, `sds_vol_grow {name, size_mb}`, `sds_vol_delete\|list`, `sds_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
+| `build/nuvex-dataplane -r sock` | storage node daemon: pool volumes (`nvx_pool_open {path, data_paths}`, `nvx_pool_add_disk {path, tier, metadata_mirror?}`, `nvx_vol_create {name, size_mb, tier?, thick?}`, `nvx_vol_snapshot {volume, name}`, `nvx_vol_clone {snapshot, name}`, `nvx_vol_restore {volume, snapshot}`, `nvx_vol_grow {name, size_mb}`, `nvx_vol_delete\|list`, `nvx_pool_info`), NVMe-oF/TCP target (`nvmf_*`), crash-sim bdev |
 | `scripts/rpc_call.py -s sock METHOD '{json}'` | call any data-plane RPC |
-| `scripts/rpc_call.py -s sock sds_nexus_info '{"name":"vol1"}'` | show a volume's Nexus: UUID, 256 MiB segments, PG count and the target of each PG (`sds_nexus_list` for all volumes) |
-| `build/sds-ctl --rpc sock volume ...` | data-plane volume CLI: `create --name vol1 --size 100GiB [--tier nvme\|ssd\|hdd] [--thick]`, `list`, `info vol1`, `snapshot vol1 snap1`, `clone snap1 clone1`, `restore vol1 snap1`, `grow vol1 200GiB`, `delete vol1` (`--json` for raw results) |
-| `build/sds-ctl --rpc sock nexus list\|info` | Nexus UUID, 256 MiB segment size, PG count and per-PG targets from the CLI |
-| `build/sds-ctl --rpc sock pool info\|add-disk\|open` | inspect pool/disks, add a data disk (`--mirror`: it also keeps the second copy of the journal and checkpoints), or open/recover a pool (format a new Tier 0 with `sds_disk format` + `sds_disk pool-create` first) |
-| `build/sds_disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
-| `build/sds_disk pool-create <dev>` | create an empty pool on a `--tier0` disk |
-| `build/sds_disk pool-info <dev> [dev...]` | open a pool from all its disks, any order (runs recovery); list disks and volumes |
-| `build/sds_disk pool-add-disk <pool devs...> --add <dev> --tier nvme\|ssd\|hdd` | format a disk as a data disk of the pool (NVMe, SSD or HDD) and add it |
-| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD + NVMe-mirror pool over NVMe/TCP: the Go CLI creates/lists/snapshots/clones/restores/deletes a volume, every volume reports its Nexus (UUID, 256 MiB segments, PG count), a 100 GiB thin volume derives two PGs, an I/O across the 256 MiB segment boundary is split and verified, ext4 image written, snapshot taken and the volume overwritten, target killed, the primary's checkpoint headers and whole journal ring destroyed, checkpoint and journal recovered from the metadata mirror, volume + snapshot verified file by file, clone written, snapshot writes refused, volume restored from the snapshot, volume grown online from 1 GiB to 1.5 GiB while a host stays connected (it sees the new size via the NVMe AEN; data past the old end verified; shrink refused), clone and snapshot deleted. `SDS_HUGE=1` uses real hugepages (servers, k8s pods) |
-| `build/sds_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
-| `build/sds-agent` | node agent: registers the node in etcd, keeps a liveness lease |
-| `build/sds-ctl node list` | cluster membership and liveness |
-| `build/sds-ctl placement show --size 1TiB` | dry run of Jump Hash + HRW placement |
+| `scripts/rpc_call.py -s sock nvx_nexus_info '{"name":"vol1"}'` | show a volume's Nexus: UUID, 256 MiB segments, PG count and the target of each PG (`nvx_nexus_list` for all volumes) |
+| `scripts/rpc_call.py -s sock nvx_rvol_create '{json}'` | replicated volume: `{name, size_mb, members:[{id, shard} or {id, trid}], in_sync?, io_timeout_ms?}`; `shard` is a local volume, `trid` a remote copy over NVMe/TCP. Writes go to every in-sync copy in parallel; a failed copy is dropped, reconnected every 5 s and rebuilt. `nvx_rvol_info {name}` shows the members and in-sync sets, `nvx_rvol_delete {name}` removes it |
+| `build/nuvctl --rpc sock volume ...` | data-plane volume CLI: `create --name vol1 --size 100GiB [--tier nvme\|ssd\|hdd] [--thick]`, `list`, `info vol1`, `snapshot vol1 snap1`, `clone snap1 clone1`, `restore vol1 snap1`, `grow vol1 200GiB`, `delete vol1` (`--json` for raw results) |
+| `build/nuvctl --rpc sock nexus list\|info` | Nexus UUID, 256 MiB segment size, PG count and per-PG targets from the CLI |
+| `build/nuvctl --rpc sock pool info\|add-disk\|open` | inspect pool/disks, add a data disk (`--mirror`: it also keeps the second copy of the journal and checkpoints), or open/recover a pool (format a new Tier 0 with `nuvex-disk format` + `nuvex-disk pool-create` first) |
+| `build/nuvex-disk format\|inspect\|alloc\|free <dev>` | on-disk format v1: format a disk or image, inspect layout, test slab allocation |
+| `build/nuvex-disk pool-create <dev>` | create an empty pool on a `--tier0` disk |
+| `build/nuvex-disk pool-info <dev> [dev...]` | open a pool from all its disks, any order (runs recovery); list disks and volumes |
+| `build/nuvex-disk pool-add-disk <pool devs...> --add <dev> --tier nvme\|ssd\|hdd` | format a disk as a data disk of the pool (NVMe, SSD or HDD) and add it |
+| `make e2e-repl` (`scripts/test-repl.sh`) | three data planes on one machine, one 3-copy replicated volume over NVMe/TCP: data on every copy, kill -9 of a copy (writes go on, the copy rejoins and is rebuilt), loss of unflushed writes, a frozen copy (SIGSTOP: dropped after `io_timeout`, writes keep flowing while it is reconnected), kill -9 of the Nexus and restart, bdevperf for replicated vs plain volumes |
+| `make e2e` (`scripts/test-nvmf-volume.sh`) | thin volume on an NVMe + HDD + NVMe-mirror pool over NVMe/TCP: the Go CLI creates/lists/snapshots/clones/restores/deletes a volume, every volume reports its Nexus (UUID, 256 MiB segments, PG count), a 100 GiB thin volume derives two PGs, an I/O across the 256 MiB segment boundary is split and verified, ext4 image written, snapshot taken and the volume overwritten, target killed, the primary's checkpoint headers and whole journal ring destroyed, checkpoint and journal recovered from the metadata mirror, volume + snapshot verified file by file, clone written, snapshot writes refused, volume restored from the snapshot, volume grown online from 1 GiB to 1.5 GiB while a host stays connected (it sees the new size via the NVMe AEN; data past the old end verified; shrink refused), clone and snapshot deleted. `NVX_HUGE=1` uses real hugepages (servers, k8s pods) |
+| `build/nvx_crashsim_stress` | crash-cycle stress through the SPDK bdev stack |
+| `build/nuvex-agent` | node agent: registers the node in etcd, keeps a liveness lease |
+| `build/nuvctl node list` | cluster membership and liveness |
+| `build/nuvctl placement show --size 1TiB` | dry run of Jump Hash + HRW placement |
 | `scripts/demo-cluster.sh start` | local etcd + 6 agents in 3 racks |
-| `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`SDS_BENCH_TOOL=fio`, needs hugepages) |
+| `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`NVX_BENCH_TOOL=fio`, needs hugepages) |
 
 ## Rules for the I/O hot path (spec Section 2)
 - No mutexes, blocking syscalls or `malloc()` on the I/O path; use SPDK mempools and message passing.

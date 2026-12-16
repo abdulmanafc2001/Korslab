@@ -3,8 +3,8 @@
  * per-PG target routing, group-commit preparation, flush de-duplication and errors;
  * replication: in-sync set, ejection, fencing, read failover, rebuild (spec 5.5-5.8).
  */
-#include "sds/nexus.h"
-#include "sds/rng.h"
+#include "nuvex/nexus.h"
+#include "nuvex/rng.h"
 
 #include <CUnit/Basic.h>
 #include <errno.h>
@@ -14,8 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BS SDS_BLOCK_SIZE
-#define SEG_BLOCKS SDS_NEXUS_SEGMENT_BLOCKS
+#define BS NVX_BLOCK_SIZE
+#define SEG_BLOCKS NVX_NEXUS_SEGMENT_BLOCKS
 
 /* A 16-byte binary volume UUID (0b5c3a5e-6a3e-4d43-9a43-0c1f6f1c7a11). */
 static const uint8_t g_uuid[16] = {
@@ -118,10 +118,10 @@ fake_flush(void *ctx)
 	return 0;
 }
 
-static struct sds_nexus_target
+static struct nvx_nexus_target
 fake_target(struct fake *f)
 {
-	return (struct sds_nexus_target){
+	return (struct nvx_nexus_target){
 		.ctx = f,
 		.read = fake_read,
 		.write = fake_write,
@@ -143,39 +143,39 @@ static void
 test_hash_parity(void)
 {
 	/* Vectors generated with controlplane/internal/placement (same UUID bytes). */
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 0), 0x36a4ef80e265da4dull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 1), 0xd2d246315fd93ddcull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 2), 0x82603a7172a1a9afull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 3), 0x369fe085029c641aull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 7), 0x94e17aa8ca34a1a3ull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 15), 0x715a0e3d160bccfeull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 16), 0x618a2013a2343c9cull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 255), 0x9c611f77e7722bbcull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 256), 0x0649c034d21e95c9ull);
-	CU_ASSERT_EQUAL(sds_nexus_segment_key(g_uuid, 4096), 0x6232d74438a64a5eull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 0), 0x36a4ef80e265da4dull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 1), 0xd2d246315fd93ddcull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 2), 0x82603a7172a1a9afull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 3), 0x369fe085029c641aull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 7), 0x94e17aa8ca34a1a3ull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 15), 0x715a0e3d160bccfeull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 16), 0x618a2013a2343c9cull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 255), 0x9c611f77e7722bbcull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 256), 0x0649c034d21e95c9ull);
+	CU_ASSERT_EQUAL(nvx_nexus_segment_key(g_uuid, 4096), 0x6232d74438a64a5eull);
 
-	CU_ASSERT_EQUAL(sds_nexus_jump_hash(0, 0), -1);
-	CU_ASSERT_EQUAL(sds_nexus_jump_hash(12345, 1), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_jump_hash(0, 0), -1);
+	CU_ASSERT_EQUAL(nvx_nexus_jump_hash(12345, 1), 0);
 
 	static const uint64_t segs[] = { 0, 1, 2, 3, 7, 15, 16, 255, 256, 4096 };
 	static const uint32_t pg16[] = { 1, 0, 5, 9, 6, 7, 12, 4, 4, 3 };
 	static const uint32_t pg256[] = { 215, 194, 205, 33, 24, 7, 86, 224, 37, 201 };
 
 	for (size_t i = 0; i < sizeof(segs) / sizeof(segs[0]); i++) {
-		CU_ASSERT_EQUAL(sds_nexus_segment_to_pg(g_uuid, segs[i], 16), pg16[i]);
-		CU_ASSERT_EQUAL(sds_nexus_segment_to_pg(g_uuid, segs[i], 256), pg256[i]);
+		CU_ASSERT_EQUAL(nvx_nexus_segment_to_pg(g_uuid, segs[i], 16), pg16[i]);
+		CU_ASSERT_EQUAL(nvx_nexus_segment_to_pg(g_uuid, segs[i], 256), pg256[i]);
 	}
 }
 
 static void
 test_pg_count(void)
 {
-	CU_ASSERT_EQUAL(sds_nexus_pg_count(0), 1);
-	CU_ASSERT_EQUAL(sds_nexus_pg_count(1), 1);
-	CU_ASSERT_EQUAL(sds_nexus_pg_count(64ull << 30), 1);
-	CU_ASSERT_EQUAL(sds_nexus_pg_count((64ull << 30) + 1), 2);
-	CU_ASSERT_EQUAL(sds_nexus_pg_count(1ull << 40), 16);
-	CU_ASSERT_EQUAL(sds_nexus_pg_count(100ull << 40), 256);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count(0), 1);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count(1), 1);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count(64ull << 30), 1);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count((64ull << 30) + 1), 2);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count(1ull << 40), 16);
+	CU_ASSERT_EQUAL(nvx_nexus_pg_count(100ull << 40), 256);
 }
 
 /* ================================================================ routing */
@@ -186,13 +186,13 @@ test_split_at_segment_boundary(void)
 		.window_start = SEG_BLOCKS - 100,
 		.window_blocks = 200,
 	};
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = {
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = {
 		.size_blocks = 4 * SEG_BLOCKS,
 		.target = &t,
 	};
-	struct sds_nexus *n = NULL;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n = NULL;
+	struct nvx_nexus_stats st;
 	uint8_t *in = malloc(200 * BS), *out = malloc(200 * BS);
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(in);
@@ -200,10 +200,10 @@ test_split_at_segment_boundary(void)
 	f.data = calloc(200, BS);
 	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data);
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 	fill_pattern(in, 200 * BS, 3);
 
-	CU_ASSERT_EQUAL(sds_nexus_write(n, f.window_start, 200, in, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, f.window_start, 200, in, 0), 0);
 	CU_ASSERT_EQUAL(f.nwrite, 2);
 	CU_ASSERT_EQUAL(f.write_log[0].lba, f.window_start);
 	CU_ASSERT_EQUAL(f.write_log[0].nblocks, 100);
@@ -212,7 +212,7 @@ test_split_at_segment_boundary(void)
 	CU_ASSERT_EQUAL(memcmp(f.data, in, 200 * BS), 0);
 
 	memset(out, 0, 200 * BS);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, f.window_start, 200, out), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, f.window_start, 200, out), 0);
 	CU_ASSERT_EQUAL(f.nread, 2);
 	CU_ASSERT_EQUAL(f.read_log[0].lba, f.window_start);
 	CU_ASSERT_EQUAL(f.read_log[0].nblocks, 100);
@@ -220,7 +220,7 @@ test_split_at_segment_boundary(void)
 	CU_ASSERT_EQUAL(f.read_log[1].nblocks, 100);
 	CU_ASSERT_EQUAL(memcmp(out, in, 200 * BS), 0);
 
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.reads, 1);
 	CU_ASSERT_EQUAL(st.writes, 1);
 	CU_ASSERT_EQUAL(st.split_ios, 2);
@@ -229,7 +229,7 @@ test_split_at_segment_boundary(void)
 	CU_ASSERT_EQUAL(st.bytes_written, 200ull * BS);
 	CU_ASSERT_EQUAL(st.bytes_read, 200ull * BS);
 
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	free(in);
 	free(out);
 	free(f.data);
@@ -242,20 +242,20 @@ test_prepare_split_and_flush_dedup(void)
 		.window_start = SEG_BLOCKS - 10,
 		.window_blocks = 20,
 	};
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = {
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = {
 		.size_blocks = 4 * SEG_BLOCKS,
 		.pg_count = 4,
 		.target = &t,
 	};
-	struct sds_nexus *n = NULL;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n = NULL;
+	struct nvx_nexus_stats st;
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data = calloc(20, BS));
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(n, f.window_start, 20), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(n, f.window_start, 20), 0);
 	CU_ASSERT_EQUAL(f.nprepare, 2);
 	CU_ASSERT_EQUAL(f.prepare_log[0].lba, f.window_start);
 	CU_ASSERT_EQUAL(f.prepare_log[0].nblocks, 10);
@@ -263,15 +263,15 @@ test_prepare_split_and_flush_dedup(void)
 	CU_ASSERT_EQUAL(f.prepare_log[1].nblocks, 10);
 
 	/* Four PGs, all pointing at the same target: one flush is enough. */
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
 	CU_ASSERT_EQUAL(f.nflush, 1);
 
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.prepares, 1);
 	CU_ASSERT_EQUAL(st.flushes, 1);
 	CU_ASSERT_EQUAL(st.segments, 2); /* two prepare children; flush does not route */
 
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	free(f.data);
 }
 
@@ -279,12 +279,12 @@ static void
 test_multiple_targets(void)
 {
 	struct fake f[4] = {};
-	struct sds_nexus_target t[4];
-	struct sds_nexus_opts o = {
+	struct nvx_nexus_target t[4];
+	struct nvx_nexus_opts o = {
 		.size_blocks = 64 * SEG_BLOCKS,
 		.pg_count = 4,
 	};
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus *n = NULL;
 	uint64_t seg_for_pg[4];
 	uint8_t data[4][BS], out[BS];
 
@@ -294,7 +294,7 @@ test_multiple_targets(void)
 		t[i] = fake_target(&f[i]);
 	}
 	for (uint64_t s = 0; s < 64; s++) {
-		uint32_t pg = sds_nexus_segment_to_pg(g_uuid, s, 4);
+		uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, 4);
 
 		if (seg_for_pg[pg] == UINT64_MAX) {
 			seg_for_pg[pg] = s;
@@ -307,29 +307,29 @@ test_multiple_targets(void)
 		CU_ASSERT_PTR_NOT_NULL_FATAL(f[i].data = calloc(1, BS));
 		fill_pattern(data[i], BS, (unsigned)i + 1);
 	}
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 	for (uint32_t pg = 0; pg < 4; pg++) {
-		CU_ASSERT_EQUAL_FATAL(sds_nexus_set_target(n, pg, &t[pg]), 0);
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_target(n, pg, &t[pg]), 0);
 	}
 
 	for (int i = 0; i < 4; i++) {
-		CU_ASSERT_EQUAL(sds_nexus_write(n, f[i].window_start, 1, data[i], 0), 0);
+		CU_ASSERT_EQUAL(nvx_nexus_write(n, f[i].window_start, 1, data[i], 0), 0);
 		CU_ASSERT_EQUAL(f[i].nwrite, 1);
 		CU_ASSERT_EQUAL(f[i].write_log[0].lba, f[i].window_start);
 		CU_ASSERT_EQUAL(memcmp(f[i].data, data[i], BS), 0);
 	}
 	for (int i = 0; i < 4; i++) {
-		CU_ASSERT_EQUAL(sds_nexus_read(n, f[i].window_start, 1, out), 0);
+		CU_ASSERT_EQUAL(nvx_nexus_read(n, f[i].window_start, 1, out), 0);
 		CU_ASSERT_EQUAL(f[i].nread, 1);
 		CU_ASSERT_EQUAL(memcmp(out, data[i], BS), 0);
 	}
 	/* Distinct targets: a flush reaches every one. */
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
 	for (int i = 0; i < 4; i++) {
 		CU_ASSERT_EQUAL(f[i].nflush, 1);
 	}
 
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (int i = 0; i < 4; i++) {
 		free(f[i].data);
 	}
@@ -342,12 +342,12 @@ test_random_window(void)
 		.window_start = SEG_BLOCKS - 256,
 		.window_blocks = 512, /* 2 MiB across the boundary */
 	};
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = {
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = {
 		.size_blocks = 4 * SEG_BLOCKS,
 		.target = &t,
 	};
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus *n = NULL;
 	uint8_t *ref, *io;
 	uint32_t seed = 0x9e3779b9;
 
@@ -355,7 +355,7 @@ test_random_window(void)
 	CU_ASSERT_PTR_NOT_NULL_FATAL(io = calloc(f.window_blocks, BS));
 	f.data = ref;
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 
 	for (int i = 0; i < 2000; i++) {
 		uint64_t off = (seed = seed * 1664525u + 1013904223u) % (f.window_blocks - 64);
@@ -365,17 +365,17 @@ test_random_window(void)
 
 		if (seed & 1) {
 			fill_pattern(b, (size_t)len * BS, (unsigned)i);
-			CU_ASSERT_EQUAL_FATAL(sds_nexus_write(n, lba, len, b, 0), 0);
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_write(n, lba, len, b, 0), 0);
 			memcpy(ref + off * BS, b, (size_t)len * BS);
 		} else {
 			memset(b, 0, (size_t)len * BS);
-			CU_ASSERT_EQUAL_FATAL(sds_nexus_read(n, lba, len, b), 0);
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_read(n, lba, len, b), 0);
 			CU_ASSERT_EQUAL(memcmp(b, ref + off * BS, (size_t)len * BS), 0);
 		}
 	}
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
 
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	free(ref);
 	free(io);
 }
@@ -385,70 +385,70 @@ static void
 test_errors(void)
 {
 	struct fake f = { .window_start = 0, .window_blocks = 8 };
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = {
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = {
 		.size_blocks = 8,
 		.target = &t,
 	};
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus *n = NULL;
 	uint8_t buf[8 * BS];
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data = calloc(8, BS));
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
 
-	CU_ASSERT_EQUAL(sds_nexus_create(NULL, &o), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_create(NULL, &o), -EINVAL);
 	o.size_blocks = 0;
-	CU_ASSERT_EQUAL(sds_nexus_create(&n, &o), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_create(&n, &o), -EINVAL);
 	o.size_blocks = 8;
-	o.pg_count = SDS_NEXUS_MAX_PGS + 1;
-	CU_ASSERT_EQUAL(sds_nexus_create(&n, &o), -EINVAL);
+	o.pg_count = NVX_NEXUS_MAX_PGS + 1;
+	CU_ASSERT_EQUAL(nvx_nexus_create(&n, &o), -EINVAL);
 	o.pg_count = 0;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
-	CU_ASSERT_EQUAL(memcmp(sds_nexus_get_uuid(n), g_uuid, 16), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(memcmp(nvx_nexus_get_uuid(n), g_uuid, 16), 0);
 
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 8, 1, buf), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 9, buf, 0), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(n, 8, 1), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, UINT64_MAX, 2, buf), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_set_target(n, 1, &t), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 8, 1, buf), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 9, buf, 0), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(n, 8, 1), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, UINT64_MAX, 2, buf), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_set_target(n, 1, &t), -EINVAL);
 
 	f.fail_write = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 1, buf, 0), -EIO);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 1, buf, 0), -EIO);
 	f.fail_write = 0;
 	f.fail_read = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, buf), -EIO);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 0, 1, buf), -EIO);
 	f.fail_read = 0;
 	f.fail_prepare = -ENOSPC;
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(n, 0, 1), -ENOSPC);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(n, 0, 1), -ENOSPC);
 	f.fail_prepare = 0;
 	f.fail_flush = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), -EIO);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), -EIO);
 	f.fail_flush = 0;
 
 	/* A read-only Nexus refuses writes and preparation but still reads. */
-	struct sds_nexus *ro = NULL;
+	struct nvx_nexus *ro = NULL;
 	o.read_only = true;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&ro, &o), 0);
-	CU_ASSERT_TRUE(sds_nexus_is_read_only(ro));
-	CU_ASSERT_EQUAL(sds_nexus_write(ro, 0, 1, buf, 0), -EROFS);
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(ro, 0, 1), -EROFS);
-	CU_ASSERT_EQUAL(sds_nexus_read(ro, 0, 1, buf), 0);
-	sds_nexus_destroy(ro);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&ro, &o), 0);
+	CU_ASSERT_TRUE(nvx_nexus_is_read_only(ro));
+	CU_ASSERT_EQUAL(nvx_nexus_write(ro, 0, 1, buf, 0), -EROFS);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(ro, 0, 1), -EROFS);
+	CU_ASSERT_EQUAL(nvx_nexus_read(ro, 0, 1, buf), 0);
+	nvx_nexus_destroy(ro);
 
 	/* No target installed: I/O and flush fail with -ENODEV. */
-	struct sds_nexus *empty = NULL;
+	struct nvx_nexus *empty = NULL;
 	o.read_only = false;
 	o.target = NULL;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&empty, &o), 0);
-	CU_ASSERT_EQUAL(sds_nexus_read(empty, 0, 1, buf), -ENODEV);
-	CU_ASSERT_EQUAL(sds_nexus_write(empty, 0, 1, buf, 0), -ENODEV);
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(empty, 0, 1), -ENODEV);
-	CU_ASSERT_EQUAL(sds_nexus_flush(empty), -ENODEV);
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_set_target(empty, 0, &t), 0);
-	CU_ASSERT_EQUAL(sds_nexus_read(empty, 0, 1, buf), 0);
-	sds_nexus_destroy(empty);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&empty, &o), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(empty, 0, 1, buf), -ENODEV);
+	CU_ASSERT_EQUAL(nvx_nexus_write(empty, 0, 1, buf, 0), -ENODEV);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(empty, 0, 1), -ENODEV);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(empty), -ENODEV);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_target(empty, 0, &t), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(empty, 0, 1, buf), 0);
+	nvx_nexus_destroy(empty);
 
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	free(f.data);
 }
 
@@ -456,24 +456,24 @@ static void
 test_getters(void)
 {
 	struct fake f = { .window_start = 0, .window_blocks = 1 };
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = { .size_blocks = 3 };
-	struct sds_nexus *n = NULL;
-	struct sds_nexus_stats st;
-	struct sds_nexus_stats zero = {};
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = { .size_blocks = 3 };
+	struct nvx_nexus *n = NULL;
+	struct nvx_nexus_stats st;
+	struct nvx_nexus_stats zero = {};
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data = calloc(1, BS));
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
 	o.target = &t;
 	o.pg_count = 7;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
-	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 7);
-	CU_ASSERT_EQUAL(sds_nexus_get_size_blocks(n), 3);
-	CU_ASSERT_FALSE(sds_nexus_is_read_only(n));
-	CU_ASSERT_EQUAL(memcmp(sds_nexus_get_uuid(n), g_uuid, 16), 0);
-	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 7);
+	CU_ASSERT_EQUAL(nvx_nexus_get_size_blocks(n), 3);
+	CU_ASSERT_FALSE(nvx_nexus_is_read_only(n));
+	CU_ASSERT_EQUAL(memcmp(nvx_nexus_get_uuid(n), g_uuid, 16), 0);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(memcmp(&st, &zero, sizeof(st)), 0);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	free(f.data);
 }
 
@@ -483,42 +483,42 @@ test_grow(void)
 {
 	const uint64_t GIB = (1ull << 30) / BS;
 	struct fake f = { .window_start = 80 * GIB, .window_blocks = 1 };
-	struct sds_nexus_target t = fake_target(&f);
-	struct sds_nexus_opts o = { .size_blocks = 10 * GIB };
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus_target t = fake_target(&f);
+	struct nvx_nexus_opts o = { .size_blocks = 10 * GIB };
+	struct nvx_nexus *n = NULL;
 	uint8_t in[BS], out[BS];
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(f.data = calloc(1, BS));
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
 	o.target = &t;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
-	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 1);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 1);
 	fill_pattern(in, BS, 9);
 	/* Past the end before the grow. */
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 80 * GIB, 1, in, 0), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 80 * GIB, 1, in, 0), -EINVAL);
 	/* Shrink is refused and changes nothing. */
-	CU_ASSERT_EQUAL(sds_nexus_grow(n, 5 * GIB), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_get_size_blocks(n), 10 * GIB);
+	CU_ASSERT_EQUAL(nvx_nexus_grow(n, 5 * GIB), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_get_size_blocks(n), 10 * GIB);
 	/* 10 GiB -> 100 GiB: 2 PGs (ceil(100 / 64)), both routed to the target. */
-	CU_ASSERT_EQUAL(sds_nexus_grow(n, 100 * GIB), 0);
-	CU_ASSERT_EQUAL(sds_nexus_get_size_blocks(n), 100 * GIB);
-	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), sds_nexus_pg_count(100ull << 30));
-	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 2);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 80 * GIB, 1, in, 0), 0);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 80 * GIB, 1, out), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_grow(n, 100 * GIB), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_size_blocks(n), 100 * GIB);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), nvx_nexus_pg_count(100ull << 30));
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 2);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 80 * GIB, 1, in, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 80 * GIB, 1, out), 0);
 	CU_ASSERT_EQUAL(memcmp(in, out, BS), 0);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 100 * GIB, 1, in, 0), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 100 * GIB, 1, in, 0), -EINVAL);
 	/* An explicit pg_count is never reduced by a small grow. */
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	o.pg_count = 7;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
-	CU_ASSERT_EQUAL(sds_nexus_grow(n, 20 * GIB), 0);
-	CU_ASSERT_EQUAL(sds_nexus_get_pg_count(n), 7);
-	sds_nexus_destroy(n);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_grow(n, 20 * GIB), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 7);
+	nvx_nexus_destroy(n);
 	free(f.data);
 }
 /* ================================================================ replication (spec 5.5-5.8) */
-#define GB SDS_NEXUS_GRAIN_BLOCKS
+#define GB NVX_NEXUS_GRAIN_BLOCKS
 #define MAXM 4
 
 /* A replica: sparse in-memory volume, 64 KiB grains allocated on first write. */
@@ -556,11 +556,11 @@ struct pend {
 #define MAXPEND 64
 
 static struct {
-	struct sds_nexus *n;  /* for the read-side invariant */
+	struct nvx_nexus *n;  /* for the read-side invariant */
 	bool refuse;          /* next commit is refused (another Nexus took over) */
 	int commits;
-	uint32_t ids[SDS_NEXUS_MAX_PGS][SDS_NEXUS_MAX_MEMBERS];
-	uint32_t cnt[SDS_NEXUS_MAX_PGS];
+	uint32_t ids[NVX_NEXUS_MAX_PGS][NVX_NEXUS_MAX_MEMBERS];
+	uint32_t cnt[NVX_NEXUS_MAX_PGS];
 	int bad_reads;        /* reads served by a member that is not IN_SYNC */
 	int empty_commits;
 	uint64_t moff;        /* persist mode: member block of client block 0 */
@@ -738,18 +738,18 @@ rep_get(struct rep *r, uint64_t lba, uint32_t n, uint8_t *buf)
 	}
 }
 
-static enum sds_nexus_member_state
-state_of(struct sds_nexus *n, uint32_t pg, uint32_t id)
+static enum nvx_nexus_member_state
+state_of(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 {
-	struct sds_nexus_member_info mi[SDS_NEXUS_MAX_MEMBERS];
-	int c = sds_nexus_get_members(n, pg, mi, SDS_NEXUS_MAX_MEMBERS);
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+	int c = nvx_nexus_get_members(n, pg, mi, NVX_NEXUS_MAX_MEMBERS);
 
 	for (int k = 0; k < c; k++) {
 		if (mi[k].id == id) {
 			return mi[k].state;
 		}
 	}
-	return (enum sds_nexus_member_state)-1;
+	return (enum nvx_nexus_member_state)-1;
 }
 
 static int
@@ -763,10 +763,10 @@ rep_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 		return 0;
 	}
 	if (R.n && lba >= R.moff) {
-		uint32_t pg = sds_nexus_segment_to_pg(sds_nexus_get_uuid(R.n), (lba - R.moff) / SEG_BLOCKS,
-						      sds_nexus_get_pg_count(R.n));
+		uint32_t pg = nvx_nexus_segment_to_pg(nvx_nexus_get_uuid(R.n), (lba - R.moff) / SEG_BLOCKS,
+						      nvx_nexus_get_pg_count(R.n));
 
-		if (state_of(R.n, pg, r->id) != SDS_NEXUS_IN_SYNC) {
+		if (state_of(R.n, pg, r->id) != NVX_NEXUS_IN_SYNC) {
 			R.bad_reads++;
 		}
 	}
@@ -813,7 +813,7 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 		return -EIO;
 	}
 	rep_put(r, lba, n, buf);
-	if (flags & SDS_NEXUS_FUA) {
+	if (flags & NVX_NEXUS_FUA) {
 		for (uint64_t g = lba / GB; g <= (lba + n - 1) / GB; g++) {
 			rep_persist_grain(r, g);
 		}
@@ -905,10 +905,10 @@ rep_wait(void *ctx, uint64_t tag)
 	return rc;
 }
 
-static struct sds_nexus_member
+static struct nvx_nexus_member
 rep_member(struct rep *r, bool local)
 {
-	struct sds_nexus_member m = {
+	struct nvx_nexus_member m = {
 		.id = r->id,
 		.local = local,
 		.target = { .ctx = r, .read = rep_read, .write = rep_write, .flush = rep_flush },
@@ -942,21 +942,21 @@ fill_block(uint8_t *b, uint64_t lba, uint32_t ver)
 	}
 }
 
-static struct sds_nexus *
+static struct nvx_nexus *
 repl_nexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep)
 {
-	struct sds_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit };
-	struct sds_nexus_member m[SDS_NEXUS_MAX_MEMBERS];
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit };
+	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
+	struct nvx_nexus *n = NULL;
 
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
 	memset(&R, 0, sizeof(R));
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 	for (uint32_t i = 0; i < nrep; i++) {
 		m[i] = rep_member(&reps[i], i == 0);
 	}
-	for (uint32_t pg = 0; pg < sds_nexus_get_pg_count(n); pg++) {
-		CU_ASSERT_EQUAL_FATAL(sds_nexus_set_members(n, pg, m, nrep), 0);
+	for (uint32_t pg = 0; pg < nvx_nexus_get_pg_count(n); pg++) {
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, pg, m, nrep), 0);
 		/* The control plane's record that set_members reflects. */
 		R.cnt[pg] = nrep;
 		for (uint32_t i = 0; i < nrep; i++) {
@@ -987,8 +987,8 @@ rep_equal(struct rep *a, struct rep *b, uint64_t lba, uint32_t n)
  * flight together; the buffer stays untouched until every one completed; a remote that
  * fails (at start or at completion) is ejected like a local one.
  */
-static struct sds_nexus *pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
-				const struct sds_nexus_pg_in_sync *in_sync, struct sds_nexus_recovery *rec,
+static struct nvx_nexus *pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
+				const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rec,
 				int *start_rc);
 
 static void
@@ -996,8 +996,8 @@ test_repl_async_fanout(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
 	uint8_t buf[16 * BS];
 
 	for (uint32_t i = 0; i < 3; i++) {
@@ -1008,38 +1008,38 @@ test_repl_async_fanout(void)
 	for (uint32_t i = 0; i < 16; i++) {
 		fill_block(buf + i * BS, 64 + i, 1);
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 64, 16, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 64, 16, buf, 0), 0);
 	CU_ASSERT_EQUAL(R.out_at_sync, 2);       /* both remotes in flight during the local write */
 	CU_ASSERT_EQUAL(R.max_outstanding, 2);
 	async_check();
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 0, 200) && rep_equal(&r[0], &r[2], 0, 200));
 	CU_ASSERT_EQUAL(r[1].writes, 1);
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
 	async_check();
 
 	/* A remote fails at completion: ejected before the ack. */
 	r[2].broken = true;
 	fill_block(buf, 64, 2);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 64, 1, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 64, 1, buf, 0), 0);
 	async_check();
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_OUT);
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 64, 1));
 	/* A remote refuses the command at start (lba ^ n divisible by 7): ejected too. */
 	r[1].broken = true;
 	fill_block(buf, 6, 2);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 6, 1, buf, 0), 0);      /* 6 ^ 1 = 7 */
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 6, 1, buf, 0), 0);      /* 6 ^ 1 = 7 */
 	async_check();
 	CU_ASSERT_EQUAL(R.start_fails, 1);
-	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_OUT);
-	CU_ASSERT_EQUAL(state_of(n, 0, 10), SDS_NEXUS_IN_SYNC);
-	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 10), NVX_NEXUS_IN_SYNC);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.ejections, 2);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 
 	/* Persist mode: intent bits and headers fan out the same way. */
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
-		rep_init(&r[i], 10 + i, SDS_NEXUS_META_BLOCKS + blocks);
+		rep_init(&r[i], 10 + i, NVX_NEXUS_META_BLOCKS + blocks);
 	}
 	r[1].async = r[2].async = true;
 	memset(&R, 0, sizeof(R));
@@ -1047,16 +1047,16 @@ test_repl_async_fanout(void)
 	CU_ASSERT_EQUAL(R.out_at_sync, 2);       /* the new-volume header */
 	R.out_at_sync = 0;
 	fill_block(buf, 5, 1);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 5, 1, buf, SDS_NEXUS_FUA), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 5, 1, buf, NVX_NEXUS_FUA), 0);
 	CU_ASSERT_EQUAL(R.out_at_sync, 2);
 	async_check();
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_persists, 1);
-	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], SDS_NEXUS_META_BLOCKS + 5, 1));
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], NVX_NEXUS_META_BLOCKS + 5, 1));
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, 1100));     /* headers and intent blocks */
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 10000), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 10000), 0);
 	async_check();
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1090,10 +1090,10 @@ test_repl_batch(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
 	uint8_t b[6][16 * BS];
-	struct sds_nexus_wreq w[6] = {
+	struct nvx_nexus_wreq w[6] = {
 		{ .lba = 0, .nblocks = 16 },  { .lba = 32, .nblocks = 16 }, { .lba = 8, .nblocks = 4 },
 		{ .lba = 100, .nblocks = 1 }, { .lba = 0, .nblocks = 4 },   { .lba = blocks, .nblocks = 1 },
 	};
@@ -1110,7 +1110,7 @@ test_repl_batch(void)
 		}
 		w[k].buf = b[k];
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 6), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write_batch(n, w, 6), 0);
 	async_check();
 	for (uint32_t k = 0; k < 5; k++) {
 		CU_ASSERT_EQUAL(w[k].rc, 0);
@@ -1125,7 +1125,7 @@ test_repl_batch(void)
 	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 12, 4, 1));
 	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 32, 16, 1));
 	CU_ASSERT_TRUE(reps_hold(r, 3, 0, 100, 1, 1));
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.writes, 5);
 
 	/* A remote fails under a batch: ejected by one commit, every write acknowledged. */
@@ -1133,36 +1133,36 @@ test_repl_batch(void)
 	for (uint32_t k = 0; k < 3; k++) {
 		w[k].rc = 99;
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 3), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write_batch(n, w, 3), 0);
 	async_check();
 	CU_ASSERT(w[0].rc == 0 && w[1].rc == 0 && w[2].rc == 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_OUT);
 	CU_ASSERT_EQUAL(R.commits, 1);
-	CU_ASSERT_EQUAL(sds_nexus_get_members(n, 0, (struct sds_nexus_member_info[SDS_NEXUS_MAX_MEMBERS]){}, 5), 3);
-	sds_nexus_destroy(n);
+	CU_ASSERT_EQUAL(nvx_nexus_get_members(n, 0, (struct nvx_nexus_member_info[NVX_NEXUS_MAX_MEMBERS]){}, 5), 3);
+	nvx_nexus_destroy(n);
 
 	/* Persist mode: one durable intent update for a wave of writes to four new grains. */
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
-		rep_init(&r[i], 10 + i, SDS_NEXUS_META_BLOCKS + blocks);
+		rep_init(&r[i], 10 + i, NVX_NEXUS_META_BLOCKS + blocks);
 	}
 	r[1].async = r[2].async = true;
 	memset(&R, 0, sizeof(R));
 	n = pnexus(blocks, 1, r, 3, NULL, NULL, NULL);
 	for (uint32_t k = 0; k < 4; k++) {
-		w[k] = (struct sds_nexus_wreq){ .lba = 64 * k, .nblocks = 1, .buf = b[k] };
+		w[k] = (struct nvx_nexus_wreq){ .lba = 64 * k, .nblocks = 1, .buf = b[k] };
 		fill_block(b[k], 64 * k, 7);
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write_batch(n, w, 4), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write_batch(n, w, 4), 0);
 	async_check();
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_persists, 1);
 	CU_ASSERT_EQUAL(st.intent_sets, 4);
 	for (uint32_t k = 0; k < 4; k++) {
 		CU_ASSERT_EQUAL(w[k].rc, 0);
-		CU_ASSERT_TRUE(reps_hold(r, 3, SDS_NEXUS_META_BLOCKS, 64 * k, 1, 7));
+		CU_ASSERT_TRUE(reps_hold(r, 3, NVX_NEXUS_META_BLOCKS, 64 * k, 1, 7));
 	}
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1174,9 +1174,9 @@ test_repl_eject_rejoin(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_stats st;
-	struct sds_nexus_member_info mi[SDS_NEXUS_MAX_MEMBERS];
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
 	uint8_t buf[8 * BS], out[8 * BS];
 	uint64_t left = 0;
 
@@ -1187,17 +1187,17 @@ test_repl_eject_rejoin(void)
 	for (uint32_t i = 0; i < 8; i++) {
 		fill_block(buf + i * BS, 100 + i, 1);
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 100, 8, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 100, 8, buf, 0), 0);
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 0, 200) && rep_equal(&r[0], &r[2], 0, 200));
 	CU_ASSERT_EQUAL(R.commits, 0);
 
 	/* Member 12 fails: ejected through one commit of {10, 11}, then the write is acked. */
 	r[2].broken = true;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 100, 8, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 100, 8, buf, 0), 0);
 	CU_ASSERT_EQUAL(R.commits, 1);
 	CU_ASSERT_EQUAL(R.cnt[0], 2);
 	CU_ASSERT_TRUE(R.ids[0][0] == 10 && R.ids[0][1] == 11);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_OUT);
 	/* While OUT it gets no I/O; its missed grains are recorded (grain 6, then 62). */
 	r[2].broken = false;
 	uint64_t w = r[2].writes;
@@ -1205,31 +1205,31 @@ test_repl_eject_rejoin(void)
 	for (uint32_t i = 0; i < 8; i++) {
 		fill_block(buf + i * BS, 1000 + i, 2);
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 1000, 8, buf, 0), 0);   /* grain 62 */
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 1000, 8, buf, 0), 0);   /* grain 62 */
 	CU_ASSERT_EQUAL(r[2].writes, w);
-	CU_ASSERT_EQUAL(sds_nexus_get_members(n, 0, mi, SDS_NEXUS_MAX_MEMBERS), 3);
+	CU_ASSERT_EQUAL(nvx_nexus_get_members(n, 0, mi, NVX_NEXUS_MAX_MEMBERS), 3);
 	CU_ASSERT_EQUAL(mi[2].degraded_grains, 2);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 1000, 8, out), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 1000, 8, out), 0);
 	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
 	CU_ASSERT_EQUAL(r[2].reads, 0);
 	/* Rebuild: REBUILDING members are never read and leave only after a commit. */
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 1, &left), -EINVAL);
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 1, &left), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 1, &left), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 1, &left), 0);
 	CU_ASSERT_EQUAL(left, 1);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_REBUILDING);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 100, &left), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_REBUILDING);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 100, &left), 0);
 	CU_ASSERT_EQUAL(left, 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_IN_SYNC);
 	CU_ASSERT_EQUAL(R.commits, 2);
 	CU_ASSERT_EQUAL(R.cnt[0], 3);
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, blocks));
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.ejections, 1);
 	CU_ASSERT_EQUAL(st.rejoins, 1);
 	CU_ASSERT_EQUAL(st.rebuild_grains, 2);
 	CU_ASSERT_EQUAL(R.bad_reads, 0);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1241,7 +1241,7 @@ test_repl_all_fail_and_fence(void)
 {
 	const uint64_t blocks = 1024;
 	struct rep r[2];
-	struct sds_nexus *n;
+	struct nvx_nexus *n;
 	uint8_t buf[BS] = { 1 };
 	uint64_t left;
 
@@ -1249,29 +1249,29 @@ test_repl_all_fail_and_fence(void)
 	rep_init(&r[1], 2, blocks);
 	n = repl_nexus(blocks, 1, r, 2);
 	r[0].broken = r[1].broken = true;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 1, buf, 0), -EIO);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, buf), -EIO);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 1, buf, 0), -EIO);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 0, 1, buf), -EIO);
 	CU_ASSERT_EQUAL(R.commits, 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 1), SDS_NEXUS_IN_SYNC);
-	CU_ASSERT_EQUAL(state_of(n, 0, 2), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 2), NVX_NEXUS_IN_SYNC);
 	/* Request errors never eject. */
 	r[0].broken = r[1].broken = false;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, blocks, 1, buf, 0), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, blocks, 1, buf, 0), -EINVAL);
 	CU_ASSERT_EQUAL(R.commits, 0);
 	/* One member fails and the commit is refused: fenced, the write is not acked. */
 	r[1].broken = true;
 	R.refuse = true;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 1, buf, 0), -ESTALE);
-	CU_ASSERT_TRUE(sds_nexus_is_fenced(n));
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 1, buf, 0), -ESTALE);
+	CU_ASSERT_TRUE(nvx_nexus_is_fenced(n));
 	R.refuse = false;
 	r[1].broken = false;
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 1, buf, 0), -ESTALE);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, buf), -ESTALE);
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), -ESTALE);
-	CU_ASSERT_EQUAL(sds_nexus_prepare_write(n, 0, 1), -ESTALE);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 2, 1, &left), -ESTALE);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 1, buf, 0), -ESTALE);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 0, 1, buf), -ESTALE);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), -ESTALE);
+	CU_ASSERT_EQUAL(nvx_nexus_prepare_write(n, 0, 1), -ESTALE);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 2, 1, &left), -ESTALE);
 	CU_ASSERT_EQUAL(R.empty_commits, 0);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	rep_fini(&r[0]);
 	rep_fini(&r[1]);
 }
@@ -1282,9 +1282,9 @@ test_repl_read_failover(void)
 {
 	const uint64_t blocks = 1024;
 	struct rep r[2];
-	struct sds_nexus *n;
-	struct sds_nexus_stats st;
-	struct sds_nexus_member_info mi[2];
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
+	struct nvx_nexus_member_info mi[2];
 	uint8_t buf[2 * BS], out[2 * BS];
 	uint64_t left;
 
@@ -1293,29 +1293,29 @@ test_repl_read_failover(void)
 	n = repl_nexus(blocks, 1, r, 2);
 	fill_block(buf, 40, 1);
 	fill_block(buf + BS, 41, 1);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 40, 2, buf, 0), 0);
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 40, 2, out), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 40, 2, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), 0);
 	CU_ASSERT_EQUAL(r[0].reads, 1);   /* local first */
 	CU_ASSERT_EQUAL(r[1].reads, 0);
 	r[0].broken = true;
 	memset(out, 0, sizeof(out));
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 40, 2, out), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), 0);
 	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 1), SDS_NEXUS_OUT);
-	CU_ASSERT_EQUAL(sds_nexus_get_members(n, 0, mi, 2), 2);
+	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_OUT);
+	CU_ASSERT_EQUAL(nvx_nexus_get_members(n, 0, mi, 2), 2);
 	CU_ASSERT_EQUAL(mi[0].degraded_grains, 1);
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.read_failovers, 1);
 	/* The last in-sync member's errors are returned, never ejected. */
 	r[1].broken = true;
-	CU_ASSERT_EQUAL(sds_nexus_read(n, 40, 2, out), -EIO);
-	CU_ASSERT_EQUAL(state_of(n, 0, 2), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), -EIO);
+	CU_ASSERT_EQUAL(state_of(n, 0, 2), NVX_NEXUS_IN_SYNC);
 	r[0].broken = r[1].broken = false;
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 1), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 1, 10, &left), 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 1), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 1), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 1, 10, &left), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_IN_SYNC);
 	CU_ASSERT_EQUAL(R.bad_reads, 0);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	rep_fini(&r[0]);
 	rep_fini(&r[1]);
 }
@@ -1326,9 +1326,9 @@ test_repl_add_member(void)
 {
 	const uint64_t blocks = 2 * SEG_BLOCKS + 5;   /* partial last grain */
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_member m;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_member m;
+	struct nvx_nexus_stats st;
 	uint8_t buf[BS];
 	uint64_t left = 1, grains = 0;
 	uint32_t pgs;
@@ -1337,41 +1337,41 @@ test_repl_add_member(void)
 		rep_init(&r[i], i, blocks);
 	}
 	n = repl_nexus(blocks, 3, r, 2);
-	pgs = sds_nexus_get_pg_count(n);
+	pgs = nvx_nexus_get_pg_count(n);
 	const uint64_t lbas[] = { 0, 17, SEG_BLOCKS - 1, SEG_BLOCKS, 2 * SEG_BLOCKS + 4 };
 
 	for (size_t i = 0; i < sizeof(lbas) / sizeof(lbas[0]); i++) {
 		fill_block(buf, lbas[i], 3);
-		CU_ASSERT_EQUAL(sds_nexus_write(n, lbas[i], 1, buf, 0), 0);
+		CU_ASSERT_EQUAL(nvx_nexus_write(n, lbas[i], 1, buf, 0), 0);
 	}
 	m = rep_member(&r[2], false);
 	for (uint32_t pg = 0; pg < pgs; pg++) {
-		CU_ASSERT_EQUAL(sds_nexus_add_member(n, pg, &m), 0);
-		CU_ASSERT_EQUAL(sds_nexus_add_member(n, pg, &m), -EEXIST);
-		CU_ASSERT_EQUAL(state_of(n, pg, 2), SDS_NEXUS_REBUILDING);
+		CU_ASSERT_EQUAL(nvx_nexus_add_member(n, pg, &m), 0);
+		CU_ASSERT_EQUAL(nvx_nexus_add_member(n, pg, &m), -EEXIST);
+		CU_ASSERT_EQUAL(state_of(n, pg, 2), NVX_NEXUS_REBUILDING);
 	}
 	/* Writes during the rebuild also reach the new member. */
 	fill_block(buf, 5000, 4);
-	CU_ASSERT_EQUAL(sds_nexus_write(n, 5000, 1, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 5000, 1, buf, 0), 0);
 	for (uint32_t pg = 0; pg < pgs; pg++) {
-		struct sds_nexus_member_info mi[3];
+		struct nvx_nexus_member_info mi[3];
 
-		CU_ASSERT_EQUAL(sds_nexus_get_members(n, pg, mi, 3), 3);
+		CU_ASSERT_EQUAL(nvx_nexus_get_members(n, pg, mi, 3), 3);
 		grains += mi[2].degraded_grains;
 		while (left) {
-			CU_ASSERT_EQUAL_FATAL(sds_nexus_rebuild(n, pg, 2, 1000, &left), 0);
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_rebuild(n, pg, 2, 1000, &left), 0);
 		}
 		left = 1;
-		CU_ASSERT_EQUAL(state_of(n, pg, 2), SDS_NEXUS_IN_SYNC);
+		CU_ASSERT_EQUAL(state_of(n, pg, 2), NVX_NEXUS_IN_SYNC);
 	}
 	CU_ASSERT_EQUAL(grains, (blocks + GB - 1) / GB);
 	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, blocks));
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.rebuild_grains, grains);
 	/* Grains 0, 1 (lba 17), 312 (lba 5000), 4095, 4096 and the last: 6 non-zero grains copied. */
 	CU_ASSERT_EQUAL(st.rebuild_zero_skips, grains - 6);
 	CU_ASSERT_EQUAL(R.bad_reads, 0);
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1383,28 +1383,28 @@ test_repl_flush_failure(void)
 {
 	const uint64_t blocks = 1024;
 	struct rep r[2];
-	struct sds_nexus *n;
-	struct sds_nexus_member_info mi[2];
+	struct nvx_nexus *n;
+	struct nvx_nexus_member_info mi[2];
 	uint64_t left;
 
 	rep_init(&r[0], 1, blocks);
 	rep_init(&r[1], 2, blocks);
 	n = repl_nexus(blocks, 1, r, 2);
 	r[1].fail_flush = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 2), SDS_NEXUS_OUT);
-	CU_ASSERT_EQUAL(sds_nexus_get_members(n, 0, mi, 2), 2);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 2), NVX_NEXUS_OUT);
+	CU_ASSERT_EQUAL(nvx_nexus_get_members(n, 0, mi, 2), 2);
 	CU_ASSERT_EQUAL(mi[1].degraded_grains, blocks / GB);
 	r[1].fail_flush = 0;
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 2), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 2, 1000, &left), 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 2), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 2), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 2, 1000, &left), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 2), NVX_NEXUS_IN_SYNC);
 	/* The last member's flush error is returned. */
 	r[0].fail_flush = r[1].fail_flush = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), -EIO);
-	CU_ASSERT_EQUAL(state_of(n, 0, 1), SDS_NEXUS_IN_SYNC);
-	CU_ASSERT_EQUAL(state_of(n, 0, 2), SDS_NEXUS_IN_SYNC);
-	sds_nexus_destroy(n);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), -EIO);
+	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 2), NVX_NEXUS_IN_SYNC);
+	nvx_nexus_destroy(n);
 	rep_fini(&r[0]);
 	rep_fini(&r[1]);
 }
@@ -1424,29 +1424,29 @@ test_repl_flush_failure(void)
 #define ZONE_HALF 384
 
 static uint64_t
-zone_lba(struct sds_rng *g, uint64_t blocks)
+zone_lba(struct nvx_rng *g, uint64_t blocks)
 {
 	const uint64_t centers[ZONES] = { ZONE_HALF, SEG_BLOCKS, 2 * SEG_BLOCKS, blocks - ZONE_HALF };
-	uint64_t c = centers[sds_rng_below(g, ZONES)];
+	uint64_t c = centers[nvx_rng_below(g, ZONES)];
 
-	return c - ZONE_HALF + sds_rng_below(g, 2 * ZONE_HALF);
+	return c - ZONE_HALF + nvx_rng_below(g, 2 * ZONE_HALF);
 }
 
 static void
-check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32_t *ver, const bool *unknown,
+check_members(struct nvx_nexus *n, struct rep *reps, uint32_t nrep, const uint32_t *ver, const bool *unknown,
 	      uint64_t blocks, int *fails)
 {
 	uint8_t want[BS], got[BS];
 	const uint64_t centers[ZONES] = { ZONE_HALF, SEG_BLOCKS, 2 * SEG_BLOCKS, blocks - ZONE_HALF };
-	uint32_t pgs = sds_nexus_get_pg_count(n);
+	uint32_t pgs = nvx_nexus_get_pg_count(n);
 
 	for (uint32_t pg = 0; pg < pgs; pg++) {
-		struct sds_nexus_member_info mi[SDS_NEXUS_MAX_MEMBERS];
-		int c = sds_nexus_get_members(n, pg, mi, SDS_NEXUS_MAX_MEMBERS);
+		struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+		int c = nvx_nexus_get_members(n, pg, mi, NVX_NEXUS_MAX_MEMBERS);
 		uint32_t in = 0;
 
 		for (int k = 0; k < c; k++) {
-			if (mi[k].state != SDS_NEXUS_IN_SYNC) {
+			if (mi[k].state != NVX_NEXUS_IN_SYNC) {
 				continue;
 			}
 			bool found = false;
@@ -1465,16 +1465,16 @@ check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
 			fprintf(stderr, "pg %u: %u in sync, %u committed\n", pg, in, R.cnt[pg]);
 		}
 	}
-	bool insync[SDS_NEXUS_MAX_PGS][MAXM];
+	bool insync[NVX_NEXUS_MAX_PGS][MAXM];
 
 	for (uint32_t pg = 0; pg < pgs; pg++) {
 		for (uint32_t i = 0; i < nrep; i++) {
-			insync[pg][i] = state_of(n, pg, reps[i].id) == SDS_NEXUS_IN_SYNC;
+			insync[pg][i] = state_of(n, pg, reps[i].id) == NVX_NEXUS_IN_SYNC;
 		}
 	}
 	for (int z = 0; z < ZONES; z++) {
 		for (uint64_t lba = centers[z] - ZONE_HALF; lba < centers[z] + ZONE_HALF; lba++) {
-			uint32_t pg = sds_nexus_segment_to_pg(g_uuid, lba / SEG_BLOCKS, pgs);
+			uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, lba / SEG_BLOCKS, pgs);
 
 			if (unknown[lba]) {
 				continue;
@@ -1504,18 +1504,18 @@ check_members(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32
  * Each acknowledged write sets its blocks' expected version, in batch order.
  */
 static void
-model_batch(struct sds_nexus *n, struct sds_rng *g, uint64_t blocks, uint32_t *next_ver, uint32_t *ver,
+model_batch(struct nvx_nexus *n, struct nvx_rng *g, uint64_t blocks, uint32_t *next_ver, uint32_t *ver,
 	    bool *unknown)
 {
-	struct sds_nexus_wreq w[8];
+	struct nvx_nexus_wreq w[8];
 	uint8_t *b[8];
 	uint32_t v[8];
-	uint32_t cnt = 2 + (uint32_t)sds_rng_below(g, 7);
+	uint32_t cnt = 2 + (uint32_t)nvx_rng_below(g, 7);
 	int rc;
 
 	for (uint32_t k = 0; k < cnt; k++) {
 		uint64_t lba = zone_lba(g, blocks);
-		uint32_t nb = 1 + (uint32_t)sds_rng_below(g, 24);
+		uint32_t nb = 1 + (uint32_t)nvx_rng_below(g, 24);
 
 		if (lba + nb > blocks) {
 			nb = (uint32_t)(blocks - lba);
@@ -1526,9 +1526,9 @@ model_batch(struct sds_nexus *n, struct sds_rng *g, uint64_t blocks, uint32_t *n
 		for (uint32_t i = 0; i < nb; i++) {
 			fill_block(b[k] + (size_t)i * BS, lba + i, v[k]);
 		}
-		w[k] = (struct sds_nexus_wreq){ .lba = lba, .nblocks = nb, .buf = b[k] };
+		w[k] = (struct nvx_nexus_wreq){ .lba = lba, .nblocks = nb, .buf = b[k] };
 	}
-	rc = sds_nexus_write_batch(n, w, cnt);
+	rc = nvx_nexus_write_batch(n, w, cnt);
 	CU_ASSERT(rc == 0 || rc == -ESTALE);
 	for (uint32_t k = 0; k < cnt; k++) {
 		int r = rc ? rc : w[k].rc;
@@ -1546,7 +1546,7 @@ model_batch(struct sds_nexus *n, struct sds_rng *g, uint64_t blocks, uint32_t *n
 	}
 }
 
-static struct sds_nexus_stats g_model_st;
+static struct nvx_nexus_stats g_model_st;
 static int g_model_fenced;
 
 static int
@@ -1558,49 +1558,49 @@ repl_model_run(uint64_t seed, int ops)
 	uint32_t *ver = calloc(blocks, sizeof(*ver));
 	bool *unknown = calloc(blocks, sizeof(*unknown));
 	uint8_t *buf = malloc(64 * BS), *out = malloc(64 * BS);
-	struct sds_rng g;
-	struct sds_nexus *n;
+	struct nvx_rng g;
+	struct nvx_nexus *n;
 	uint32_t next_ver = 1, pgs;
 	int fails = 0;
 	bool added = false;
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(ver && unknown && buf && out);
-	sds_rng_seed(&g, seed);
+	nvx_rng_seed(&g, seed);
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_init(&reps[i], 100 + i, blocks);
-		reps[i].async = sds_rng_pct(&g, 50);
+		reps[i].async = nvx_rng_pct(&g, 50);
 	}
 	n = repl_nexus(blocks, 3, reps, nrep);
-	pgs = sds_nexus_get_pg_count(n);
+	pgs = nvx_nexus_get_pg_count(n);
 	for (int op = 0; op < ops && !fails; op++) {
-		uint64_t r = sds_rng_below(&g, 100);
+		uint64_t r = nvx_rng_below(&g, 100);
 
 		async_check();
 
 		if (r < 3) {
 			/* Break a member; sometimes its failing writes are torn. */
-			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+			struct rep *x = &reps[nvx_rng_below(&g, nrep)];
 
 			x->broken = true;
-			x->torn = sds_rng_pct(&g, 50);
+			x->torn = nvx_rng_pct(&g, 50);
 		} else if (r < 8) {
 			/* Repair a member; it rejoins every PG where it is OUT. */
-			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+			struct rep *x = &reps[nvx_rng_below(&g, nrep)];
 
 			x->broken = false;
 			for (uint32_t pg = 0; pg < pgs; pg++) {
-				if (state_of(n, pg, x->id) == SDS_NEXUS_OUT) {
-					CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, x->id), 0);
+				if (state_of(n, pg, x->id) == NVX_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, pg, x->id), 0);
 				}
 			}
 		} else if (r < 18) {
 			/* A small rebuild step for every rebuilding member. */
 			for (uint32_t pg = 0; pg < pgs; pg++) {
 				for (uint32_t i = 0; i < nrep; i++) {
-					if (state_of(n, pg, reps[i].id) == SDS_NEXUS_REBUILDING) {
+					if (state_of(n, pg, reps[i].id) == NVX_NEXUS_REBUILDING) {
 						uint64_t left;
-						int rc = sds_nexus_rebuild(n, pg, reps[i].id,
-									   1 + (uint32_t)sds_rng_below(&g, 8), &left);
+						int rc = nvx_nexus_rebuild(n, pg, reps[i].id,
+									   1 + (uint32_t)nvx_rng_below(&g, 8), &left);
 
 						/* -ESTALE: fenced, checked below. */
 						CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
@@ -1608,8 +1608,8 @@ repl_model_run(uint64_t seed, int ops)
 				}
 			}
 		} else if (r < 20) {
-			reps[sds_rng_below(&g, nrep)].fail_flush = sds_rng_pct(&g, 50) ? -EIO : 0;
-			int rc = sds_nexus_flush(n);
+			reps[nvx_rng_below(&g, nrep)].fail_flush = nvx_rng_pct(&g, 50) ? -EIO : 0;
+			int rc = nvx_nexus_flush(n);
 
 			for (uint32_t i = 0; i < nrep; i++) {
 				reps[i].fail_flush = 0;
@@ -1617,18 +1617,18 @@ repl_model_run(uint64_t seed, int ops)
 			CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
 		} else if (r < 21 && !added) {
 			/* A replacement node joins every PG empty. */
-			struct sds_nexus_member m = rep_member(&reps[3], false);
+			struct nvx_nexus_member m = rep_member(&reps[3], false);
 
 			nrep = 4;
 			added = true;
 			for (uint32_t pg = 0; pg < pgs; pg++) {
-				CU_ASSERT_EQUAL(sds_nexus_add_member(n, pg, &m), 0);
+				CU_ASSERT_EQUAL(nvx_nexus_add_member(n, pg, &m), 0);
 			}
 		} else if (r < 30) {
 			model_batch(n, &g, blocks, &next_ver, ver, unknown);
 		} else if (r < 60) {
 			uint64_t lba = zone_lba(&g, blocks);
-			uint32_t cnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+			uint32_t cnt = 1 + (uint32_t)nvx_rng_below(&g, 40);
 			uint32_t v = next_ver++;
 			int rc;
 
@@ -1638,7 +1638,7 @@ repl_model_run(uint64_t seed, int ops)
 			for (uint32_t i = 0; i < cnt; i++) {
 				fill_block(buf + (size_t)i * BS, lba + i, v);
 			}
-			rc = sds_nexus_write(n, lba, cnt, buf, 0);
+			rc = nvx_nexus_write(n, lba, cnt, buf, 0);
 			for (uint32_t i = 0; i < cnt; i++) {
 				if (rc == 0) {
 					ver[lba + i] = v;
@@ -1650,13 +1650,13 @@ repl_model_run(uint64_t seed, int ops)
 			CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
 		} else {
 			uint64_t lba = zone_lba(&g, blocks);
-			uint32_t cnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+			uint32_t cnt = 1 + (uint32_t)nvx_rng_below(&g, 40);
 			int rc;
 
 			if (lba + cnt > blocks) {
 				cnt = (uint32_t)(blocks - lba);
 			}
-			rc = sds_nexus_read(n, lba, cnt, out);
+			rc = nvx_nexus_read(n, lba, cnt, out);
 			CU_ASSERT(rc == 0 || rc == -EIO || rc == -ESTALE);
 			for (uint32_t i = 0; rc == 0 && i < cnt && fails < 5; i++) {
 				uint8_t want[BS];
@@ -1676,16 +1676,16 @@ repl_model_run(uint64_t seed, int ops)
 				}
 			}
 		}
-		if (sds_rng_below(&g, 6000) == 0) {
+		if (nvx_rng_below(&g, 6000) == 0) {
 			/* Another Nexus took over: the next membership change must fence us. */
 			R.refuse = true;
 		}
-		if (sds_nexus_is_fenced(n)) {
+		if (nvx_nexus_is_fenced(n)) {
 			uint8_t b[BS];
 
 			CU_ASSERT_TRUE(R.refuse);
-			CU_ASSERT_EQUAL(sds_nexus_write(n, 0, 1, b, 0), -ESTALE);
-			CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, b), -ESTALE);
+			CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 1, b, 0), -ESTALE);
+			CU_ASSERT_EQUAL(nvx_nexus_read(n, 0, 1, b), -ESTALE);
 			g_model_fenced++;
 			break;
 		}
@@ -1697,9 +1697,9 @@ repl_model_run(uint64_t seed, int ops)
 		}
 	}
 	{
-		struct sds_nexus_stats st;
+		struct nvx_nexus_stats st;
 
-		sds_nexus_get_stats(n, &st);
+		nvx_nexus_get_stats(n, &st);
 		g_model_st.ejections += st.ejections;
 		g_model_st.rejoins += st.rejoins;
 		g_model_st.read_failovers += st.read_failovers;
@@ -1708,7 +1708,7 @@ repl_model_run(uint64_t seed, int ops)
 		g_model_st.rebuild_zero_skips += st.rebuild_zero_skips;
 		g_model_st.writes += st.writes;
 	}
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	R.n = NULL;
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_fini(&reps[i]);
@@ -1723,7 +1723,7 @@ repl_model_run(uint64_t seed, int ops)
 static void
 test_repl_model(void)
 {
-	const char *e = getenv("SDS_NEXUS_REPL_RUNS");
+	const char *e = getenv("NVX_NEXUS_REPL_RUNS");
 	int runs = e ? atoi(e) : 40;
 	int bad = 0;
 
@@ -1745,28 +1745,28 @@ test_repl_model(void)
 }
 
 /* ================================================================ persistent bitmaps (spec 5.6) */
-#define META SDS_NEXUS_META_BLOCKS
+#define META NVX_NEXUS_META_BLOCKS
 
 /* A persist-mode Nexus over reps[0..nrep); in_sync NULL = new volume. */
-static struct sds_nexus *
+static struct nvx_nexus *
 pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
-       const struct sds_nexus_pg_in_sync *in_sync, struct sds_nexus_recovery *rec, int *start_rc)
+       const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rec, int *start_rc)
 {
-	struct sds_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
 				    .persist = true };
-	struct sds_nexus_member m[SDS_NEXUS_MAX_MEMBERS];
-	struct sds_nexus *n = NULL;
+	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
+	struct nvx_nexus *n = NULL;
 	int rc;
 
 	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
 	R.n = NULL;
 	R.moff = META;
-	CU_ASSERT_EQUAL_FATAL(sds_nexus_create(&n, &o), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 	for (uint32_t i = 0; i < nrep; i++) {
 		m[i] = rep_member(&reps[i], i == 0);
 	}
-	for (uint32_t pg = 0; pg < sds_nexus_get_pg_count(n); pg++) {
-		CU_ASSERT_EQUAL_FATAL(sds_nexus_set_members(n, pg, m, nrep), 0);
+	for (uint32_t pg = 0; pg < nvx_nexus_get_pg_count(n); pg++) {
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, pg, m, nrep), 0);
 		if (!in_sync) {
 			R.cnt[pg] = nrep;
 			for (uint32_t i = 0; i < nrep; i++) {
@@ -1777,9 +1777,9 @@ pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
 	{
 		uint8_t b[BS];
 
-		CU_ASSERT_EQUAL(sds_nexus_read(n, 0, 1, b), -EAGAIN);
+		CU_ASSERT_EQUAL(nvx_nexus_read(n, 0, 1, b), -EAGAIN);
 	}
-	rc = sds_nexus_start(n, in_sync, rec);
+	rc = nvx_nexus_start(n, in_sync, rec);
 	if (start_rc) {
 		*start_rc = rc;
 	} else {
@@ -1791,7 +1791,7 @@ pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
 
 /* The control plane's committed sets, as rep_commit recorded them. */
 static void
-committed(uint32_t pgs, struct sds_nexus_pg_in_sync *is)
+committed(uint32_t pgs, struct nvx_nexus_pg_in_sync *is)
 {
 	for (uint32_t pg = 0; pg < pgs; pg++) {
 		is[pg].count = R.cnt[pg];
@@ -1800,14 +1800,14 @@ committed(uint32_t pgs, struct sds_nexus_pg_in_sync *is)
 }
 
 /* Simulated Nexus crash and restart on the same replicas. */
-static struct sds_nexus *
-restart(struct sds_nexus *old, uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
-	struct sds_nexus_recovery *rec, int *start_rc)
+static struct nvx_nexus *
+restart(struct nvx_nexus *old, uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
+	struct nvx_nexus_recovery *rec, int *start_rc)
 {
-	struct sds_nexus_pg_in_sync is[SDS_NEXUS_MAX_PGS];
+	struct nvx_nexus_pg_in_sync is[NVX_NEXUS_MAX_PGS];
 
 	R.n = NULL;
-	sds_nexus_destroy(old);
+	nvx_nexus_destroy(old);
 	R.frozen = false;
 	R.crash_in = 0;
 	committed(pg_count, is);
@@ -1824,7 +1824,7 @@ prep_init(struct rep *r, uint32_t n, uint64_t blocks)
 }
 
 static void
-write_ver(struct sds_nexus *n, uint64_t lba, uint32_t cnt, uint32_t ver, int want)
+write_ver(struct nvx_nexus *n, uint64_t lba, uint32_t cnt, uint32_t ver, int want)
 {
 	uint8_t *buf = malloc((size_t)cnt * BS);
 
@@ -1832,15 +1832,15 @@ write_ver(struct sds_nexus *n, uint64_t lba, uint32_t cnt, uint32_t ver, int wan
 	for (uint32_t i = 0; i < cnt; i++) {
 		fill_block(buf + (size_t)i * BS, lba + i, ver);
 	}
-	CU_ASSERT_EQUAL(sds_nexus_write(n, lba, cnt, buf, 0), want);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, cnt, buf, 0), want);
 	free(buf);
 }
 
 static uint64_t
-degraded_of(struct sds_nexus *n, uint32_t pg, uint32_t id)
+degraded_of(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 {
-	struct sds_nexus_member_info mi[SDS_NEXUS_MAX_MEMBERS];
-	int c = sds_nexus_get_members(n, pg, mi, SDS_NEXUS_MAX_MEMBERS);
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+	int c = nvx_nexus_get_members(n, pg, mi, NVX_NEXUS_MAX_MEMBERS);
 
 	for (int k = 0; k < c; k++) {
 		if (mi[k].id == id) {
@@ -1873,16 +1873,16 @@ test_persist_intent_resync(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus_stats st;
 	uint8_t b[8 * BS];
 
 	prep_init(r, 3, blocks);
 	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
 	write_ver(n, 100, 8, 1, 0);
 	write_ver(n, 104, 4, 2, 0);
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_sets, 1);       /* grain 6, once */
 	CU_ASSERT_EQUAL(st.intent_persists, 1);
 	/* Crash with a write in flight on member 10 only, and garbage outside any intent grain. */
@@ -1917,7 +1917,7 @@ test_persist_intent_resync(void)
 	CU_ASSERT_EQUAL(rec.resync_grains, blocks / GB);
 	CU_ASSERT_TRUE(grains_equal(&r[0], &r[1], 0, blocks) && grains_equal(&r[0], &r[2], 0, blocks));
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1929,24 +1929,24 @@ test_persist_tick(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus_stats st;
 
 	prep_init(r, 3, blocks);
 	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 1000), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 1000), 0);
 	write_ver(n, 0, 4, 1, 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 5999), 0);
-	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 5999), 0);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_clears, 0);
 	write_ver(n, 16, 4, 1, 0);                 /* same bitmap block: idle again from 5999 */
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 10000), 0);
-	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 10000), 0);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_clears, 0);
 	CU_ASSERT_EQUAL(st.flushes, 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 11000), 0);
-	sds_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 11000), 0);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.intent_clears, 1);
 	CU_ASSERT_EQUAL(st.flushes, 1);
 	/* Cleared on disk too. */
@@ -1957,7 +1957,7 @@ test_persist_tick(void)
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
 	CU_ASSERT_EQUAL(rec.intent_grains, 1);
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -1969,8 +1969,8 @@ test_persist_degraded_restart(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
 	uint64_t left = 1;
 
 	prep_init(r, 3, blocks);
@@ -1979,26 +1979,26 @@ test_persist_degraded_restart(void)
 	r[2].broken = true;
 	write_ver(n, 100, 8, 2, 0);                /* ejects member 12 */
 	write_ver(n, 3000, 1, 2, 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_OUT);
 	/* Grains 6 and 187, plus 0 and 1: written before, not flushed yet (intent), so 12 may have lost them. */
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 4);
 	r[2].broken = false;
 	/* 1: crash before any clear: the intent bits alone carry the marks. */
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_OUT);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 4);  /* + grains 0 and 1, written before (intent) */
 	CU_ASSERT_EQUAL(rec.resync_grains, 4);
 	/* 2: more writes, a clear, then a crash: the degraded bitmap was persisted first. */
 	write_ver(n, 2000, 1, 3, 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 100000), 0);
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
 	CU_ASSERT_EQUAL(rec.intent_grains, 0);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 5);
 	/* Rejoin: exactly those grains are copied and the member is identical. */
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 100, &left), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 100, &left), 0);
 	CU_ASSERT_EQUAL(left, 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 12), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 12), NVX_NEXUS_IN_SYNC);
 	CU_ASSERT_TRUE(grains_equal(&r[0], &r[2], 0, blocks));
 	/* The rejoined member got the bitmaps: it alone can recover the volume. */
 	write_ver(n, 500, 1, 4, 0);
@@ -2006,10 +2006,10 @@ test_persist_degraded_restart(void)
 	write_ver(n, 600, 1, 4, 0);                /* 10 and 11 are ejected */
 	r[0].broken = r[1].broken = false;
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
-	CU_ASSERT_EQUAL(state_of(n, 0, 10), SDS_NEXUS_OUT);
+	CU_ASSERT_EQUAL(state_of(n, 0, 10), NVX_NEXUS_OUT);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 10), 2);  /* 500 (intent) and 600 */
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -2024,31 +2024,31 @@ test_persist_partial_add_restart(void)
 {
 	const uint64_t blocks = 2 * SEG_BLOCKS;
 	struct rep r[4];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
-	struct sds_nexus_member m;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus_member m;
 
 	prep_init(r, 4, blocks);
 	n = pnexus(blocks, 2, r, 3, NULL, &rec, NULL);
 	write_ver(n, 0, 64, 1, 0);
 	write_ver(n, SEG_BLOCKS, 64, 1, 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* intent bits cleared: they hide nothing */
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 100000), 0);   /* intent bits cleared: they hide nothing */
 	m = rep_member(&r[3], false);
 	/* Added only to the PG that does not hold segment 0, whose data it then misses. */
-	CU_ASSERT_EQUAL(sds_nexus_add_member(n, 1 - sds_nexus_segment_to_pg(g_uuid, 0, 2), &m), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_add_member(n, 1 - nvx_nexus_segment_to_pg(g_uuid, 0, 2), &m), 0);
 	n = restart(n, blocks, 2, r, 4, &rec, NULL);
 	for (uint32_t pg = 0; pg < 2; pg++) {
 		uint64_t left = 1;
 
-		CU_ASSERT_EQUAL(state_of(n, pg, 13), SDS_NEXUS_OUT);
-		CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, 13), 0);
-		CU_ASSERT_EQUAL(sds_nexus_rebuild(n, pg, 13, UINT32_MAX, &left), 0);
+		CU_ASSERT_EQUAL(state_of(n, pg, 13), NVX_NEXUS_OUT);
+		CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, pg, 13), 0);
+		CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, pg, 13, UINT32_MAX, &left), 0);
 		CU_ASSERT_EQUAL(left, 0);
-		CU_ASSERT_EQUAL(state_of(n, pg, 13), SDS_NEXUS_IN_SYNC);
+		CU_ASSERT_EQUAL(state_of(n, pg, 13), NVX_NEXUS_IN_SYNC);
 	}
 	CU_ASSERT_TRUE(grains_equal(&r[0], &r[3], 0, blocks));
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 4; i++) {
 		rep_fini(&r[i]);
 	}
@@ -2063,8 +2063,8 @@ test_persist_rejoin_gets_bitmaps(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
 	uint64_t left = 1;
 
 	prep_init(r, 3, blocks);
@@ -2073,24 +2073,24 @@ test_persist_rejoin_gets_bitmaps(void)
 	write_ver(n, 100, 1, 1, 0);                /* 12 OUT, misses grain 6 */
 	r[1].broken = true;
 	write_ver(n, 200, 1, 1, 0);                /* 11 OUT; both miss grain 12 */
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* bitmaps reach member 10 only */
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 100000), 0);   /* bitmaps reach member 10 only */
 	r[1].broken = false;
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 11), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 11, 100, &left), 0);
-	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 11), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 11, 100, &left), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_IN_SYNC);
 	r[0].broken = true;
 	write_ver(n, 300, 1, 1, 0);                /* 10 OUT: 11 is the only in-sync member */
 	r[0].broken = false;
 	r[2].broken = false;
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
-	CU_ASSERT_EQUAL(state_of(n, 0, 11), SDS_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_IN_SYNC);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), 3);  /* grains 6, 12 and 18 */
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 10), 1);  /* grain 18 */
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 100, &left), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 100, &left), 0);
 	CU_ASSERT_TRUE(grains_equal(&r[1], &r[2], 0, blocks));
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -2102,33 +2102,33 @@ test_persist_flush_failure(void)
 {
 	const uint64_t blocks = 4096;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
 	uint64_t left = 1;
 
 	prep_init(r, 3, blocks);
 	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
 	write_ver(n, 0, 64, 1, 0);
 	r[2].fail_flush = -EIO;
-	CU_ASSERT_EQUAL(sds_nexus_flush(n), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_flush(n), 0);
 	r[2].fail_flush = 0;
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
 	/* Expanded bits stay "all" until durable: a crash in between still rebuilds everything. */
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 10, &left), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 10, &left), 0);
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB);
-	CU_ASSERT_EQUAL(sds_nexus_rejoin(n, 0, 12), 0);
-	CU_ASSERT_EQUAL(sds_nexus_rebuild(n, 0, 12, 10, &left), 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 100000), 0);   /* nothing idle to clear: no flush */
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 12), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 12, 10, &left), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 100000), 0);   /* nothing idle to clear: no flush */
 	write_ver(n, 4000, 1, 2, 0);
-	CU_ASSERT_EQUAL(sds_nexus_tick(n, 200000), 0);   /* now the expanded bits are durable */
+	CU_ASSERT_EQUAL(nvx_nexus_tick(n, 200000), 0);   /* now the expanded bits are durable */
 	n = restart(n, blocks, 1, r, 3, &rec, NULL);
 	CU_ASSERT_EQUAL(degraded_of(n, 0, 12), blocks / GB - 10);
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -2140,20 +2140,20 @@ test_persist_meta_failure(void)
 {
 	const uint64_t blocks = 2 * SEG_BLOCKS;
 	struct rep r[3];
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
-	struct sds_nexus_stats st;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus_stats st;
 	uint32_t pg0;
 
 	prep_init(r, 3, blocks);
 	n = pnexus(blocks, 2, r, 3, NULL, &rec, NULL);
-	pg0 = sds_nexus_segment_to_pg(g_uuid, 0, 2);
+	pg0 = nvx_nexus_segment_to_pg(g_uuid, 0, 2);
 	r[1].fail_meta = true;
 	write_ver(n, 0, 4, 1, 0);
-	sds_nexus_get_stats(n, &st);
+	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.meta_failures, 1);
 	for (uint32_t pg = 0; pg < 2; pg++) {
-		CU_ASSERT_EQUAL(state_of(n, pg, 11), SDS_NEXUS_OUT);
+		CU_ASSERT_EQUAL(state_of(n, pg, 11), NVX_NEXUS_OUT);
 		CU_ASSERT_EQUAL(R.cnt[pg], 2);
 	}
 	CU_ASSERT_EQUAL(degraded_of(n, pg0, 11), 1);
@@ -2163,7 +2163,7 @@ test_persist_meta_failure(void)
 	write_ver(n, 16, 1, 1, -EIO);
 	r[0].fail_meta = r[2].fail_meta = false;
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
@@ -2181,19 +2181,19 @@ static struct {
 } g_pm;
 
 static int
-persist_check(struct sds_nexus *n, struct rep *reps, uint32_t nrep, const uint32_t *ver, const bool *unknown,
+persist_check(struct nvx_nexus *n, struct rep *reps, uint32_t nrep, const uint32_t *ver, const bool *unknown,
 	      uint64_t blocks, int *fails)
 {
-	uint32_t pgs = sds_nexus_get_pg_count(n);
+	uint32_t pgs = nvx_nexus_get_pg_count(n);
 
 	check_members(n, reps, nrep, ver, unknown, blocks, fails);
 	for (uint64_t s = 0; s * SEG_BLOCKS < blocks; s++) {
-		uint32_t pg = sds_nexus_segment_to_pg(g_uuid, s, pgs);
+		uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, pgs);
 		uint64_t len = blocks - s * SEG_BLOCKS < SEG_BLOCKS ? blocks - s * SEG_BLOCKS : SEG_BLOCKS;
 		int first = -1;
 
 		for (uint32_t i = 0; i < nrep; i++) {
-			if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC || reps[i].lost) {
+			if (state_of(n, pg, reps[i].id) != NVX_NEXUS_IN_SYNC || reps[i].lost) {
 				continue;
 			}
 			if (first < 0) {
@@ -2240,52 +2240,52 @@ persist_model_run(uint64_t seed, int ops)
 	uint32_t *ver = calloc(blocks, sizeof(*ver));
 	bool *unknown = calloc(blocks, sizeof(*unknown));
 	uint8_t *buf = malloc(64 * BS);
-	struct sds_rng g;
-	struct sds_nexus *n;
-	struct sds_nexus_recovery rec;
+	struct nvx_rng g;
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
 	uint32_t next_ver = 1;
 	uint64_t now = 0;
 	int fails = 0;
 	bool added = false;
 
 	CU_ASSERT_PTR_NOT_NULL_FATAL(ver && unknown && buf);
-	sds_rng_seed(&g, seed);
+	nvx_rng_seed(&g, seed);
 	memset(&R, 0, sizeof(R));
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_init(&reps[i], 100 + i, META + blocks);
-		reps[i].async = sds_rng_pct(&g, 50);
+		reps[i].async = nvx_rng_pct(&g, 50);
 	}
 	n = pnexus(blocks, pgs, reps, nrep, NULL, &rec, NULL);
 	for (int op = 0; op < ops && !fails; op++) {
-		uint64_t r = sds_rng_below(&g, 100);
+		uint64_t r = nvx_rng_below(&g, 100);
 		uint64_t wlba = 0;
 		uint32_t wcnt = 0;
 		int rc = 0;
 
 		async_check();
 
-		if (R.crash_in == 0 && sds_rng_below(&g, 40) == 0) {
-			R.crash_in = 1 + (int)sds_rng_below(&g, 12);
+		if (R.crash_in == 0 && nvx_rng_below(&g, 40) == 0) {
+			R.crash_in = 1 + (int)nvx_rng_below(&g, 12);
 		}
 		if (r < 3) {
-			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+			struct rep *x = &reps[nvx_rng_below(&g, nrep)];
 
 			x->broken = true;
-			x->torn = sds_rng_pct(&g, 50);
-			if (sds_rng_pct(&g, 40)) {
+			x->torn = nvx_rng_pct(&g, 50);
+			if (nvx_rng_pct(&g, 40)) {
 				/* Its node loses power: unflushed writes are gone. */
 				rep_power_loss(x);
 				g_pm.power_losses++;
 			}
 		} else if (r < 5) {
-			reps[sds_rng_below(&g, nrep)].fail_meta = true;
+			reps[nvx_rng_below(&g, nrep)].fail_meta = true;
 		} else if (r < 10) {
-			struct rep *x = &reps[sds_rng_below(&g, nrep)];
+			struct rep *x = &reps[nvx_rng_below(&g, nrep)];
 
 			if (x->lost) {
 				/* Back after a power loss: only once the Nexus saw it fail everywhere. */
 				for (uint32_t pg = 0; pg < pgs; pg++) {
-					if (state_of(n, pg, x->id) != SDS_NEXUS_OUT) {
+					if (state_of(n, pg, x->id) != NVX_NEXUS_OUT) {
 						x = NULL;
 						break;
 					}
@@ -2299,40 +2299,40 @@ persist_model_run(uint64_t seed, int ops)
 			x->broken = false;
 			x->fail_meta = false;
 			for (uint32_t pg = 0; pg < pgs; pg++) {
-				if (state_of(n, pg, x->id) == SDS_NEXUS_OUT) {
-					CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, x->id), 0);
+				if (state_of(n, pg, x->id) == NVX_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, pg, x->id), 0);
 				}
 			}
 		} else if (r < 20) {
 			for (uint32_t pg = 0; pg < pgs; pg++) {
 				for (uint32_t i = 0; i < nrep; i++) {
-					if (state_of(n, pg, reps[i].id) == SDS_NEXUS_REBUILDING) {
+					if (state_of(n, pg, reps[i].id) == NVX_NEXUS_REBUILDING) {
 						uint64_t left;
 
-						rc = sds_nexus_rebuild(n, pg, reps[i].id, 1 + (uint32_t)sds_rng_below(&g, 8),
+						rc = nvx_nexus_rebuild(n, pg, reps[i].id, 1 + (uint32_t)nvx_rng_below(&g, 8),
 								       &left);
 						CU_ASSERT(rc == 0 || rc == -EIO);
 					}
 				}
 			}
 		} else if (r < 22) {
-			reps[sds_rng_below(&g, nrep)].fail_flush = sds_rng_pct(&g, 50) ? -EIO : 0;
-			rc = sds_nexus_flush(n);
+			reps[nvx_rng_below(&g, nrep)].fail_flush = nvx_rng_pct(&g, 50) ? -EIO : 0;
+			rc = nvx_nexus_flush(n);
 			for (uint32_t i = 0; i < nrep; i++) {
 				reps[i].fail_flush = 0;
 			}
 			CU_ASSERT(rc == 0 || rc == -EIO);
 		} else if (r < 27) {
-			now += sds_rng_below(&g, 4000);
-			rc = sds_nexus_tick(n, now);
+			now += nvx_rng_below(&g, 4000);
+			rc = nvx_nexus_tick(n, now);
 			CU_ASSERT(rc == 0 || rc == -EIO);
 		} else if (r < 28 && !added) {
-			struct sds_nexus_member m = rep_member(&reps[3], false);
+			struct nvx_nexus_member m = rep_member(&reps[3], false);
 
 			nrep = 4;
 			added = true;
 			for (uint32_t pg = 0; pg < pgs; pg++) {
-				rc = sds_nexus_add_member(n, pg, &m);
+				rc = nvx_nexus_add_member(n, pg, &m);
 				CU_ASSERT(rc == 0 || rc == -EIO);
 			}
 		} else if (r < 40) {
@@ -2341,14 +2341,14 @@ persist_model_run(uint64_t seed, int ops)
 			uint32_t v = next_ver++;
 
 			wlba = zone_lba(&g, blocks);
-			wcnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+			wcnt = 1 + (uint32_t)nvx_rng_below(&g, 40);
 			if (wlba + wcnt > blocks) {
 				wcnt = (uint32_t)(blocks - wlba);
 			}
 			for (uint32_t i = 0; i < wcnt; i++) {
 				fill_block(buf + (size_t)i * BS, wlba + i, v);
 			}
-			rc = sds_nexus_write(n, wlba, wcnt, buf, 0);
+			rc = nvx_nexus_write(n, wlba, wcnt, buf, 0);
 			CU_ASSERT(rc == 0 || rc == -EIO);
 			for (uint32_t i = 0; i < wcnt; i++) {
 				if (rc == 0 && !R.frozen) {
@@ -2360,20 +2360,20 @@ persist_model_run(uint64_t seed, int ops)
 			}
 		} else {
 			uint64_t lba = zone_lba(&g, blocks);
-			uint32_t cnt = 1 + (uint32_t)sds_rng_below(&g, 40);
+			uint32_t cnt = 1 + (uint32_t)nvx_rng_below(&g, 40);
 
 			if (lba + cnt > blocks) {
 				cnt = (uint32_t)(blocks - lba);
 			}
-			rc = sds_nexus_read(n, lba, cnt, buf);
+			rc = nvx_nexus_read(n, lba, cnt, buf);
 			CU_ASSERT(rc == 0 || rc == -EIO);
 		}
 		if (R.frozen) {
 			/* The Nexus died mid-operation. Its node restarts; replicas are reachable. */
-			struct sds_nexus_stats st;
+			struct nvx_nexus_stats st;
 			int src;
 
-			sds_nexus_get_stats(n, &st);
+			nvx_nexus_get_stats(n, &st);
 			g_pm.meta_failures += st.meta_failures;
 			g_pm.writes += st.writes;
 			g_pm.ejections += st.ejections;
@@ -2400,10 +2400,10 @@ persist_model_run(uint64_t seed, int ops)
 	}
 	/* Final: one more crash, then repair everything and rebuild from the persisted bitmaps. */
 	if (!fails) {
-		struct sds_nexus_stats st;
+		struct nvx_nexus_stats st;
 		int src = 0;
 
-		sds_nexus_get_stats(n, &st);
+		nvx_nexus_get_stats(n, &st);
 		g_pm.meta_failures += st.meta_failures;
 		g_pm.writes += st.writes;
 		g_pm.ejections += st.ejections;
@@ -2414,14 +2414,14 @@ persist_model_run(uint64_t seed, int ops)
 			for (uint32_t i = 0; i < nrep; i++) {
 				uint64_t left = 1;
 
-				if (state_of(n, pg, reps[i].id) == SDS_NEXUS_OUT) {
-					CU_ASSERT_EQUAL(sds_nexus_rejoin(n, pg, reps[i].id), 0);
+				if (state_of(n, pg, reps[i].id) == NVX_NEXUS_OUT) {
+					CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, pg, reps[i].id), 0);
 				}
-				if (state_of(n, pg, reps[i].id) == SDS_NEXUS_REBUILDING) {
-					CU_ASSERT_EQUAL(sds_nexus_rebuild(n, pg, reps[i].id, UINT32_MAX, &left), 0);
+				if (state_of(n, pg, reps[i].id) == NVX_NEXUS_REBUILDING) {
+					CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, pg, reps[i].id, UINT32_MAX, &left), 0);
 					CU_ASSERT_EQUAL(left, 0);
 				}
-				if (state_of(n, pg, reps[i].id) != SDS_NEXUS_IN_SYNC && fails < 5) {
+				if (state_of(n, pg, reps[i].id) != NVX_NEXUS_IN_SYNC && fails < 5) {
 					fails++;
 					fprintf(stderr, "seed %" PRIu64 ": member %u not in sync after rebuild\n", seed,
 						reps[i].id);
@@ -2429,11 +2429,11 @@ persist_model_run(uint64_t seed, int ops)
 			}
 		}
 		persist_check(n, reps, nrep, ver, unknown, blocks, &fails);
-		sds_nexus_get_stats(n, &st);
+		nvx_nexus_get_stats(n, &st);
 		g_pm.rebuilt += st.rebuild_grains;
 	}
 	R.n = NULL;
-	sds_nexus_destroy(n);
+	nvx_nexus_destroy(n);
 	for (uint32_t i = 0; i < MAXM; i++) {
 		rep_fini(&reps[i]);
 	}
@@ -2446,8 +2446,8 @@ persist_model_run(uint64_t seed, int ops)
 static void
 test_persist_model(void)
 {
-	const char *e = getenv("SDS_NEXUS_PERSIST_RUNS");
-	const char *one = getenv("SDS_NEXUS_PERSIST_SEED");
+	const char *e = getenv("NVX_NEXUS_PERSIST_RUNS");
+	const char *one = getenv("NVX_NEXUS_PERSIST_SEED");
 	int runs = e ? atoi(e) : 30;
 	int first = one ? atoi(one) : 0;
 	int bad = 0;

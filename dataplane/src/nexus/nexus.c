@@ -1,5 +1,5 @@
 /*
- * Nexus engine (see sds/nexus.h): segments -> PGs -> replicated members.
+ * Nexus engine (see nuvex/nexus.h): segments -> PGs -> replicated members.
  *
  * Degraded bitmaps are kept per member id ("track"), not per PG: a segment belongs to
  * exactly one PG, so the bits of one id in different PGs never overlap, and a node that
@@ -7,7 +7,7 @@
  * segment (4096 grains, 512 bytes) at a time, on first use. The write-intent bitmap
  * (persist mode) uses the same layout.
  *
- * Persistent layout (member blocks, before the client data at SDS_NEXUS_META_BLOCKS):
+ * Persistent layout (member blocks, before the client data at NVX_NEXUS_META_BLOCKS):
  *   0, 1          header copies, written alternately (seq & 1), FUA
  *   2 .. 1023     reserved
  *   1024 + b * 17 + slot
@@ -15,7 +15,7 @@
  *                 or slot 1 + i (degraded bitmap of track i). Interleaving keeps every
  *                 slot of a small volume inside the first 4 MiB extent of a thin shard.
  */
-#include "sds/nexus.h"
+#include "nuvex/nexus.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -23,10 +23,10 @@
 #include <sys/random.h>
 #include <time.h>
 
-#define SEG_GRAINS (SDS_NEXUS_SEGMENT_BLOCKS / SDS_NEXUS_GRAIN_BLOCKS) /* 4096 */
+#define SEG_GRAINS (NVX_NEXUS_SEGMENT_BLOCKS / NVX_NEXUS_GRAIN_BLOCKS) /* 4096 */
 #define SEG_BYTES  (SEG_GRAINS / 8)
 
-#define NSLOT      (1u + SDS_NEXUS_MAX_TRACKED)   /* intent + one per track */
+#define NSLOT      (1u + NVX_NEXUS_MAX_TRACKED)   /* intent + one per track */
 #define BM_BASE    1024u
 #define BM_GRAINS  16384u                         /* grains per bitmap block */
 #define BM_BYTES   (BM_GRAINS / 8)
@@ -35,17 +35,17 @@
 #define BLK_MAGIC  0x424d584eu                    /* "NXMB" */
 #define META_VERSION 2u
 
-_Static_assert(BM_BASE + (SDS_NEXUS_MAX_PERSIST_BLOCKS / SDS_NEXUS_GRAIN_BLOCKS / BM_GRAINS) * NSLOT ==
-	       SDS_NEXUS_META_BLOCKS, "metadata range layout");
-_Static_assert(SDS_NEXUS_MAX_TRACKED <= 32, "track masks are 32-bit");
+_Static_assert(BM_BASE + (NVX_NEXUS_MAX_PERSIST_BLOCKS / NVX_NEXUS_GRAIN_BLOCKS / BM_GRAINS) * NSLOT ==
+	       NVX_NEXUS_META_BLOCKS, "metadata range layout");
+_Static_assert(NVX_NEXUS_MAX_TRACKED <= 32, "track masks are 32-bit");
 
 typedef struct __attribute__((packed)) {
 	uint32_t id;
 	uint32_t inc;            /* incarnation: bitmap blocks of another one read as clear */
 	uint8_t  used;
 	uint8_t  pad[7];
-	uint8_t  all_deg[SDS_NEXUS_MAX_PGS / 8]; /* PGs where every grain is degraded */
-	uint8_t  in_pg[SDS_NEXUS_MAX_PGS / 8];   /* PGs this id is a member of: elsewhere no bits */
+	uint8_t  all_deg[NVX_NEXUS_MAX_PGS / 8]; /* PGs where every grain is degraded */
+	uint8_t  in_pg[NVX_NEXUS_MAX_PGS / 8];   /* PGs this id is a member of: elsewhere no bits */
 } meta_slot_t;
 
 typedef struct __attribute__((packed)) {
@@ -57,11 +57,11 @@ typedef struct __attribute__((packed)) {
 	uint8_t  uuid[16];
 	uint32_t intent_inc;
 	uint32_t pg_count;
-	meta_slot_t slot[SDS_NEXUS_MAX_TRACKED];
-	uint8_t  reserved[SDS_BLOCK_SIZE - 48 - SDS_NEXUS_MAX_TRACKED * sizeof(meta_slot_t) - 4];
+	meta_slot_t slot[NVX_NEXUS_MAX_TRACKED];
+	uint8_t  reserved[NVX_BLOCK_SIZE - 48 - NVX_NEXUS_MAX_TRACKED * sizeof(meta_slot_t) - 4];
 	uint32_t crc;            /* CRC32C of the block with this field = 0 */
 } meta_hdr_t;
-_Static_assert(sizeof(meta_hdr_t) == SDS_BLOCK_SIZE, "header is one block");
+_Static_assert(sizeof(meta_hdr_t) == NVX_BLOCK_SIZE, "header is one block");
 
 typedef struct __attribute__((packed)) {
 	uint32_t magic;
@@ -73,13 +73,13 @@ typedef struct __attribute__((packed)) {
 	uint32_t crc;
 	uint8_t  pad[36];
 	uint8_t  bits[BM_BYTES];
-	uint8_t  tail[SDS_BLOCK_SIZE - 64 - BM_BYTES];
+	uint8_t  tail[NVX_BLOCK_SIZE - 64 - BM_BYTES];
 } meta_blk_t;
-_Static_assert(sizeof(meta_blk_t) == SDS_BLOCK_SIZE, "bitmap block is one block");
+_Static_assert(sizeof(meta_blk_t) == NVX_BLOCK_SIZE, "bitmap block is one block");
 
 struct nx_member {
-	struct sds_nexus_member m;
-	enum sds_nexus_member_state state;
+	struct nvx_nexus_member m;
+	enum nvx_nexus_member_state state;
 	bool fresh;          /* added empty: all-zero grains need not be copied */
 	bool all_degraded;   /* every grain of the PG is degraded (bits not expanded yet) */
 	bool exp_pending;    /* expanded bits not durable yet: the header still says "all" */
@@ -88,7 +88,7 @@ struct nx_member {
 
 struct nx_pg {
 	uint32_t count;
-	struct nx_member mem[SDS_NEXUS_MAX_MEMBERS];
+	struct nx_member mem[NVX_NEXUS_MAX_MEMBERS];
 };
 
 struct nx_track {
@@ -98,24 +98,24 @@ struct nx_track {
 	uint8_t *dirty;      /* persist: [nblk] bitmap blocks changed since last written */
 };
 
-struct sds_nexus {
+struct nvx_nexus {
 	uint8_t uuid[16];
 	uint64_t size_blocks;
 	uint32_t pg_count;
 	bool read_only;
 	bool fenced;
-	sds_nexus_commit_fn commit;
+	nvx_nexus_commit_fn commit;
 	void *commit_ctx;
 	uint64_t nseg;       /* length of every track's seg array */
-	struct nx_track track[SDS_NEXUS_MAX_TRACKED];
-	struct sds_nexus_stats st;
+	struct nx_track track[NVX_NEXUS_MAX_TRACKED];
+	struct nvx_nexus_stats st;
 	/* persist mode */
 	bool persist;
 	bool started;        /* I/O allowed (always, without persist) */
 	uint64_t moff;       /* member block of client block 0 */
 	uint64_t meta_id, seq;
 	uint32_t intent_inc;
-	uint32_t slot_inc[SDS_NEXUS_MAX_TRACKED];
+	uint32_t slot_inc[NVX_NEXUS_MAX_TRACKED];
 	uint64_t nblk;       /* bitmap blocks per slot */
 	uint8_t **iseg;      /* [nseg] write-intent bits */
 	uint8_t *idirty;     /* [nblk] */
@@ -125,7 +125,7 @@ struct sds_nexus {
 	uint64_t now_ms;
 	uint32_t bad;        /* tracks whose metadata write failed: eject everywhere */
 	void *mbuf;          /* one block, metadata I/O */
-	struct nx_pg pgs[SDS_NEXUS_MAX_PGS];
+	struct nx_pg pgs[NVX_NEXUS_MAX_PGS];
 };
 
 /* ---------------------------------------------------------------- hashing */
@@ -150,14 +150,14 @@ mix64(uint64_t z)
 }
 
 uint64_t
-sds_nexus_segment_key(const uint8_t volume_uuid[16], uint64_t segment)
+nvx_nexus_segment_key(const uint8_t volume_uuid[16], uint64_t segment)
 {
 	return mix64(fnv1a64(volume_uuid, 16) + segment * 0x9e3779b97f4a7c15ull);
 }
 
 /* Lamping & Veach, identical to Go's placement.JumpHash. */
 int32_t
-sds_nexus_jump_hash(uint64_t key, int32_t num_buckets)
+nvx_nexus_jump_hash(uint64_t key, int32_t num_buckets)
 {
 	int64_t b = -1, j = 0;
 
@@ -173,9 +173,9 @@ sds_nexus_jump_hash(uint64_t key, int32_t num_buckets)
 }
 
 uint32_t
-sds_nexus_segment_to_pg(const uint8_t volume_uuid[16], uint64_t segment, uint32_t pg_count)
+nvx_nexus_segment_to_pg(const uint8_t volume_uuid[16], uint64_t segment, uint32_t pg_count)
 {
-	int32_t pg = sds_nexus_jump_hash(sds_nexus_segment_key(volume_uuid, segment), (int32_t)pg_count);
+	int32_t pg = nvx_nexus_jump_hash(nvx_nexus_segment_key(volume_uuid, segment), (int32_t)pg_count);
 
 	return pg < 0 ? 0 : (uint32_t)pg;
 }
@@ -183,41 +183,41 @@ sds_nexus_segment_to_pg(const uint8_t volume_uuid[16], uint64_t segment, uint32_
 static uint32_t
 pg_count_from_blocks(uint64_t size_blocks)
 {
-	const uint64_t per_pg = (64ull << 30) / SDS_BLOCK_SIZE;
+	const uint64_t per_pg = (64ull << 30) / NVX_BLOCK_SIZE;
 	uint64_t n = size_blocks / per_pg + (size_blocks % per_pg != 0);
 
 	if (n < 1) {
 		n = 1;
 	}
-	if (n > SDS_NEXUS_MAX_PGS) {
-		n = SDS_NEXUS_MAX_PGS;
+	if (n > NVX_NEXUS_MAX_PGS) {
+		n = NVX_NEXUS_MAX_PGS;
 	}
 	return (uint32_t)n;
 }
 
 uint32_t
-sds_nexus_pg_count(uint64_t size_bytes)
+nvx_nexus_pg_count(uint64_t size_bytes)
 {
-	return pg_count_from_blocks(size_bytes / SDS_BLOCK_SIZE + (size_bytes % SDS_BLOCK_SIZE != 0));
+	return pg_count_from_blocks(size_bytes / NVX_BLOCK_SIZE + (size_bytes % NVX_BLOCK_SIZE != 0));
 }
 
 /* ---------------------------------------------------------------- degraded bitmaps */
 static uint64_t
 nseg_for(uint64_t size_blocks)
 {
-	return (size_blocks + SDS_NEXUS_SEGMENT_BLOCKS - 1) / SDS_NEXUS_SEGMENT_BLOCKS;
+	return (size_blocks + NVX_NEXUS_SEGMENT_BLOCKS - 1) / NVX_NEXUS_SEGMENT_BLOCKS;
 }
 
 static uint32_t
-seg_pg(const struct sds_nexus *n, uint64_t seg)
+seg_pg(const struct nvx_nexus *n, uint64_t seg)
 {
-	return sds_nexus_segment_to_pg(n->uuid, seg, n->pg_count);
+	return nvx_nexus_segment_to_pg(n->uuid, seg, n->pg_count);
 }
 
 static uint64_t
-total_grains(const struct sds_nexus *n)
+total_grains(const struct nvx_nexus *n)
 {
-	return (n->size_blocks + SDS_NEXUS_GRAIN_BLOCKS - 1) / SDS_NEXUS_GRAIN_BLOCKS;
+	return (n->size_blocks + NVX_NEXUS_GRAIN_BLOCKS - 1) / NVX_NEXUS_GRAIN_BLOCKS;
 }
 
 static uint64_t
@@ -254,9 +254,9 @@ crc32c(const void *buf, size_t len)
 
 /* ---------------------------------------------------------------- tracks */
 static int
-track_index(const struct sds_nexus *n, uint32_t id)
+track_index(const struct nvx_nexus *n, uint32_t id)
 {
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (n->track[i].used && n->track[i].id == id) {
 			return (int)i;
 		}
@@ -265,7 +265,7 @@ track_index(const struct sds_nexus *n, uint32_t id)
 }
 
 static struct nx_track *
-track_find(struct sds_nexus *n, uint32_t id)
+track_find(struct nvx_nexus *n, uint32_t id)
 {
 	int i = track_index(n, id);
 
@@ -273,7 +273,7 @@ track_find(struct sds_nexus *n, uint32_t id)
 }
 
 static uint32_t
-track_bit(const struct sds_nexus *n, uint32_t id)
+track_bit(const struct nvx_nexus *n, uint32_t id)
 {
 	int i = track_index(n, id);
 
@@ -281,7 +281,7 @@ track_bit(const struct sds_nexus *n, uint32_t id)
 }
 
 static int
-track_assign(struct sds_nexus *n, uint32_t i, uint32_t id)
+track_assign(struct nvx_nexus *n, uint32_t i, uint32_t id)
 {
 	struct nx_track *t = &n->track[i];
 
@@ -300,7 +300,7 @@ track_assign(struct sds_nexus *n, uint32_t i, uint32_t id)
 }
 
 static void
-track_release(struct sds_nexus *n, struct nx_track *t)
+track_release(struct nvx_nexus *n, struct nx_track *t)
 {
 	if (!t->used) {
 		return;
@@ -319,12 +319,12 @@ track_release(struct sds_nexus *n, struct nx_track *t)
  * left on the members read as clear.
  */
 static int
-track_ensure(struct sds_nexus *n, uint32_t id)
+track_ensure(struct nvx_nexus *n, uint32_t id)
 {
 	if (track_find(n, id)) {
 		return 0;
 	}
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (!n->track[i].used) {
 			n->slot_inc[i]++;
 			return track_assign(n, i, id);
@@ -335,13 +335,13 @@ track_ensure(struct sds_nexus *n, uint32_t id)
 
 /* Slot 0 is the write-intent bitmap, slot 1 + i the degraded bitmap of track i. */
 static uint8_t **
-slot_segs(struct sds_nexus *n, uint32_t slot)
+slot_segs(struct nvx_nexus *n, uint32_t slot)
 {
 	return slot == 0 ? n->iseg : n->track[slot - 1].seg;
 }
 
 static void
-seg_dirty(struct sds_nexus *n, uint32_t slot, uint64_t s)
+seg_dirty(struct nvx_nexus *n, uint32_t slot, uint64_t s)
 {
 	uint64_t b = s / BM_SEGS;
 
@@ -359,13 +359,13 @@ seg_dirty(struct sds_nexus *n, uint32_t slot, uint64_t s)
 }
 
 static uint32_t
-track_slot(const struct sds_nexus *n, const struct nx_track *t)
+track_slot(const struct nvx_nexus *n, const struct nx_track *t)
 {
 	return 1u + (uint32_t)(t - n->track);
 }
 
 static void
-track_free_seg(struct sds_nexus *n, struct nx_track *t, uint64_t s)
+track_free_seg(struct nvx_nexus *n, struct nx_track *t, uint64_t s)
 {
 	if (t->seg[s]) {
 		free(t->seg[s]);
@@ -386,7 +386,7 @@ seg_empty(const uint8_t *b)
 }
 
 static bool
-is_member(const struct sds_nexus *n, uint32_t id)
+is_member(const struct nvx_nexus *n, uint32_t id)
 {
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
 		for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
@@ -400,9 +400,9 @@ is_member(const struct sds_nexus *n, uint32_t id)
 
 /* Drop tracks of ids that are no longer a member of any PG. */
 static void
-track_gc(struct sds_nexus *n)
+track_gc(struct nvx_nexus *n)
 {
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		struct nx_track *t = &n->track[i];
 
 		if (t->used && !is_member(n, t->id)) {
@@ -417,12 +417,12 @@ track_gc(struct sds_nexus *n)
  * back to "every grain degraded": never lose a mark.
  */
 static void
-mark_degraded(struct sds_nexus *n, struct nx_member *mem, uint64_t lba, uint32_t nblocks)
+mark_degraded(struct nvx_nexus *n, struct nx_member *mem, uint64_t lba, uint32_t nblocks)
 {
 	struct nx_track *t = track_find(n, mem->m.id);
-	uint64_t g0 = lba / SDS_NEXUS_GRAIN_BLOCKS;
-	uint64_t g1 = (lba + nblocks - 1) / SDS_NEXUS_GRAIN_BLOCKS;
-	uint64_t s = lba / SDS_NEXUS_SEGMENT_BLOCKS;
+	uint64_t g0 = lba / NVX_NEXUS_GRAIN_BLOCKS;
+	uint64_t g1 = (lba + nblocks - 1) / NVX_NEXUS_GRAIN_BLOCKS;
+	uint64_t s = lba / NVX_NEXUS_SEGMENT_BLOCKS;
 
 	if (!nblocks || mem->all_degraded) {
 		return;
@@ -449,10 +449,10 @@ mark_degraded(struct sds_nexus *n, struct nx_member *mem, uint64_t lba, uint32_t
 }
 
 static void
-mark_out_members(struct sds_nexus *n, struct nx_pg *p, uint64_t lba, uint32_t nblocks)
+mark_out_members(struct nvx_nexus *n, struct nx_pg *p, uint64_t lba, uint32_t nblocks)
 {
 	for (uint32_t k = 0; k < p->count; k++) {
-		if (p->mem[k].state == SDS_NEXUS_OUT) {
+		if (p->mem[k].state == NVX_NEXUS_OUT) {
 			mark_degraded(n, &p->mem[k], lba, nblocks);
 		}
 	}
@@ -465,7 +465,7 @@ mark_out_members(struct sds_nexus *n, struct nx_pg *p, uint64_t lba, uint32_t nb
  * they all count as degraded for it, whether or not this Nexus wrote them since.
  */
 static void
-mark_intent_degraded(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
+mark_intent_degraded(struct nvx_nexus *n, uint32_t pg, struct nx_member *mem)
 {
 	if (!n->persist || !n->iseg) {
 		return;
@@ -476,7 +476,7 @@ mark_intent_degraded(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
 		}
 		for (uint32_t b = 0; b < SEG_GRAINS; b++) {
 			if (n->iseg[s][b >> 3] & (1u << (b & 7))) {
-				mark_degraded(n, mem, ((uint64_t)s * SEG_GRAINS + b) * SDS_NEXUS_GRAIN_BLOCKS, 1);
+				mark_degraded(n, mem, ((uint64_t)s * SEG_GRAINS + b) * NVX_NEXUS_GRAIN_BLOCKS, 1);
 			}
 		}
 	}
@@ -484,7 +484,7 @@ mark_intent_degraded(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
 
 /* Turn "all degraded" into real bits over every grain of the PG. */
 static int
-expand_all(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
+expand_all(struct nvx_nexus *n, uint32_t pg, struct nx_member *mem)
 {
 	struct nx_track *t = track_find(n, mem->m.id);
 	uint64_t tg = total_grains(n);
@@ -523,19 +523,19 @@ expand_all(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
 
 /* Recompute every member's degraded count; drop bits of members that are in sync. */
 static void
-recount(struct sds_nexus *n)
+recount(struct nvx_nexus *n)
 {
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
 		for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
 			struct nx_member *mem = &n->pgs[pg].mem[k];
 
 			mem->degraded = 0;
-			if (mem->state == SDS_NEXUS_IN_SYNC) {
+			if (mem->state == NVX_NEXUS_IN_SYNC) {
 				mem->exp_pending = false;
 			}
 		}
 	}
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		struct nx_track *t = &n->track[i];
 
 		if (!t->used) {
@@ -555,7 +555,7 @@ recount(struct sds_nexus *n)
 					mem = &p->mem[k];
 				}
 			}
-			if (!mem || mem->state == SDS_NEXUS_IN_SYNC) {
+			if (!mem || mem->state == NVX_NEXUS_IN_SYNC) {
 				track_free_seg(n, t, s);
 				continue;
 			}
@@ -569,18 +569,18 @@ recount(struct sds_nexus *n)
 
 /* ---------------------------------------------------------------- member I/O */
 static int
-m_read(const struct sds_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, void *buf)
+m_read(const struct nvx_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, void *buf)
 {
-	const struct sds_nexus_target *t = &mem->m.target;
+	const struct nvx_nexus_target *t = &mem->m.target;
 
 	return t->read ? t->read(t->ctx, n->moff + lba, cnt, buf) : -ENOTSUP;
 }
 
 static int
-m_write(struct sds_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, const void *buf,
+m_write(struct nvx_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, const void *buf,
 	unsigned flags)
 {
-	const struct sds_nexus_target *t = &mem->m.target;
+	const struct nvx_nexus_target *t = &mem->m.target;
 
 	n->st.member_writes++;
 	return t->write ? t->write(t->ctx, n->moff + lba, cnt, buf, flags) : -ENOTSUP;
@@ -592,7 +592,7 @@ m_write(struct sds_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t
  * then every started command is waited for. f[i].rc gets each target's result.
  */
 struct fan {
-	const struct sds_nexus_target *t;
+	const struct nvx_nexus_target *t;
 	uint64_t lba;          /* write: member block, count, data, flags */
 	uint32_t nb;
 	const void *buf;
@@ -603,7 +603,7 @@ struct fan {
 };
 
 static bool
-fan_async(const struct sds_nexus_target *t, bool flush)
+fan_async(const struct nvx_nexus_target *t, bool flush)
 {
 	return t->wait && (flush ? t->start_flush != NULL : t->start_write != NULL);
 }
@@ -613,7 +613,7 @@ static void
 fan_exec(struct fan *f, uint32_t c, bool flush)
 {
 	for (uint32_t i = 0; i < c; i++) {
-		const struct sds_nexus_target *t = f[i].t;
+		const struct nvx_nexus_target *t = f[i].t;
 
 		f[i].started = false;
 		f[i].rc = 0;
@@ -625,7 +625,7 @@ fan_exec(struct fan *f, uint32_t c, bool flush)
 		f[i].started = f[i].rc == 0;
 	}
 	for (uint32_t i = 0; i < c; i++) {
-		const struct sds_nexus_target *t = f[i].t;
+		const struct nvx_nexus_target *t = f[i].t;
 
 		if (fan_async(t, flush)) {
 			continue;
@@ -659,13 +659,13 @@ fan_run(struct fan *f, uint32_t c, bool flush, uint64_t lba, uint32_t nb, const 
 /* One entry per distinct member id (= one shard) over every PG. */
 struct dmem {
 	uint32_t ti;                        /* track index */
-	const struct sds_nexus_target *t;
+	const struct nvx_nexus_target *t;
 	bool nonout;                        /* IN_SYNC or REBUILDING in some PG */
 	bool insync;                        /* IN_SYNC in some PG */
 };
 
 static uint32_t
-dm_collect(struct sds_nexus *n, struct dmem *d)
+dm_collect(struct nvx_nexus *n, struct dmem *d)
 {
 	uint32_t c = 0;
 
@@ -683,8 +683,8 @@ dm_collect(struct sds_nexus *n, struct dmem *d)
 			if (j == c) {
 				d[c++] = (struct dmem){ .ti = (uint32_t)ti, .t = &mem->m.target };
 			}
-			d[j].nonout |= mem->state != SDS_NEXUS_OUT;
-			d[j].insync |= mem->state == SDS_NEXUS_IN_SYNC;
+			d[j].nonout |= mem->state != NVX_NEXUS_OUT;
+			d[j].insync |= mem->state == NVX_NEXUS_IN_SYNC;
 		}
 	}
 	return c;
@@ -692,11 +692,11 @@ dm_collect(struct sds_nexus *n, struct dmem *d)
 
 /* Write one metadata block to every member that receives writes; returns the failures. */
 static uint32_t
-meta_put(struct sds_nexus *n, uint64_t mlba, const void *buf, unsigned flags, uint32_t skip)
+meta_put(struct nvx_nexus *n, uint64_t mlba, const void *buf, unsigned flags, uint32_t skip)
 {
-	struct dmem d[SDS_NEXUS_MAX_TRACKED];
-	struct fan f[SDS_NEXUS_MAX_TRACKED];
-	uint32_t ti[SDS_NEXUS_MAX_TRACKED];
+	struct dmem d[NVX_NEXUS_MAX_TRACKED];
+	struct fan f[NVX_NEXUS_MAX_TRACKED];
+	uint32_t ti[NVX_NEXUS_MAX_TRACKED];
 	uint32_t c = dm_collect(n, d), nf = 0, failed = 0;
 
 	for (uint32_t i = 0; i < c; i++) {
@@ -717,18 +717,18 @@ meta_put(struct sds_nexus *n, uint64_t mlba, const void *buf, unsigned flags, ui
 }
 
 static void
-hdr_build(struct sds_nexus *n, meta_hdr_t *h)
+hdr_build(struct nvx_nexus *n, meta_hdr_t *h)
 {
 	memset(h, 0, sizeof(*h));
 	h->magic = HDR_MAGIC;
 	h->version = META_VERSION;
-	h->nslots = SDS_NEXUS_MAX_TRACKED;
+	h->nslots = NVX_NEXUS_MAX_TRACKED;
 	h->meta_id = n->meta_id;
 	h->seq = n->seq;
 	memcpy(h->uuid, n->uuid, sizeof(h->uuid));
 	h->intent_inc = n->intent_inc;
 	h->pg_count = n->pg_count;
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		const struct nx_track *t = &n->track[i];
 
 		h->slot[i].inc = n->slot_inc[i];
@@ -759,7 +759,7 @@ hdr_valid(const meta_hdr_t *h, const uint8_t uuid[16])
 {
 	meta_hdr_t c;
 
-	if (h->magic != HDR_MAGIC || h->version != META_VERSION || h->nslots != SDS_NEXUS_MAX_TRACKED ||
+	if (h->magic != HDR_MAGIC || h->version != META_VERSION || h->nslots != NVX_NEXUS_MAX_TRACKED ||
 	    memcmp(h->uuid, uuid, 16) != 0) {
 		return false;
 	}
@@ -770,18 +770,18 @@ hdr_valid(const meta_hdr_t *h, const uint8_t uuid[16])
 
 /* Write a new header generation (FUA) to every member that receives writes. */
 static uint32_t
-hdr_put(struct sds_nexus *n, uint32_t skip)
+hdr_put(struct nvx_nexus *n, uint32_t skip)
 {
 	meta_hdr_t *h = n->mbuf;
 
 	n->seq++;
 	hdr_build(n, h);
 	n->st.header_writes++;
-	return meta_put(n, n->seq & 1, h, SDS_NEXUS_FUA, skip);
+	return meta_put(n, n->seq & 1, h, NVX_NEXUS_FUA, skip);
 }
 
 static void
-bm_build(struct sds_nexus *n, uint32_t slot, uint64_t b, meta_blk_t *mb)
+bm_build(struct nvx_nexus *n, uint32_t slot, uint64_t b, meta_blk_t *mb)
 {
 	uint8_t **segs = slot_segs(n, slot);
 
@@ -803,7 +803,7 @@ bm_build(struct sds_nexus *n, uint32_t slot, uint64_t b, meta_blk_t *mb)
 }
 
 static bool
-bm_nonzero(struct sds_nexus *n, uint32_t slot, uint64_t b)
+bm_nonzero(struct nvx_nexus *n, uint32_t slot, uint64_t b)
 {
 	uint8_t **segs = slot_segs(n, slot);
 
@@ -828,7 +828,7 @@ bm_lba(uint32_t slot, uint64_t b)
  * stays dirty until one write reached every member that receives writes.
  */
 static uint32_t
-slot_flush(struct sds_nexus *n, uint32_t slot, unsigned flags)
+slot_flush(struct nvx_nexus *n, uint32_t slot, unsigned flags)
 {
 	uint8_t *dirty = slot == 0 ? n->idirty : n->track[slot - 1].dirty;
 	uint32_t failed = 0;
@@ -867,10 +867,10 @@ member_fault(int rc)
  * write are dropped too (or, in other PGs, ejected by settle()).
  */
 static int
-commit_pg(struct sds_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
+commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 {
 	struct nx_pg *p = &n->pgs[pg];
-	uint32_t ids[SDS_NEXUS_MAX_MEMBERS];
+	uint32_t ids[NVX_NEXUS_MAX_MEMBERS];
 	uint32_t cnt = 0;
 
 	if (n->persist && n->started && drop) {
@@ -891,14 +891,14 @@ commit_pg(struct sds_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 			n->bad |= failed;
 			skip |= failed;
 			for (uint32_t k = 0; k < p->count; k++) {
-				if ((failed & track_bit(n, p->mem[k].m.id)) && p->mem[k].state == SDS_NEXUS_IN_SYNC) {
+				if ((failed & track_bit(n, p->mem[k].m.id)) && p->mem[k].state == NVX_NEXUS_IN_SYNC) {
 					drop |= 1u << k;
 				}
 			}
 		}
 	}
 	for (uint32_t k = 0; k < p->count; k++) {
-		bool in = (p->mem[k].state == SDS_NEXUS_IN_SYNC && !(drop & (1u << k))) || (add & (1u << k));
+		bool in = (p->mem[k].state == NVX_NEXUS_IN_SYNC && !(drop & (1u << k))) || (add & (1u << k));
 
 		if (in) {
 			ids[cnt++] = p->mem[k].m.id;
@@ -915,13 +915,13 @@ commit_pg(struct sds_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	}
 	for (uint32_t k = 0; k < p->count; k++) {
 		if (drop & (1u << k)) {
-			p->mem[k].state = SDS_NEXUS_OUT;
+			p->mem[k].state = NVX_NEXUS_OUT;
 			p->mem[k].fresh = false;
 			n->st.ejections++;
 			mark_intent_degraded(n, pg, &p->mem[k]);
 		}
 		if (add & (1u << k)) {
-			p->mem[k].state = SDS_NEXUS_IN_SYNC;
+			p->mem[k].state = NVX_NEXUS_IN_SYNC;
 			p->mem[k].fresh = false;
 			p->mem[k].exp_pending = false;
 			n->st.rejoins++;
@@ -936,15 +936,15 @@ in_sync_count(const struct nx_pg *p)
 	uint32_t c = 0;
 
 	for (uint32_t k = 0; k < p->count; k++) {
-		c += p->mem[k].state == SDS_NEXUS_IN_SYNC;
+		c += p->mem[k].state == NVX_NEXUS_IN_SYNC;
 	}
 	return c;
 }
 
 static void
-rebuild_failed(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
+rebuild_failed(struct nvx_nexus *n, uint32_t pg, struct nx_member *mem)
 {
-	mem->state = SDS_NEXUS_OUT;
+	mem->state = NVX_NEXUS_OUT;
 	mem->fresh = false;
 	n->st.rebuild_failures++;
 	mark_intent_degraded(n, pg, mem);
@@ -956,7 +956,7 @@ rebuild_failed(struct sds_nexus *n, uint32_t pg, struct nx_member *mem)
  * a PG's in-sync set (the members stay, and so does the error).
  */
 static int
-settle(struct sds_nexus *n)
+settle(struct nvx_nexus *n)
 {
 	while (n->bad) {
 		uint32_t bad = n->bad;
@@ -969,9 +969,9 @@ settle(struct sds_nexus *n)
 				if (!(bad & track_bit(n, p->mem[k].m.id))) {
 					continue;
 				}
-				if (p->mem[k].state == SDS_NEXUS_IN_SYNC) {
+				if (p->mem[k].state == NVX_NEXUS_IN_SYNC) {
 					drop |= 1u << k;
-				} else if (p->mem[k].state == SDS_NEXUS_REBUILDING) {
+				} else if (p->mem[k].state == NVX_NEXUS_REBUILDING) {
 					rebuild_failed(n, pg, &p->mem[k]);
 				}
 			}
@@ -995,9 +995,9 @@ settle(struct sds_nexus *n)
  * members that fail are ejected (then they get no more writes) and the rest retried.
  */
 static int
-slot_sync(struct sds_nexus *n, uint32_t slot, unsigned flags)
+slot_sync(struct nvx_nexus *n, uint32_t slot, unsigned flags)
 {
-	for (uint32_t i = 0; i <= SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i <= NVX_NEXUS_MAX_TRACKED; i++) {
 		uint32_t failed = slot_flush(n, slot, flags);
 		int rc;
 
@@ -1015,11 +1015,11 @@ slot_sync(struct sds_nexus *n, uint32_t slot, unsigned flags)
 /* ---------------------------------------------------------------- write intent */
 /* Set the intent bits of [lba, lba+cnt) (one segment); new bits make their block dirty. */
 static int
-intent_mark(struct sds_nexus *n, uint64_t lba, uint32_t cnt)
+intent_mark(struct nvx_nexus *n, uint64_t lba, uint32_t cnt)
 {
-	uint64_t s = lba / SDS_NEXUS_SEGMENT_BLOCKS;
-	uint64_t g0 = lba / SDS_NEXUS_GRAIN_BLOCKS;
-	uint64_t g1 = (lba + cnt - 1) / SDS_NEXUS_GRAIN_BLOCKS;
+	uint64_t s = lba / NVX_NEXUS_SEGMENT_BLOCKS;
+	uint64_t g0 = lba / NVX_NEXUS_GRAIN_BLOCKS;
+	uint64_t g1 = (lba + cnt - 1) / NVX_NEXUS_GRAIN_BLOCKS;
 	uint64_t b = s / BM_SEGS;
 
 	if (!n->persist) {
@@ -1045,23 +1045,23 @@ intent_mark(struct sds_nexus *n, uint64_t lba, uint32_t cnt)
 
 /* Make new intent bits durable on every member that receives writes, before the data. */
 static int
-intent_sync(struct sds_nexus *n)
+intent_sync(struct nvx_nexus *n)
 {
 	if (!n->persist || !n->idirty_n) {
 		return 0;
 	}
 	n->st.intent_persists++;
-	return slot_sync(n, 0, SDS_NEXUS_FUA);
+	return slot_sync(n, 0, NVX_NEXUS_FUA);
 }
 
 /* ---------------------------------------------------------------- lifecycle */
 static int
-set_members(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m, uint32_t count)
+set_members(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m, uint32_t count)
 {
 	struct nx_pg *p;
 	int rc;
 
-	if (!n || !m || pg >= n->pg_count || count == 0 || count > SDS_NEXUS_MAX_MEMBERS) {
+	if (!n || !m || pg >= n->pg_count || count == 0 || count > NVX_NEXUS_MAX_MEMBERS) {
 		return -EINVAL;
 	}
 	if (n->persist && n->started) {
@@ -1085,7 +1085,7 @@ set_members(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m, 
 	p->count = count;
 	for (uint32_t i = 0; i < count; i++) {
 		p->mem[i].m = m[i];
-		p->mem[i].state = SDS_NEXUS_IN_SYNC;
+		p->mem[i].state = NVX_NEXUS_IN_SYNC;
 	}
 	recount(n);
 	track_gc(n);
@@ -1093,7 +1093,7 @@ set_members(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m, 
 }
 
 static int
-alloc_intent(struct sds_nexus *n, uint64_t nseg, uint64_t nblk)
+alloc_intent(struct nvx_nexus *n, uint64_t nseg, uint64_t nblk)
 {
 	uint8_t **iseg = realloc(n->iseg, (nseg ? nseg : 1) * sizeof(*iseg));
 	uint8_t *idirty, *ihas;
@@ -1123,9 +1123,9 @@ alloc_intent(struct sds_nexus *n, uint64_t nseg, uint64_t nblk)
 }
 
 int
-sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts)
+nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 {
-	struct sds_nexus *n;
+	struct nvx_nexus *n;
 	uint32_t pg_count;
 
 	if (!out || !opts) {
@@ -1135,11 +1135,11 @@ sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts)
 	if (opts->size_blocks == 0) {
 		return -EINVAL;
 	}
-	if (opts->persist && opts->size_blocks > SDS_NEXUS_MAX_PERSIST_BLOCKS) {
+	if (opts->persist && opts->size_blocks > NVX_NEXUS_MAX_PERSIST_BLOCKS) {
 		return -EFBIG;
 	}
 	pg_count = opts->pg_count ? opts->pg_count : pg_count_from_blocks(opts->size_blocks);
-	if (pg_count == 0 || pg_count > SDS_NEXUS_MAX_PGS) {
+	if (pg_count == 0 || pg_count > NVX_NEXUS_MAX_PGS) {
 		return -EINVAL;
 	}
 	n = calloc(1, sizeof(*n));
@@ -1158,10 +1158,10 @@ sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts)
 		uint64_t nseg = nseg_for(opts->size_blocks);
 		uint64_t nblk = nblk_for(nseg);
 
-		n->moff = SDS_NEXUS_META_BLOCKS;
-		n->mbuf = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+		n->moff = NVX_NEXUS_META_BLOCKS;
+		n->mbuf = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 		if (!n->mbuf || alloc_intent(n, nseg, nblk)) {
-			sds_nexus_destroy(n);
+			nvx_nexus_destroy(n);
 			return -ENOMEM;
 		}
 		n->nblk = nblk;
@@ -1169,10 +1169,10 @@ sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts)
 	n->nseg = nseg_for(opts->size_blocks);
 	if (opts->target) {
 		for (uint32_t pg = 0; pg < pg_count; pg++) {
-			int rc = sds_nexus_set_target(n, pg, opts->target);
+			int rc = nvx_nexus_set_target(n, pg, opts->target);
 
 			if (rc) {
-				sds_nexus_destroy(n);
+				nvx_nexus_destroy(n);
 				return rc;
 			}
 		}
@@ -1182,12 +1182,12 @@ sds_nexus_create(struct sds_nexus **out, const struct sds_nexus_opts *opts)
 }
 
 void
-sds_nexus_destroy(struct sds_nexus *n)
+nvx_nexus_destroy(struct nvx_nexus *n)
 {
 	if (!n) {
 		return;
 	}
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		track_release(n, &n->track[i]);
 	}
 	if (n->iseg) {
@@ -1204,9 +1204,9 @@ sds_nexus_destroy(struct sds_nexus *n)
 }
 
 int
-sds_nexus_set_target(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_target *target)
+nvx_nexus_set_target(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_target *target)
 {
-	struct sds_nexus_member m = { .id = 0, .local = true };
+	struct nvx_nexus_member m = { .id = 0, .local = true };
 
 	if (!target) {
 		return -EINVAL;
@@ -1216,13 +1216,13 @@ sds_nexus_set_target(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_ta
 }
 
 int
-sds_nexus_set_members(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m, uint32_t count)
+nvx_nexus_set_members(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m, uint32_t count)
 {
 	return set_members(n, pg, m, count);
 }
 
 static struct nx_member *
-find_member(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t *k_out)
+find_member(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t *k_out)
 {
 	if (!n || pg >= n->pg_count) {
 		return NULL;
@@ -1239,7 +1239,7 @@ find_member(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t *k_out)
 }
 
 int
-sds_nexus_add_member(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_member *m)
+nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m)
 {
 	struct nx_pg *p;
 	struct nx_member *mem;
@@ -1252,7 +1252,7 @@ sds_nexus_add_member(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_me
 		return -ESTALE;
 	}
 	p = &n->pgs[pg];
-	if (p->count == 0 || p->count >= SDS_NEXUS_MAX_MEMBERS || in_sync_count(p) == 0) {
+	if (p->count == 0 || p->count >= NVX_NEXUS_MAX_MEMBERS || in_sync_count(p) == 0) {
 		return -EINVAL;
 	}
 	if (find_member(n, pg, m->id, NULL)) {
@@ -1264,7 +1264,7 @@ sds_nexus_add_member(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_me
 	mem = &p->mem[p->count++];
 	memset(mem, 0, sizeof(*mem));
 	mem->m = *m;
-	mem->state = SDS_NEXUS_REBUILDING;
+	mem->state = NVX_NEXUS_REBUILDING;
 	mem->fresh = true;
 	mem->all_degraded = true;
 	if (n->persist && n->started) {
@@ -1284,43 +1284,43 @@ sds_nexus_add_member(struct sds_nexus *n, uint32_t pg, const struct sds_nexus_me
 }
 
 int
-sds_nexus_rejoin(struct sds_nexus *n, uint32_t pg, uint32_t id)
+nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 {
 	struct nx_member *mem = find_member(n, pg, id, NULL);
 
 	if (!mem) {
 		return -ENOENT;
 	}
-	if (mem->state != SDS_NEXUS_OUT) {
+	if (mem->state != NVX_NEXUS_OUT) {
 		return -EINVAL;
 	}
-	mem->state = SDS_NEXUS_REBUILDING;
+	mem->state = NVX_NEXUS_REBUILDING;
 	return 0;
 }
 
 /* ---------------------------------------------------------------- routing */
 static bool
-in_range(const struct sds_nexus *n, uint64_t lba, uint32_t nblocks)
+in_range(const struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 {
 	return lba <= n->size_blocks && nblocks <= n->size_blocks - lba;
 }
 
 static uint32_t
-route(struct sds_nexus *n, uint64_t lba)
+route(struct nvx_nexus *n, uint64_t lba)
 {
 	n->st.segments++;
-	return seg_pg(n, lba / SDS_NEXUS_SEGMENT_BLOCKS);
+	return seg_pg(n, lba / NVX_NEXUS_SEGMENT_BLOCKS);
 }
 
 /* True when a range touches more than one 256 MiB segment (stats only). */
 static bool
 spans_segments(uint64_t lba, uint32_t nblocks)
 {
-	return lba / SDS_NEXUS_SEGMENT_BLOCKS != (lba + nblocks - 1) / SDS_NEXUS_SEGMENT_BLOCKS;
+	return lba / NVX_NEXUS_SEGMENT_BLOCKS != (lba + nblocks - 1) / NVX_NEXUS_SEGMENT_BLOCKS;
 }
 
 static bool
-same_target(const struct sds_nexus_target *a, const struct sds_nexus_target *b)
+same_target(const struct nvx_nexus_target *a, const struct nvx_nexus_target *b)
 {
 	return a->ctx == b->ctx && a->read == b->read && a->write == b->write &&
 	       a->prepare_write == b->prepare_write && a->flush == b->flush &&
@@ -1329,7 +1329,7 @@ same_target(const struct sds_nexus_target *a, const struct sds_nexus_target *b)
 
 /* Common entry checks of the I/O calls. */
 static int
-io_check(const struct sds_nexus *n)
+io_check(const struct nvx_nexus *n)
 {
 	if (n->fenced) {
 		return -ESTALE;
@@ -1345,7 +1345,7 @@ io_check(const struct sds_nexus *n)
  * in-sync set is left alone. An ejected member's copy of the range is rebuilt.
  */
 static int
-read_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *buf)
+read_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *buf)
 {
 	struct nx_pg *p = &n->pgs[pg];
 	uint32_t tried = 0;
@@ -1357,7 +1357,7 @@ read_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *b
 		int rc;
 
 		for (uint32_t j = 0; j < p->count; j++) {
-			if (p->mem[j].state == SDS_NEXUS_IN_SYNC && !(tried & (1u << j)) &&
+			if (p->mem[j].state == NVX_NEXUS_IN_SYNC && !(tried & (1u << j)) &&
 			    (k < 0 || (p->mem[j].m.local && !p->mem[k].m.local))) {
 				k = (int)j;
 			}
@@ -1391,7 +1391,7 @@ read_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *b
 }
 
 int
-sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
+nvx_nexus_read(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 {
 	uint8_t *out = buf;
 	uint64_t pos = lba;
@@ -1412,13 +1412,13 @@ sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 		return -EINVAL;
 	}
 	n->st.reads++;
-	n->st.bytes_read += (uint64_t)nblocks * SDS_BLOCK_SIZE;
+	n->st.bytes_read += (uint64_t)nblocks * NVX_BLOCK_SIZE;
 	if (spans_segments(lba, nblocks)) {
 		n->st.split_ios++;
 	}
 	while (left) {
-		uint64_t off = pos % SDS_NEXUS_SEGMENT_BLOCKS;
-		uint32_t cnt = (uint32_t)(SDS_NEXUS_SEGMENT_BLOCKS - off);
+		uint64_t off = pos % NVX_NEXUS_SEGMENT_BLOCKS;
+		uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - off);
 		uint32_t pg;
 
 		if (cnt > left) {
@@ -1428,7 +1428,7 @@ sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 		if (n->pgs[pg].count == 0) {
 			return -ENODEV;
 		}
-		rc = read_chunk(n, pg, pos, cnt, out + (size_t)done * SDS_BLOCK_SIZE);
+		rc = read_chunk(n, pg, pos, cnt, out + (size_t)done * NVX_BLOCK_SIZE);
 		if (!rc) {
 			rc = settle(n);
 		}
@@ -1451,7 +1451,7 @@ sds_nexus_read(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
  * In a batch, a member may already be OUT through an earlier chunk: nothing more to do.
  */
 static int
-chunk_done(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f, const uint32_t *kk,
+chunk_done(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const struct fan *f, const uint32_t *kk,
 	   uint32_t c)
 {
 	struct nx_pg *p = &n->pgs[pg];
@@ -1470,13 +1470,13 @@ chunk_done(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const s
 
 		rc = f[i].rc;
 		if (rc == 0) {
-			ok += mem->state == SDS_NEXUS_IN_SYNC;
+			ok += mem->state == NVX_NEXUS_IN_SYNC;
 			continue;
 		}
-		if (mem->state == SDS_NEXUS_IN_SYNC) {
+		if (mem->state == NVX_NEXUS_IN_SYNC) {
 			failed |= 1u << k;
 			err = err ? err : rc;
-		} else if (mem->state == SDS_NEXUS_REBUILDING) {
+		} else if (mem->state == NVX_NEXUS_REBUILDING) {
 			rebuild_failed(n, pg, mem);
 		}
 	}
@@ -1494,14 +1494,14 @@ chunk_done(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const s
 
 /* Members of the PG that receive writes, as fan entries for one chunk. */
 static uint32_t
-chunk_fan(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags,
+chunk_fan(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags,
 	  struct fan *f, uint32_t *kk)
 {
 	struct nx_pg *p = &n->pgs[pg];
 	uint32_t c = 0;
 
 	for (uint32_t k = 0; k < p->count; k++) {
-		if (p->mem[k].state != SDS_NEXUS_OUT) {
+		if (p->mem[k].state != NVX_NEXUS_OUT) {
 			kk[c] = k;
 			f[c] = (struct fan){ .t = &p->mem[k].m.target, .lba = n->moff + lba, .nb = cnt, .buf = buf,
 					     .flags = flags };
@@ -1516,10 +1516,10 @@ chunk_fan(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const vo
  * grains' intent bits are durable on every member before the data goes out.
  */
 static int
-write_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags)
+write_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const void *buf, unsigned flags)
 {
-	struct fan f[SDS_NEXUS_MAX_MEMBERS];
-	uint32_t kk[SDS_NEXUS_MAX_MEMBERS], c;
+	struct fan f[NVX_NEXUS_MAX_MEMBERS];
+	uint32_t kk[NVX_NEXUS_MAX_MEMBERS], c;
 	int rc;
 
 	if (n->persist) {
@@ -1533,9 +1533,9 @@ write_chunk(struct sds_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const 
 	return chunk_done(n, pg, lba, cnt, f, kk, c);
 }
 
-/* Shared argument checks of sds_nexus_write and the batch; 1: nothing to write. */
+/* Shared argument checks of nvx_nexus_write and the batch; 1: nothing to write. */
 static int
-write_check(const struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf)
+write_check(const struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf)
 {
 	if (!buf && nblocks) {
 		return -EINVAL;
@@ -1550,7 +1550,7 @@ write_check(const struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const voi
 }
 
 static bool
-overlaps(const struct sds_nexus_wreq *a, const struct sds_nexus_wreq *b)
+overlaps(const struct nvx_nexus_wreq *a, const struct nvx_nexus_wreq *b)
 {
 	return a->lba < b->lba + b->nblocks && b->lba < a->lba + a->nblocks;
 }
@@ -1565,7 +1565,7 @@ struct wchunk {
 
 /* One wave: requests idx[0..m) of w, pairwise disjoint, all valid. */
 static void
-write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, uint32_t m)
+write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, uint32_t m)
 {
 	uint32_t nch = 0, nfan = 0;
 	struct wchunk *ch;
@@ -1574,13 +1574,13 @@ write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, u
 	int rc;
 
 	for (uint32_t i = 0; i < m; i++) {
-		const struct sds_nexus_wreq *q = &w[idx[i]];
+		const struct nvx_nexus_wreq *q = &w[idx[i]];
 
-		nch += (uint32_t)((q->lba + q->nblocks - 1) / SDS_NEXUS_SEGMENT_BLOCKS - q->lba / SDS_NEXUS_SEGMENT_BLOCKS) + 1;
+		nch += (uint32_t)((q->lba + q->nblocks - 1) / NVX_NEXUS_SEGMENT_BLOCKS - q->lba / NVX_NEXUS_SEGMENT_BLOCKS) + 1;
 	}
 	ch = malloc(nch * sizeof(*ch));
-	f = malloc((size_t)nch * SDS_NEXUS_MAX_MEMBERS * sizeof(*f));
-	kk = malloc((size_t)nch * SDS_NEXUS_MAX_MEMBERS * sizeof(*kk));
+	f = malloc((size_t)nch * NVX_NEXUS_MAX_MEMBERS * sizeof(*f));
+	kk = malloc((size_t)nch * NVX_NEXUS_MAX_MEMBERS * sizeof(*kk));
 	if (!ch || !f || !kk) {
 		for (uint32_t i = 0; i < m; i++) {
 			w[idx[i]].rc = -ENOMEM;
@@ -1589,18 +1589,18 @@ write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, u
 	}
 	nch = 0;
 	for (uint32_t i = 0; i < m; i++) {
-		struct sds_nexus_wreq *q = &w[idx[i]];
+		struct nvx_nexus_wreq *q = &w[idx[i]];
 		uint64_t pos = q->lba;
 		uint32_t left = q->nblocks;
 
 		n->st.writes++;
-		n->st.bytes_written += (uint64_t)q->nblocks * SDS_BLOCK_SIZE;
+		n->st.bytes_written += (uint64_t)q->nblocks * NVX_BLOCK_SIZE;
 		if (spans_segments(q->lba, q->nblocks)) {
 			n->st.split_ios++;
 		}
 		while (left) {
-			uint64_t off = pos % SDS_NEXUS_SEGMENT_BLOCKS;
-			uint32_t cnt = (uint32_t)(SDS_NEXUS_SEGMENT_BLOCKS - off);
+			uint64_t off = pos % NVX_NEXUS_SEGMENT_BLOCKS;
+			uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - off);
 
 			if (cnt > left) {
 				cnt = left;
@@ -1622,7 +1622,7 @@ write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, u
 	}
 	for (uint32_t j = 0; j < nch; j++) {
 		struct wchunk *c = &ch[j];
-		const struct sds_nexus_wreq *q = &w[c->r];
+		const struct nvx_nexus_wreq *q = &w[c->r];
 
 		c->f0 = nfan;
 		c->nf = 0;
@@ -1634,7 +1634,7 @@ write_wave(struct sds_nexus *n, struct sds_nexus_wreq *w, const uint32_t *idx, u
 			continue;
 		}
 		c->nf = chunk_fan(n, c->pg, c->lba, c->cnt,
-				  (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * SDS_BLOCK_SIZE, q->flags, f + nfan,
+				  (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * NVX_BLOCK_SIZE, q->flags, f + nfan,
 				  kk + nfan);
 		nfan += c->nf;
 	}
@@ -1665,7 +1665,7 @@ out:
 }
 
 int
-sds_nexus_write_batch(struct sds_nexus *n, struct sds_nexus_wreq *w, uint32_t count)
+nvx_nexus_write_batch(struct nvx_nexus *n, struct nvx_nexus_wreq *w, uint32_t count)
 {
 	uint32_t *idx;
 	uint32_t i = 0;
@@ -1725,7 +1725,7 @@ sds_nexus_write_batch(struct sds_nexus *n, struct sds_nexus_wreq *w, uint32_t co
 }
 
 int
-sds_nexus_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags)
+nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags)
 {
 	const uint8_t *in = buf;
 	uint64_t pos = lba;
@@ -1749,13 +1749,13 @@ sds_nexus_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 		return -EROFS;
 	}
 	n->st.writes++;
-	n->st.bytes_written += (uint64_t)nblocks * SDS_BLOCK_SIZE;
+	n->st.bytes_written += (uint64_t)nblocks * NVX_BLOCK_SIZE;
 	if (spans_segments(lba, nblocks)) {
 		n->st.split_ios++;
 	}
 	while (left) {
-		uint64_t off = pos % SDS_NEXUS_SEGMENT_BLOCKS;
-		uint32_t cnt = (uint32_t)(SDS_NEXUS_SEGMENT_BLOCKS - off);
+		uint64_t off = pos % NVX_NEXUS_SEGMENT_BLOCKS;
+		uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - off);
 		uint32_t pg;
 
 		if (cnt > left) {
@@ -1765,7 +1765,7 @@ sds_nexus_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 		if (n->pgs[pg].count == 0) {
 			return -ENODEV;
 		}
-		rc = write_chunk(n, pg, pos, cnt, in + (size_t)done * SDS_BLOCK_SIZE, flags);
+		rc = write_chunk(n, pg, pos, cnt, in + (size_t)done * NVX_BLOCK_SIZE, flags);
 		if (rc) {
 			return rc;
 		}
@@ -1782,7 +1782,7 @@ sds_nexus_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks, const void 
  * also sets the intent bits, so the batch's first write makes all of them durable at once.
  */
 int
-sds_nexus_prepare_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks)
+nvx_nexus_prepare_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 {
 	uint64_t pos = lba;
 	uint32_t left = nblocks;
@@ -1805,8 +1805,8 @@ sds_nexus_prepare_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks)
 	}
 	n->st.prepares++;
 	while (left) {
-		uint64_t off = pos % SDS_NEXUS_SEGMENT_BLOCKS;
-		uint32_t cnt = (uint32_t)(SDS_NEXUS_SEGMENT_BLOCKS - off);
+		uint64_t off = pos % NVX_NEXUS_SEGMENT_BLOCKS;
+		uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - off);
 		struct nx_pg *p;
 
 		if (cnt > left) {
@@ -1822,7 +1822,7 @@ sds_nexus_prepare_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks)
 		for (uint32_t k = 0; k < p->count; k++) {
 			struct nx_member *mem = &p->mem[k];
 
-			if (mem->state != SDS_NEXUS_OUT && mem->m.target.prepare_write) {
+			if (mem->state != NVX_NEXUS_OUT && mem->m.target.prepare_write) {
 				rc = mem->m.target.prepare_write(mem->m.target.ctx, n->moff + pos, cnt);
 				/* The write itself handles member faults; only report request errors. */
 				if (rc && (!member_fault(rc) || p->count == 1)) {
@@ -1842,10 +1842,10 @@ sds_nexus_prepare_write(struct sds_nexus *n, uint64_t lba, uint32_t nblocks)
  * the PG degraded (full rebuild).
  */
 static int
-do_flush(struct sds_nexus *n)
+do_flush(struct nvx_nexus *n)
 {
-	enum { MAXT = SDS_NEXUS_MAX_PGS * SDS_NEXUS_MAX_MEMBERS };
-	static __thread const struct sds_nexus_target *seen[MAXT];
+	enum { MAXT = NVX_NEXUS_MAX_PGS * NVX_NEXUS_MAX_MEMBERS };
+	static __thread const struct nvx_nexus_target *seen[MAXT];
 	static __thread int seen_rc[MAXT];
 	size_t nseen = 0;
 	int ret = 0;
@@ -1856,10 +1856,10 @@ do_flush(struct sds_nexus *n)
 	/* Every distinct target once, all in parallel. */
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
 		for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
-			const struct sds_nexus_target *t = &n->pgs[pg].mem[k].m.target;
+			const struct nvx_nexus_target *t = &n->pgs[pg].mem[k].m.target;
 			size_t i;
 
-			if (n->pgs[pg].mem[k].state == SDS_NEXUS_OUT) {
+			if (n->pgs[pg].mem[k].state == NVX_NEXUS_OUT) {
 				continue;
 			}
 			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
@@ -1881,25 +1881,25 @@ do_flush(struct sds_nexus *n)
 
 		for (uint32_t k = 0; k < p->count; k++) {
 			struct nx_member *mem = &p->mem[k];
-			const struct sds_nexus_target *t = &mem->m.target;
+			const struct nvx_nexus_target *t = &mem->m.target;
 			size_t i;
 			int rc;
 
-			if (mem->state == SDS_NEXUS_OUT) {
+			if (mem->state == NVX_NEXUS_OUT) {
 				continue;
 			}
 			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
 			}
 			rc = seen_rc[i];
 			if (rc == 0) {
-				ok += mem->state == SDS_NEXUS_IN_SYNC;
+				ok += mem->state == NVX_NEXUS_IN_SYNC;
 				continue;
 			}
 			if (!member_fault(rc) || p->count == 1) {
 				ret = ret ? ret : rc;
 				continue;
 			}
-			if (mem->state == SDS_NEXUS_IN_SYNC) {
+			if (mem->state == NVX_NEXUS_IN_SYNC) {
 				failed |= 1u << k;
 				err = err ? err : rc;
 			} else {
@@ -1920,7 +1920,7 @@ do_flush(struct sds_nexus *n)
 				rc = commit_pg(n, pg, failed, 0);
 				if (rc) {
 					for (uint32_t k = 0; k < p->count; k++) {
-						if ((failed & (1u << k)) && p->mem[k].state == SDS_NEXUS_IN_SYNC) {
+						if ((failed & (1u << k)) && p->mem[k].state == NVX_NEXUS_IN_SYNC) {
 							p->mem[k].all_degraded = false;
 						}
 					}
@@ -1941,7 +1941,7 @@ do_flush(struct sds_nexus *n)
 }
 
 int
-sds_nexus_flush(struct sds_nexus *n)
+nvx_nexus_flush(struct nvx_nexus *n)
 {
 	int rc;
 
@@ -1972,9 +1972,9 @@ all_zero(const uint8_t *b, size_t len)
  * Nexus reads them from.
  */
 static int
-meta_copy_to(struct sds_nexus *n, const struct nx_member *mem)
+meta_copy_to(struct nvx_nexus *n, const struct nx_member *mem)
 {
-	const struct sds_nexus_target *t = &mem->m.target;
+	const struct nvx_nexus_target *t = &mem->m.target;
 
 	if (!n->persist) {
 		return 0;
@@ -2001,7 +2001,7 @@ meta_copy_to(struct sds_nexus *n, const struct nx_member *mem)
 }
 
 int
-sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
+nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
 {
 	uint32_t k;
 	struct nx_member *mem = find_member(n, pg, id, &k);
@@ -2021,7 +2021,7 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 	if ((rc = io_check(n))) {
 		return rc;
 	}
-	if (mem->state != SDS_NEXUS_REBUILDING) {
+	if (mem->state != NVX_NEXUS_REBUILDING) {
 		return -EINVAL;
 	}
 	t = track_find(n, id);
@@ -2032,7 +2032,7 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 	if (mem->all_degraded && (rc = expand_all(n, pg, mem))) {
 		goto out;
 	}
-	if (mem->degraded && (!(buf = malloc((size_t)SDS_NEXUS_GRAIN_BLOCKS * SDS_BLOCK_SIZE)) ||
+	if (mem->degraded && (!(buf = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE)) ||
 			      !(done = malloc((size_t)(budget < mem->degraded ? budget : mem->degraded) *
 					      sizeof(*done))))) {
 		rc = -ENOMEM;
@@ -2045,8 +2045,8 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 		}
 		for (uint32_t b = 0; b < SEG_GRAINS && ndone < budget; b++) {
 			uint64_t g = (uint64_t)s * SEG_GRAINS + b;
-			uint64_t lba = g * SDS_NEXUS_GRAIN_BLOCKS;
-			uint32_t cnt = SDS_NEXUS_GRAIN_BLOCKS;
+			uint64_t lba = g * NVX_NEXUS_GRAIN_BLOCKS;
+			uint32_t cnt = NVX_NEXUS_GRAIN_BLOCKS;
 
 			if (!(t->seg[s][b >> 3] & (1u << (b & 7)))) {
 				continue;
@@ -2058,7 +2058,7 @@ sds_nexus_rebuild(struct sds_nexus *n, uint32_t pg, uint32_t id, uint32_t max_gr
 				if ((rc = read_chunk(n, pg, lba, cnt, buf))) {
 					goto out;
 				}
-				if (mem->fresh && all_zero(buf, (size_t)cnt * SDS_BLOCK_SIZE)) {
+				if (mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE)) {
 					n->st.rebuild_zero_skips++;
 				} else if ((rc = m_write(n, mem, lba, cnt, buf, 0))) {
 					rebuild_failed(n, pg, mem);
@@ -2108,14 +2108,14 @@ out:
 	free(buf);
 	free(done);
 	if (left) {
-		*left = mem->state == SDS_NEXUS_IN_SYNC ? 0 : mem->degraded + (mem->all_degraded ? 1 : 0);
+		*left = mem->state == NVX_NEXUS_IN_SYNC ? 0 : mem->degraded + (mem->all_degraded ? 1 : 0);
 	}
 	return rc;
 }
 
 /* ---------------------------------------------------------------- housekeeping */
 int
-sds_nexus_tick(struct sds_nexus *n, uint64_t now_ms)
+nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
 {
 	bool any = false, hdr = false;
 	int rc;
@@ -2128,13 +2128,13 @@ sds_nexus_tick(struct sds_nexus *n, uint64_t now_ms)
 		return 0;
 	}
 	for (uint64_t b = 0; b < n->nblk && !any; b++) {
-		any = n->ihas[b] && now_ms >= n->itime[b] + SDS_NEXUS_INTENT_IDLE_MS;
+		any = n->ihas[b] && now_ms >= n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS;
 	}
 	if (!any) {
 		return 0;
 	}
 	/* 1. Degraded bits of every grain about to lose its intent bit. */
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (n->track[i].used && (rc = slot_sync(n, 1 + i, 0))) {
 			return rc;
 		}
@@ -2155,7 +2155,7 @@ sds_nexus_tick(struct sds_nexus *n, uint64_t now_ms)
 	}
 	/* 3. Clear the idle blocks (a lost clear only costs a re-sync after a crash). */
 	for (uint64_t b = 0; b < n->nblk; b++) {
-		if (!n->ihas[b] || now_ms < n->itime[b] + SDS_NEXUS_INTENT_IDLE_MS) {
+		if (!n->ihas[b] || now_ms < n->itime[b] + NVX_NEXUS_INTENT_IDLE_MS) {
 			continue;
 		}
 		for (uint32_t j = 0; j < BM_SEGS; j++) {
@@ -2175,7 +2175,7 @@ sds_nexus_tick(struct sds_nexus *n, uint64_t now_ms)
 
 /* ---------------------------------------------------------------- start / recovery */
 static uint64_t
-new_meta_id(const struct sds_nexus *n)
+new_meta_id(const struct nvx_nexus *n)
 {
 	uint64_t id = 0;
 	struct timespec ts;
@@ -2192,7 +2192,7 @@ new_meta_id(const struct sds_nexus *n)
  * Returns 1 for a torn block (its whole range is set), 0 otherwise, -ENOMEM.
  */
 static int
-bm_merge(struct sds_nexus *n, uint32_t slot, uint64_t b, uint32_t inc, const meta_blk_t *mb)
+bm_merge(struct nvx_nexus *n, uint32_t slot, uint64_t b, uint32_t inc, const meta_blk_t *mb)
 {
 	uint8_t **segs = slot_segs(n, slot);
 	meta_blk_t c;
@@ -2237,7 +2237,7 @@ grain_set(uint8_t *const *segs, uint64_t g)
 }
 
 static int
-start_new(struct sds_nexus *n, struct sds_nexus_recovery *rs)
+start_new(struct nvx_nexus *n, struct nvx_nexus_recovery *rs)
 {
 	n->meta_id = new_meta_id(n);
 	n->seq = 0;
@@ -2252,9 +2252,9 @@ start_new(struct sds_nexus *n, struct sds_nexus_recovery *rs)
 
 /* Read the newest valid header copy from the members. */
 static int
-load_header(struct sds_nexus *n, meta_hdr_t *best)
+load_header(struct nvx_nexus *n, meta_hdr_t *best)
 {
-	struct dmem d[SDS_NEXUS_MAX_TRACKED];
+	struct dmem d[NVX_NEXUS_MAX_TRACKED];
 	uint32_t c = dm_collect(n, d);
 	bool found = false;
 
@@ -2279,12 +2279,12 @@ load_header(struct sds_nexus *n, meta_hdr_t *best)
 
 /* Re-create the tracks in the header's slots, so every id keeps its slot and incarnation. */
 static int
-restore_tracks(struct sds_nexus *n, const meta_hdr_t *h, bool *recorded)
+restore_tracks(struct nvx_nexus *n, const meta_hdr_t *h, bool *recorded)
 {
-	uint32_t ids[SDS_NEXUS_MAX_PGS * SDS_NEXUS_MAX_MEMBERS];
+	uint32_t ids[NVX_NEXUS_MAX_PGS * NVX_NEXUS_MAX_MEMBERS];
 	uint32_t nid = 0;
 
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (n->track[i].used) {
 			ids[nid++] = n->track[i].id;
 		}
@@ -2292,7 +2292,7 @@ restore_tracks(struct sds_nexus *n, const meta_hdr_t *h, bool *recorded)
 		n->slot_inc[i] = h->slot[i].inc;
 		recorded[i] = false;
 	}
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (h->slot[i].used && is_member(n, h->slot[i].id)) {
 			int rc = track_assign(n, i, h->slot[i].id);
 
@@ -2313,11 +2313,11 @@ restore_tracks(struct sds_nexus *n, const meta_hdr_t *h, bool *recorded)
 }
 
 int
-sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync, struct sds_nexus_recovery *rs)
+nvx_nexus_start(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rs)
 {
-	struct sds_nexus_recovery r = { 0 };
-	struct dmem d[SDS_NEXUS_MAX_TRACKED];
-	bool recorded[SDS_NEXUS_MAX_TRACKED];
+	struct nvx_nexus_recovery r = { 0 };
+	struct dmem d[NVX_NEXUS_MAX_TRACKED];
+	bool recorded[NVX_NEXUS_MAX_TRACKED];
 	meta_hdr_t *h = NULL;
 	uint8_t *buf = NULL;
 	uint64_t ej0 = n ? n->st.ejections : 0, tg;
@@ -2341,9 +2341,9 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 	}
 	/* The control plane's in-sync sets; every other member is OUT. */
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
-		const struct sds_nexus_pg_in_sync *is = &in_sync[pg];
+		const struct nvx_nexus_pg_in_sync *is = &in_sync[pg];
 
-		if (is->count == 0 || is->count > SDS_NEXUS_MAX_MEMBERS) {
+		if (is->count == 0 || is->count > NVX_NEXUS_MAX_MEMBERS) {
 			return -EINVAL;
 		}
 		for (uint32_t j = 0; j < is->count; j++) {
@@ -2361,14 +2361,14 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 			for (uint32_t j = 0; j < in_sync[pg].count; j++) {
 				in |= in_sync[pg].ids[j] == p->mem[k].m.id;
 			}
-			p->mem[k].state = in ? SDS_NEXUS_IN_SYNC : SDS_NEXUS_OUT;
+			p->mem[k].state = in ? NVX_NEXUS_IN_SYNC : NVX_NEXUS_OUT;
 			p->mem[k].fresh = false; /* in-flight writes may have reached it */
 			p->mem[k].all_degraded = false;
 			p->mem[k].exp_pending = false;
 		}
 	}
 	h = malloc(sizeof(*h));
-	buf = malloc((size_t)SDS_NEXUS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
+	buf = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE);
 	if (!h || !buf) {
 		rc = -ENOMEM;
 		goto out;
@@ -2392,7 +2392,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 			int ti = track_index(n, mem->m.id);
 			bool all;
 
-			if (mem->state != SDS_NEXUS_OUT) {
+			if (mem->state != NVX_NEXUS_OUT) {
 				continue;
 			}
 			if (ti < 0 || !recorded[ti]) {
@@ -2409,7 +2409,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 				bool member = false;
 
 				all = false;
-				for (uint32_t q = 0; q < SDS_NEXUS_MAX_PGS / 8; q++) {
+				for (uint32_t q = 0; q < NVX_NEXUS_MAX_PGS / 8; q++) {
 					all |= h->slot[ti].all_deg[q] != 0;
 					member |= h->slot[ti].in_pg[q] != 0;
 				}
@@ -2421,7 +2421,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 	/* Bitmaps: the union over every member that is in sync somewhere. */
 	c = dm_collect(n, d);
 	for (uint32_t i = 0; i < c; i++) {
-		const struct sds_nexus_target *t = d[i].t;
+		const struct nvx_nexus_target *t = d[i].t;
 		bool fail = false;
 
 		if (!d[i].insync || (n->bad & (1u << d[i].ti))) {
@@ -2464,8 +2464,8 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 	/* Every intent grain may differ between members: OUT members miss it, in-sync ones re-sync. */
 	tg = total_grains(n);
 	for (uint64_t g = 0; g < tg; g++) {
-		uint64_t lba = g * SDS_NEXUS_GRAIN_BLOCKS;
-		uint32_t cnt = SDS_NEXUS_GRAIN_BLOCKS;
+		uint64_t lba = g * NVX_NEXUS_GRAIN_BLOCKS;
+		uint32_t cnt = NVX_NEXUS_GRAIN_BLOCKS;
 		uint32_t pg;
 		struct nx_pg *p;
 		uint32_t failed = 0;
@@ -2491,7 +2491,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 			goto out;
 		}
 		for (uint32_t k = 0; k < p->count; k++) {
-			if (p->mem[k].state == SDS_NEXUS_IN_SYNC && m_write(n, &p->mem[k], lba, cnt, buf, 0)) {
+			if (p->mem[k].state == NVX_NEXUS_IN_SYNC && m_write(n, &p->mem[k], lba, cnt, buf, 0)) {
 				failed |= 1u << k;
 			}
 		}
@@ -2512,7 +2512,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 	 * Make the result durable: degraded bitmaps (every nonzero block, so all members agree),
 	 * a flush, then a header with a new intent incarnation, which clears every intent bit.
 	 */
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (!n->track[i].used) {
 			continue;
 		}
@@ -2523,7 +2523,7 @@ sds_nexus_start(struct sds_nexus *n, const struct sds_nexus_pg_in_sync *in_sync,
 		}
 	}
 	n->started = true;
-	for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+	for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 		if (n->track[i].used && (rc = slot_sync(n, 1 + i, 0))) {
 			goto out;
 		}
@@ -2561,13 +2561,13 @@ out:
 
 /* ---------------------------------------------------------------- introspection */
 uint32_t
-sds_nexus_get_pg_count(const struct sds_nexus *n)
+nvx_nexus_get_pg_count(const struct nvx_nexus *n)
 {
 	return n->pg_count;
 }
 
 int
-sds_nexus_get_members(const struct sds_nexus *n, uint32_t pg, struct sds_nexus_member_info *out, uint32_t max)
+nvx_nexus_get_members(const struct nvx_nexus *n, uint32_t pg, struct nvx_nexus_member_info *out, uint32_t max)
 {
 	const struct nx_pg *p;
 
@@ -2576,7 +2576,7 @@ sds_nexus_get_members(const struct sds_nexus *n, uint32_t pg, struct sds_nexus_m
 	}
 	p = &n->pgs[pg];
 	for (uint32_t k = 0; k < p->count && k < max; k++) {
-		out[k] = (struct sds_nexus_member_info){
+		out[k] = (struct nvx_nexus_member_info){
 			.id = p->mem[k].m.id,
 			.local = p->mem[k].m.local,
 			.state = p->mem[k].state,
@@ -2600,7 +2600,7 @@ sds_nexus_get_members(const struct sds_nexus *n, uint32_t pg, struct sds_nexus_m
 }
 
 bool
-sds_nexus_is_fenced(const struct sds_nexus *n)
+nvx_nexus_is_fenced(const struct nvx_nexus *n)
 {
 	return n->fenced;
 }
@@ -2612,7 +2612,7 @@ sds_nexus_is_fenced(const struct sds_nexus *n)
  * committed before the new size is published.
  */
 int
-sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
+nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
 {
 	uint32_t pgs;
 	uint64_t nseg;
@@ -2624,7 +2624,7 @@ sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
 	if (n->fenced) {
 		return -ESTALE;
 	}
-	if (n->persist && size_blocks > SDS_NEXUS_MAX_PERSIST_BLOCKS) {
+	if (n->persist && size_blocks > NVX_NEXUS_MAX_PERSIST_BLOCKS) {
 		return -EFBIG;
 	}
 	pgs = pg_count_from_blocks(size_blocks);
@@ -2641,7 +2641,7 @@ sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
 		if (n->persist && (rc = alloc_intent(n, nseg, nblk))) {
 			return rc;
 		}
-		for (uint32_t i = 0; i < SDS_NEXUS_MAX_TRACKED; i++) {
+		for (uint32_t i = 0; i < NVX_NEXUS_MAX_TRACKED; i++) {
 			struct nx_track *t = &n->track[i];
 			uint8_t **seg;
 
@@ -2680,10 +2680,10 @@ sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
 			for (uint32_t q = 0; q < n->pg_count; q++) {
 				struct nx_member *o = find_member(n, q, mem->m.id, NULL);
 
-				if (!o || o->state == SDS_NEXUS_IN_SYNC) {
+				if (!o || o->state == NVX_NEXUS_IN_SYNC) {
 					continue;
 				}
-				if (o->state == SDS_NEXUS_OUT || mem->state == SDS_NEXUS_IN_SYNC) {
+				if (o->state == NVX_NEXUS_OUT || mem->state == NVX_NEXUS_IN_SYNC) {
 					mem->state = o->state;
 				}
 				mem->fresh = mem->fresh && o->fresh;
@@ -2716,25 +2716,25 @@ sds_nexus_grow(struct sds_nexus *n, uint64_t size_blocks)
 }
 
 uint64_t
-sds_nexus_get_size_blocks(const struct sds_nexus *n)
+nvx_nexus_get_size_blocks(const struct nvx_nexus *n)
 {
 	return n->size_blocks;
 }
 
 bool
-sds_nexus_is_read_only(const struct sds_nexus *n)
+nvx_nexus_is_read_only(const struct nvx_nexus *n)
 {
 	return n->read_only;
 }
 
 const uint8_t *
-sds_nexus_get_uuid(const struct sds_nexus *n)
+nvx_nexus_get_uuid(const struct nvx_nexus *n)
 {
 	return n->uuid;
 }
 
 void
-sds_nexus_get_stats(const struct sds_nexus *n, struct sds_nexus_stats *st)
+nvx_nexus_get_stats(const struct nvx_nexus *n, struct nvx_nexus_stats *st)
 {
 	*st = n->st;
 }

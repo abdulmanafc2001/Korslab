@@ -1,6 +1,6 @@
 package dataplane
 
-// Volume is one entry from sds_vol_list.
+// Volume is one entry from nvx_vol_list.
 type Volume struct {
 	Name        string `json:"name"`
 	ID          uint64 `json:"id"`
@@ -15,7 +15,7 @@ type Volume struct {
 	Origin      string `json:"origin,omitempty"`
 }
 
-// Nexus is the routing view of one volume from sds_nexus_info / sds_nexus_list.
+// Nexus is the routing view of one volume from nvx_nexus_info / nvx_nexus_list.
 type Nexus struct {
 	Name      string   `json:"name"`
 	UUID      string   `json:"uuid"`
@@ -28,7 +28,7 @@ type Nexus struct {
 	Targets   []string `json:"targets"`
 }
 
-// Pool is the sds_pool_info result.
+// Pool is the nvx_pool_info result.
 type Pool struct {
 	Path               string     `json:"path"`
 	NDisks             uint32     `json:"ndisks"`
@@ -68,7 +68,7 @@ type PoolDisk struct {
 	Flushes      uint64 `json:"flushes"`
 }
 
-// OpenResult is the sds_pool_open result.
+// OpenResult is the nvx_pool_open result.
 type OpenResult struct {
 	Generation   uint64 `json:"generation"`
 	Disks        uint32 `json:"disks"`
@@ -88,7 +88,7 @@ type OpenResult struct {
 	} `json:"recovery"`
 }
 
-// AddDiskResult is the sds_pool_add_disk result.
+// AddDiskResult is the nvx_pool_add_disk result.
 type AddDiskResult struct {
 	DiskID     uint32 `json:"disk_id"`
 	MetaMirror bool   `json:"metadata_mirror"`

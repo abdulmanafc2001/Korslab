@@ -1,4 +1,4 @@
-#include "sds/journal.h"
+#include "nuvex/journal.h"
 
 #include "spdk/crc32.h"
 
@@ -7,7 +7,7 @@
 #include <string.h>
 
 uint32_t
-sds_crc32c(const void *buf, size_t len)
+nvx_crc32c(const void *buf, size_t len)
 {
 	return spdk_crc32c_update(buf, len, ~0u) ^ ~0u;
 }
@@ -15,24 +15,24 @@ sds_crc32c(const void *buf, size_t len)
 static uint32_t
 block_crc(uint8_t *blk)
 {
-	sds_jblock_hdr_t *h = (sds_jblock_hdr_t *)blk;
+	nvx_jblock_hdr_t *h = (nvx_jblock_hdr_t *)blk;
 	uint32_t saved = h->crc32c, crc;
 
 	h->crc32c = 0;
-	crc = sds_crc32c(blk, SDS_BLOCK_SIZE);
+	crc = nvx_crc32c(blk, NVX_BLOCK_SIZE);
 	h->crc32c = saved;
 	return crc;
 }
 
 int
-sds_journal_init(struct sds_journal *j, struct sds_blkdev *dev, uint64_t ring_start, uint64_t ring_blocks,
+nvx_journal_init(struct nvx_journal *j, struct nvx_blkdev *dev, uint64_t ring_start, uint64_t ring_blocks,
 		 uint16_t ring, uint32_t pool_tag)
 {
 	memset(j, 0, sizeof(*j));
 	if (ring_blocks < 4) {
 		return -EINVAL;
 	}
-	j->buf = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+	j->buf = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 	if (!j->buf) {
 		return -ENOMEM;
 	}
@@ -41,42 +41,42 @@ sds_journal_init(struct sds_journal *j, struct sds_blkdev *dev, uint64_t ring_st
 	j->ring_blocks = ring_blocks;
 	j->ring = ring;
 	j->pool_tag = pool_tag;
-	sds_journal_reset(j, 0, 1);
+	nvx_journal_reset(j, 0, 1);
 	return 0;
 }
 
 void
-sds_journal_fini(struct sds_journal *j)
+nvx_journal_fini(struct nvx_journal *j)
 {
 	free(j->buf);
 	j->buf = NULL;
 }
 
 void
-sds_journal_reset(struct sds_journal *j, uint64_t epoch, uint64_t start_seq)
+nvx_journal_reset(struct nvx_journal *j, uint64_t epoch, uint64_t start_seq)
 {
 	j->epoch = epoch;
 	j->start_seq = start_seq;
 	j->head_seq = start_seq;
 	j->nrec = 0;
 	j->dirty = 0;
-	memset(j->buf, 0, SDS_BLOCK_SIZE);
+	memset(j->buf, 0, NVX_BLOCK_SIZE);
 }
 
 static int
-write_block(struct sds_journal *j)
+write_block(struct nvx_journal *j)
 {
-	sds_jblock_hdr_t *h = (sds_jblock_hdr_t *)j->buf;
+	nvx_jblock_hdr_t *h = (nvx_jblock_hdr_t *)j->buf;
 	int rc;
 
-	h->magic = SDS_JRNL_MAGIC;
+	h->magic = NVX_JRNL_MAGIC;
 	h->ring = j->ring;
 	h->nrec = j->nrec;
 	h->block_seq = j->head_seq;
 	h->epoch = j->epoch;
 	h->pool_tag = j->pool_tag;
 	h->crc32c = 0;
-	h->crc32c = sds_crc32c(j->buf, SDS_BLOCK_SIZE);
+	h->crc32c = nvx_crc32c(j->buf, NVX_BLOCK_SIZE);
 	rc = j->dev->write(j->dev->ctx, j->ring_start + j->head_seq % j->ring_blocks, 1, j->buf);
 	if (rc == 0) {
 		j->dirty = 0;
@@ -86,25 +86,25 @@ write_block(struct sds_journal *j)
 }
 
 int
-sds_journal_append(struct sds_journal *j, const sds_jrec_t *r)
+nvx_journal_append(struct nvx_journal *j, const nvx_jrec_t *r)
 {
 	int rc;
 
-	if (j->nrec == SDS_JRNL_RECS_PER_BLOCK) {
+	if (j->nrec == NVX_JRNL_RECS_PER_BLOCK) {
 		/* Moving on would reuse a block of this epoch that replay still needs. */
-		if (sds_journal_used(j) >= j->ring_blocks) {
+		if (nvx_journal_used(j) >= j->ring_blocks) {
 			return -ENOSPC;
 		}
 		j->head_seq++;
 		j->nrec = 0;
-		memset(j->buf, 0, SDS_BLOCK_SIZE);
+		memset(j->buf, 0, NVX_BLOCK_SIZE);
 		j->st.blocks++;
 	}
-	memcpy(j->buf + sizeof(sds_jblock_hdr_t) + (size_t)j->nrec * sizeof(sds_jrec_t), r, sizeof(*r));
+	memcpy(j->buf + sizeof(nvx_jblock_hdr_t) + (size_t)j->nrec * sizeof(nvx_jrec_t), r, sizeof(*r));
 	j->nrec++;
 	j->dirty = 1;
 	j->st.records++;
-	if (j->nrec == SDS_JRNL_RECS_PER_BLOCK) {
+	if (j->nrec == NVX_JRNL_RECS_PER_BLOCK) {
 		/* Full: write it now; the next append starts a new block. */
 		rc = write_block(j);
 		if (rc) {
@@ -115,18 +115,18 @@ sds_journal_append(struct sds_journal *j, const sds_jrec_t *r)
 }
 
 int
-sds_journal_commit(struct sds_journal *j)
+nvx_journal_commit(struct nvx_journal *j)
 {
 	return j->dirty ? write_block(j) : 0;
 }
 
 int
-sds_journal_replay(struct sds_blkdev *dev, uint64_t ring_start, uint64_t ring_blocks, uint16_t ring,
-		   uint32_t pool_tag, uint64_t epoch, uint64_t start_seq, sds_jreplay_fn fn, void *ctx,
-		   struct sds_jreplay_stats *st)
+nvx_journal_replay(struct nvx_blkdev *dev, uint64_t ring_start, uint64_t ring_blocks, uint16_t ring,
+		   uint32_t pool_tag, uint64_t epoch, uint64_t start_seq, nvx_jreplay_fn fn, void *ctx,
+		   struct nvx_jreplay_stats *st)
 {
-	uint8_t *blk = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
-	const sds_jblock_hdr_t *h = (const sds_jblock_hdr_t *)blk;
+	uint8_t *blk = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
+	const nvx_jblock_hdr_t *h = (const nvx_jblock_hdr_t *)blk;
 	int rc = 0;
 
 	memset(st, 0, sizeof(*st));
@@ -140,8 +140,8 @@ sds_journal_replay(struct sds_blkdev *dev, uint64_t ring_start, uint64_t ring_bl
 		if (rc) {
 			break;
 		}
-		if (h->magic != SDS_JRNL_MAGIC || h->pool_tag != pool_tag || h->ring != ring ||
-		    h->nrec > SDS_JRNL_RECS_PER_BLOCK || block_crc(blk) != h->crc32c) {
+		if (h->magic != NVX_JRNL_MAGIC || h->pool_tag != pool_tag || h->ring != ring ||
+		    h->nrec > NVX_JRNL_RECS_PER_BLOCK || block_crc(blk) != h->crc32c) {
 			st->stop_reason = 1;
 			break;
 		}
@@ -150,7 +150,7 @@ sds_journal_replay(struct sds_blkdev *dev, uint64_t ring_start, uint64_t ring_bl
 			break;
 		}
 		for (uint16_t i = 0; i < h->nrec; i++) {
-			rc = fn(ctx, (const sds_jrec_t *)(blk + sizeof(*h) + (size_t)i * sizeof(sds_jrec_t)));
+			rc = fn(ctx, (const nvx_jrec_t *)(blk + sizeof(*h) + (size_t)i * sizeof(nvx_jrec_t)));
 			if (rc) {
 				goto out;
 			}
@@ -158,7 +158,7 @@ sds_journal_replay(struct sds_blkdev *dev, uint64_t ring_start, uint64_t ring_bl
 		}
 		st->blocks++;
 		st->last_seq = seq;
-		if (h->nrec < SDS_JRNL_RECS_PER_BLOCK) {
+		if (h->nrec < NVX_JRNL_RECS_PER_BLOCK) {
 			st->stop_reason = 0;
 			break;
 		}

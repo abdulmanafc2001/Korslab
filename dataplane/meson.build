@@ -1,4 +1,4 @@
-project('sds-dataplane', 'c',
+project('nuvex-dataplane', 'c',
   version : '0.0.1',
   default_options : ['c_std=c11', 'warning_level=2', 'werror=true', 'buildtype=debugoptimized'])
 
@@ -20,7 +20,7 @@ spdk = [
 spdk_libdir = run_command('pkg-config', '--variable=libdir', 'spdk_event', check : true).stdout().strip()
 dpdk_libdir = run_command('pkg-config', '--variable=libdir', 'libdpdk', check : false).stdout().strip()
 
-executable('sds_smoke', 'app/sds_smoke.c',
+executable('nuvex-smoke', 'app/nuvex-smoke.c',
   include_directories : include_directories('include'),
   dependencies : spdk,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
@@ -29,33 +29,33 @@ executable('sds_smoke', 'app/sds_smoke.c',
 # libspdk_util.so is underlinked (needs env, ISA-L, OpenSSL): pull those in explicitly.
 spdk_util = [dependency('spdk_util'), dependency('spdk_log'), dependency('spdk_env_dpdk'),
              dependency('spdk_syslibs')]
-sds_inc = include_directories('include')
+nvx_inc = include_directories('include')
 
-crashsim_lib = static_library('sds_crashsim',
+crashsim_lib = static_library('nvx_crashsim',
   'src/crashsim/crashsim.c', 'src/crashsim/ackcheck.c',
-  include_directories : sds_inc,
+  include_directories : nvx_inc,
   dependencies : spdk_util)
-crashsim_dep = declare_dependency(link_with : crashsim_lib, include_directories : sds_inc,
+crashsim_dep = declare_dependency(link_with : crashsim_lib, include_directories : nvx_inc,
   dependencies : spdk_util)
 
-format_lib = static_library('sds_format',
+format_lib = static_library('nvx_format',
   'src/format/format.c', 'src/format/slabmap.c', 'src/format/blkdev.c',
-  include_directories : sds_inc,
+  include_directories : nvx_inc,
   dependencies : [crashsim_dep])
 format_dep = declare_dependency(link_with : format_lib, dependencies : crashsim_dep)
 
 # ---------------------------------------------------------------- pool engine (Weeks 7-12)
-pool_lib = static_library('sds_pool',
+pool_lib = static_library('nvx_pool',
   'src/pool/journal.c', 'src/pool/ett.c', 'src/pool/bptree.c', 'src/pool/pool.c',
-  include_directories : sds_inc,
+  include_directories : nvx_inc,
   dependencies : [format_dep])
 pool_dep = declare_dependency(link_with : pool_lib, dependencies : format_dep)
 
 # Nexus: per-volume segment -> PG -> target routing (Phase 1: one local shard).
-nexus_lib = static_library('sds_nexus',
+nexus_lib = static_library('nvx_nexus',
   'src/nexus/nexus.c',
-  include_directories : sds_inc)
-nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : sds_inc)
+  include_directories : nvx_inc)
+nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : nvx_inc)
 
 cunit = dependency('cunit')
 test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
@@ -82,15 +82,15 @@ test('nexus', test_nexus, timeout : 300)
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
   dependency('spdk_json'), dependency('spdk_thread'), dependency('spdk_util'), dependency('spdk_log')]
 
-bdev_crashsim_lib = static_library('sds_bdev_crashsim',
+bdev_crashsim_lib = static_library('nvx_bdev_crashsim',
   'src/bdev_crashsim/bdev_crashsim.c', 'src/bdev_crashsim/bdev_crashsim_rpc.c',
-  include_directories : sds_inc,
+  include_directories : nvx_inc,
   dependencies : [crashsim_dep, spdk_bdev_deps])
 # link_whole: the module registers itself from constructors, nothing references it by name
 bdev_crashsim_dep = declare_dependency(link_whole : bdev_crashsim_lib,
   dependencies : [crashsim_dep, spdk_bdev_deps])
 
-crashsim_stress = executable('sds_crashsim_stress', '../tests/crashsim/sds_crashsim_stress.c',
+crashsim_stress = executable('nvx_crashsim_stress', '../tests/crashsim/nvx_crashsim_stress.c',
   dependencies : bdev_crashsim_dep,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 
@@ -103,28 +103,28 @@ test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_paralle
 # ---------------------------------------------------------------- pool volumes as SPDK bdevs (Week 13)
 # Remote Nexus members: SPDK NVMe/TCP initiator (Phase 2 M3).
 spdk_nvme_deps = [dependency('spdk_nvme'), dependency('spdk_sock_posix'), dependency('spdk_sock')]
-nexus_remote_lib = static_library('sds_nexus_remote',
+nexus_remote_lib = static_library('nvx_nexus_remote',
   'src/nexus/remote.c',
-  include_directories : sds_inc,
+  include_directories : nvx_inc,
   dependencies : [spdk_nvme_deps, spdk_bdev_deps])
 nexus_remote_dep = declare_dependency(link_with : nexus_remote_lib,
   dependencies : [nexus_dep, spdk_nvme_deps])
 
-bdev_sdsvol_lib = static_library('sds_bdev_sdsvol',
-  'src/bdev_sdsvol/bdev_sdsvol.c', 'src/bdev_sdsvol/bdev_sdsvol_rpc.c', 'src/bdev_sdsvol/rvol.c',
-  include_directories : sds_inc,
+bdev_nvxvol_lib = static_library('nvx_bdev_nvxvol',
+  'src/bdev_nvxvol/bdev_nvxvol.c', 'src/bdev_nvxvol/bdev_nvxvol_rpc.c', 'src/bdev_nvxvol/rvol.c',
+  include_directories : nvx_inc,
   dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
-bdev_sdsvol_dep = declare_dependency(link_whole : bdev_sdsvol_lib,
+bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
   dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.
 spdk_nvmf_deps = [dependency('spdk_event_nvmf'), dependency('spdk_nvmf'), dependency('spdk_sock_posix'),
   dependency('spdk_event_sock'), dependency('spdk_sock')]
-executable('sds_dataplane', 'app/sds_dataplane.c',
-  dependencies : [bdev_crashsim_dep, bdev_sdsvol_dep, spdk_nvmf_deps],
+executable('nuvex-dataplane', 'app/nuvex-dataplane.c',
+  dependencies : [bdev_crashsim_dep, bdev_nvxvol_dep, spdk_nvmf_deps],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 
-executable('sds_disk', 'app/sds_disk.c',
+executable('nuvex-disk', 'app/nuvex-disk.c',
   dependencies : pool_dep,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))

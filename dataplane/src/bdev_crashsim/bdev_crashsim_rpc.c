@@ -1,5 +1,5 @@
-#include "sds/bdev_crashsim.h"
-#include "sds/crashsim.h"
+#include "nuvex/bdev_crashsim.h"
+#include "nuvex/crashsim.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/bdev.h"
@@ -99,7 +99,7 @@ static void
 rpc_bdev_crashsim_crash(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {
 	struct rpc_crash r = { .persist_pct = 50 };
-	struct sds_crashsim_stats st;
+	struct nvx_crashsim_stats st;
 	struct spdk_json_write_ctx *w;
 	int rc;
 
@@ -107,7 +107,7 @@ rpc_bdev_crashsim_crash(struct spdk_jsonrpc_request *req, const struct spdk_json
 		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
 		goto out;
 	}
-	rc = bdev_crashsim_crash(r.name, r.seed, r.persist_pct, r.tear_sectors ? SDS_CS_CRASH_TEAR_SECTORS : 0);
+	rc = bdev_crashsim_crash(r.name, r.seed, r.persist_pct, r.tear_sectors ? NVX_CS_CRASH_TEAR_SECTORS : 0);
 	if (rc) {
 		spdk_jsonrpc_send_error_response(req, rc, spdk_strerror(-rc));
 		goto out;

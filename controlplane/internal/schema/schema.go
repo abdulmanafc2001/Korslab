@@ -9,7 +9,7 @@ import (
 )
 
 // Prefix is the root of every key this system writes.
-const Prefix = "/sds/v1"
+const Prefix = "/nuvex/v1"
 
 // Node admin states. "in" nodes receive new placements; "out" nodes are drained.
 const (
@@ -17,7 +17,7 @@ const (
 	AdminOut = "out"
 )
 
-// Node is the persistent membership record: /sds/v1/nodes/<id>.
+// Node is the persistent membership record: /nuvex/v1/nodes/<id>.
 // It survives restarts and crashes, so a dead node stays visible as "down".
 type Node struct {
 	ID         string    `json:"id"`
@@ -28,7 +28,7 @@ type Node struct {
 	Registered time.Time `json:"registered"`
 }
 
-// Alive is the liveness record: /sds/v1/alive/<id>, bound to an etcd lease (TTL).
+// Alive is the liveness record: /nuvex/v1/alive/<id>, bound to an etcd lease (TTL).
 // It disappears on its own when the agent stops renewing.
 type Alive struct {
 	ID      string    `json:"id"`

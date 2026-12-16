@@ -1,4 +1,4 @@
-#include "sds/slabmap.h"
+#include "nuvex/slabmap.h"
 
 #include "spdk/crc32.h"
 
@@ -14,13 +14,13 @@ typedef struct __attribute__((packed)) {
 	uint32_t bitmap_blocks;
 	uint32_t used;
 	uint32_t bitmap_crc;   /* over all bitmap blocks */
-	uint8_t  reserved[SDS_BLOCK_SIZE - 36];
+	uint8_t  reserved[NVX_BLOCK_SIZE - 36];
 	uint32_t hdr_crc;      /* over this block with hdr_crc = 0 */
 } smap_hdr_t;
 
-_Static_assert(sizeof(smap_hdr_t) == SDS_BLOCK_SIZE, "slab map header must be 4 KB");
+_Static_assert(sizeof(smap_hdr_t) == NVX_BLOCK_SIZE, "slab map header must be 4 KB");
 
-struct sds_slabmap {
+struct nvx_slabmap {
 	uint32_t nslabs, used, hint;
 	uint64_t generation;   /* generation of the copy last saved or loaded */
 	int current_b;         /* which copy holds that generation */
@@ -37,13 +37,13 @@ crc(const void *p, size_t n)
 static uint32_t
 bitmap_blocks_for(uint32_t nslabs)
 {
-	return (nslabs + SDS_BITS_PER_BLOCK - 1) / SDS_BITS_PER_BLOCK;
+	return (nslabs + NVX_BITS_PER_BLOCK - 1) / NVX_BITS_PER_BLOCK;
 }
 
-struct sds_slabmap *
-sds_slabmap_create(uint32_t nslabs)
+struct nvx_slabmap *
+nvx_slabmap_create(uint32_t nslabs)
 {
-	struct sds_slabmap *m = calloc(1, sizeof(*m));
+	struct nvx_slabmap *m = calloc(1, sizeof(*m));
 
 	if (!m || nslabs == 0) {
 		free(m);
@@ -51,7 +51,7 @@ sds_slabmap_create(uint32_t nslabs)
 	}
 	m->nslabs = nslabs;
 	m->bitmap_blocks = bitmap_blocks_for(nslabs);
-	m->bits = calloc(m->bitmap_blocks, SDS_BLOCK_SIZE);
+	m->bits = calloc(m->bitmap_blocks, NVX_BLOCK_SIZE);
 	if (!m->bits) {
 		free(m);
 		return NULL;
@@ -61,7 +61,7 @@ sds_slabmap_create(uint32_t nslabs)
 }
 
 void
-sds_slabmap_destroy(struct sds_slabmap *m)
+nvx_slabmap_destroy(struct nvx_slabmap *m)
 {
 	if (m) {
 		free(m->bits);
@@ -70,13 +70,13 @@ sds_slabmap_destroy(struct sds_slabmap *m)
 }
 
 static bool
-test_bit(const struct sds_slabmap *m, uint32_t i)
+test_bit(const struct nvx_slabmap *m, uint32_t i)
 {
 	return (m->bits[i / 64] >> (i % 64)) & 1;
 }
 
 int
-sds_slabmap_alloc(struct sds_slabmap *m, uint32_t *slab)
+nvx_slabmap_alloc(struct nvx_slabmap *m, uint32_t *slab)
 {
 	uint32_t words = (m->nslabs + 63) / 64;
 
@@ -108,7 +108,7 @@ sds_slabmap_alloc(struct sds_slabmap *m, uint32_t *slab)
 }
 
 int
-sds_slabmap_free(struct sds_slabmap *m, uint32_t slab)
+nvx_slabmap_free(struct nvx_slabmap *m, uint32_t slab)
 {
 	if (slab >= m->nslabs || !test_bit(m, slab)) {
 		return -EINVAL;
@@ -119,33 +119,33 @@ sds_slabmap_free(struct sds_slabmap *m, uint32_t slab)
 }
 
 int
-sds_slabmap_is_used(const struct sds_slabmap *m, uint32_t slab)
+nvx_slabmap_is_used(const struct nvx_slabmap *m, uint32_t slab)
 {
 	return slab < m->nslabs && test_bit(m, slab);
 }
 
 uint32_t
-sds_slabmap_nslabs(const struct sds_slabmap *m)
+nvx_slabmap_nslabs(const struct nvx_slabmap *m)
 {
 	return m->nslabs;
 }
 
 uint32_t
-sds_slabmap_used(const struct sds_slabmap *m)
+nvx_slabmap_used(const struct nvx_slabmap *m)
 {
 	return m->used;
 }
 
 uint64_t
-sds_slabmap_generation(const struct sds_slabmap *m)
+nvx_slabmap_generation(const struct nvx_slabmap *m)
 {
 	return m->generation;
 }
 
 static int
-write_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_slabmap *m, uint64_t gen)
+write_copy(struct nvx_blkdev *dev, uint64_t start, const struct nvx_slabmap *m, uint64_t gen)
 {
-	size_t len = (size_t)(1 + m->bitmap_blocks) * SDS_BLOCK_SIZE;
+	size_t len = (size_t)(1 + m->bitmap_blocks) * NVX_BLOCK_SIZE;
 	uint8_t *buf = calloc(1, len);
 	smap_hdr_t *h = (smap_hdr_t *)buf;
 	int rc;
@@ -153,13 +153,13 @@ write_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_slabmap *m, 
 	if (!buf) {
 		return -ENOMEM;
 	}
-	memcpy(buf + SDS_BLOCK_SIZE, m->bits, (size_t)m->bitmap_blocks * SDS_BLOCK_SIZE);
-	h->magic = SDS_SMAP_MAGIC;
+	memcpy(buf + NVX_BLOCK_SIZE, m->bits, (size_t)m->bitmap_blocks * NVX_BLOCK_SIZE);
+	h->magic = NVX_SMAP_MAGIC;
 	h->generation = gen;
 	h->nslabs = m->nslabs;
 	h->bitmap_blocks = m->bitmap_blocks;
 	h->used = m->used;
-	h->bitmap_crc = crc(buf + SDS_BLOCK_SIZE, (size_t)m->bitmap_blocks * SDS_BLOCK_SIZE);
+	h->bitmap_crc = crc(buf + NVX_BLOCK_SIZE, (size_t)m->bitmap_blocks * NVX_BLOCK_SIZE);
 	h->hdr_crc = crc(h, sizeof(*h));
 	/* Header and bitmap in one write; CRCs catch a torn or partial copy. */
 	rc = dev->write(dev->ctx, start, 1 + m->bitmap_blocks, buf);
@@ -169,7 +169,7 @@ write_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_slabmap *m, 
 }
 
 int
-sds_slabmap_save(struct sds_slabmap *m, struct sds_blkdev *dev, const struct sds_layout *l)
+nvx_slabmap_save(struct nvx_slabmap *m, struct nvx_blkdev *dev, const struct nvx_layout *l)
 {
 	int to_b = !m->current_b;
 	int rc;
@@ -186,9 +186,9 @@ sds_slabmap_save(struct sds_slabmap *m, struct sds_blkdev *dev, const struct sds
 }
 
 int
-sds_slabmap_init_on_disk(struct sds_blkdev *dev, const struct sds_layout *l)
+nvx_slabmap_init_on_disk(struct nvx_blkdev *dev, const struct nvx_layout *l)
 {
-	struct sds_slabmap *m = sds_slabmap_create(l->nslabs);
+	struct nvx_slabmap *m = nvx_slabmap_create(l->nslabs);
 	int rc;
 
 	if (!m) {
@@ -197,13 +197,13 @@ sds_slabmap_init_on_disk(struct sds_blkdev *dev, const struct sds_layout *l)
 	/* Both copies valid and empty: A at generation 1, B at generation 0. */
 	rc = write_copy(dev, l->smap_b_start, m, 0);
 	rc = rc ? rc : write_copy(dev, l->smap_a_start, m, 1);
-	sds_slabmap_destroy(m);
+	nvx_slabmap_destroy(m);
 	return rc;
 }
 
 /* Returns 0 and fills *gen and bits if the copy is valid. */
 static int
-read_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_layout *l, uint8_t *buf, uint64_t *gen)
+read_copy(struct nvx_blkdev *dev, uint64_t start, const struct nvx_layout *l, uint8_t *buf, uint64_t *gen)
 {
 	smap_hdr_t *h = (smap_hdr_t *)buf;
 	uint32_t hc, bb = bitmap_blocks_for(l->nslabs);
@@ -214,8 +214,8 @@ read_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_layout *l, ui
 	}
 	hc = h->hdr_crc;
 	h->hdr_crc = 0;
-	if (h->magic != SDS_SMAP_MAGIC || crc(h, sizeof(*h)) != hc || h->nslabs != l->nslabs ||
-	    h->bitmap_blocks != bb || crc(buf + SDS_BLOCK_SIZE, (size_t)bb * SDS_BLOCK_SIZE) != h->bitmap_crc) {
+	if (h->magic != NVX_SMAP_MAGIC || crc(h, sizeof(*h)) != hc || h->nslabs != l->nslabs ||
+	    h->bitmap_blocks != bb || crc(buf + NVX_BLOCK_SIZE, (size_t)bb * NVX_BLOCK_SIZE) != h->bitmap_crc) {
 		return -EUCLEAN;
 	}
 	*gen = h->generation;
@@ -223,13 +223,13 @@ read_copy(struct sds_blkdev *dev, uint64_t start, const struct sds_layout *l, ui
 }
 
 int
-sds_slabmap_load(struct sds_blkdev *dev, const struct sds_layout *l, struct sds_slabmap **out)
+nvx_slabmap_load(struct nvx_blkdev *dev, const struct nvx_layout *l, struct nvx_slabmap **out)
 {
 	uint32_t bb = bitmap_blocks_for(l->nslabs);
-	size_t len = (size_t)(1 + bb) * SDS_BLOCK_SIZE;
+	size_t len = (size_t)(1 + bb) * NVX_BLOCK_SIZE;
 	uint8_t *a = malloc(len), *b = malloc(len), *win;
 	uint64_t ga = 0, gb = 0;
-	struct sds_slabmap *m = NULL;
+	struct nvx_slabmap *m = NULL;
 	int ra, rb, rc = 0;
 
 	if (!a || !b) {
@@ -243,12 +243,12 @@ sds_slabmap_load(struct sds_blkdev *dev, const struct sds_layout *l, struct sds_
 		goto out;
 	}
 	win = (ra == 0 && (rb != 0 || ga >= gb)) ? a : b;
-	m = sds_slabmap_create(l->nslabs);
+	m = nvx_slabmap_create(l->nslabs);
 	if (!m) {
 		rc = -ENOMEM;
 		goto out;
 	}
-	memcpy(m->bits, win + SDS_BLOCK_SIZE, (size_t)bb * SDS_BLOCK_SIZE);
+	memcpy(m->bits, win + NVX_BLOCK_SIZE, (size_t)bb * NVX_BLOCK_SIZE);
 	m->generation = (win == a) ? ga : gb;
 	m->current_b = win == b;
 	for (uint32_t w = 0; w < (l->nslabs + 63) / 64; w++) {
@@ -257,7 +257,7 @@ sds_slabmap_load(struct sds_blkdev *dev, const struct sds_layout *l, struct sds_
 	*out = m;
 	m = NULL;
 out:
-	sds_slabmap_destroy(m);
+	nvx_slabmap_destroy(m);
 	free(a);
 	free(b);
 	return rc;

@@ -16,7 +16,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk dataplane controlplane smoke test e2e bench clean distclean FORCE
+.PHONY: all fio spdk dataplane controlplane smoke test e2e e2e-repl bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -49,15 +49,19 @@ dataplane: $(BUILD_DIR)/build.ninja
 	$(ENV) ninja -C $(BUILD_DIR)
 
 smoke: dataplane
-	$(BUILD_DIR)/sds_smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
+	$(BUILD_DIR)/nuvex-smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
 
 test: dataplane controlplane
 	$(ENV) meson test -C $(BUILD_DIR) --print-errorlogs
-	cd controlplane && SDS_ETCD_BIN=$(ROOT)/.tools/bin/etcd go test -count=1 ./...
+	cd controlplane && NVX_ETCD_BIN=$(ROOT)/.tools/bin/etcd go test -count=1 ./...
 
 # End to end: thin volume over NVMe/TCP, ext4 image, kill -9, journal replay, verify.
 e2e: dataplane controlplane spdk
 	scripts/test-nvmf-volume.sh
+
+# Replication: three data planes, one replicated volume; kill -9, SIGSTOP, Nexus restart, bdevperf.
+e2e-repl: dataplane spdk
+	scripts/test-repl.sh
 
 bench: spdk
 	scripts/bench.sh

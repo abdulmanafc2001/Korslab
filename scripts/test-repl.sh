@@ -19,8 +19,8 @@
 #   8. bdevperf 4 KB QD32 random write and read: rvol1 (3 copies) and a plain volume
 #   9. delete rvol1; its local shard can be deleted again
 #
-# No root or kernel NVMe/TCP driver needed. SDS_CORES="a b c host" picks the cores
-# (default "1 2 3 4"); SDS_HUGE=1 uses hugepages.
+# No root or kernel NVMe/TCP driver needed. NVX_CORES="a b c host" picks the cores
+# (default "1 2 3 4"); NVX_HUGE=1 uses hugepages.
 #   scripts/test-repl.sh [workdir]        default workdir: build/repl-test
 set -euo pipefail
 
@@ -28,12 +28,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPDK="$ROOT/third_party/spdk"
 BUILD="$ROOT/build"
 WORK="${1:-$BUILD/repl-test}"
-read -r CA CB CC CH <<<"${SDS_CORES:-1 2 3 4}"
-if [[ "${SDS_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
+read -r CA CB CC CH <<<"${NVX_CORES:-1 2 3 4}"
+if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-NQN=nqn.2026-12.io.sds
+NQN=nqn.2026-12.io.nuvex
 VOL_MB=1024
-META_MB=4356                      # SDS_NEXUS_META_BLOCKS * 4 KiB
+META_MB=4356                      # NVX_NEXUS_META_BLOCKS * 4 KiB
 SHARD_MB=$((VOL_MB + META_MB))
 declare -A PORT=([a]=4420 [b]=4421 [c]=4422) CORE=([a]=$CA [b]=$CB [c]=$CC) PID=()
 STARTED=()
@@ -55,7 +55,7 @@ rpc() { local n=$1; shift; "$ROOT/scripts/rpc_call.py" -s "$WORK/$n.sock" "$@"; 
 start_node() {  # start_node a|b|c [create]
   local n=$1
   rm -f -- "$WORK/$n.sock"
-  "$BUILD/sds_dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
+  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
     >>"$WORK/$n.log" 2>&1 &
   PID[$n]=$!; STARTED+=("$!")
   for _ in $(seq 100); do
@@ -63,14 +63,14 @@ start_node() {  # start_node a|b|c [create]
     kill -0 "${PID[$n]}" 2>/dev/null || { tail -20 "$WORK/$n.log"; fail "node $n died"; }
     sleep 0.1
   done
-  rpc "$n" sds_pool_open "{\"path\":\"$WORK/$n.img\"}" >/dev/null
-  [[ "${2:-}" == create ]] && rpc "$n" sds_vol_create "{\"name\":\"shard\",\"size_mb\":$SHARD_MB}" >/dev/null
+  rpc "$n" nvx_pool_open "{\"path\":\"$WORK/$n.img\"}" >/dev/null
+  [[ "${2:-}" == create ]] && rpc "$n" nvx_vol_create "{\"name\":\"shard\",\"size_mb\":$SHARD_MB}" >/dev/null
   rpc "$n" nvmf_create_transport '{"trtype":"TCP"}' >/dev/null
   [[ $n == a ]] || export_bdev "$n" "shard-$n" shard
 }
 
 export_bdev() {  # export_bdev node nqn-suffix bdev
-  rpc "$1" nvmf_create_subsystem "{\"nqn\":\"$NQN:$2\",\"allow_any_host\":true,\"serial_number\":\"SDS$RANDOM\",\"model_number\":\"SDS\"}" >/dev/null
+  rpc "$1" nvmf_create_subsystem "{\"nqn\":\"$NQN:$2\",\"allow_any_host\":true,\"serial_number\":\"NVX$RANDOM\",\"model_number\":\"Nuvex\"}" >/dev/null
   rpc "$1" nvmf_subsystem_add_ns "{\"nqn\":\"$NQN:$2\",\"namespace\":{\"bdev_name\":\"$3\"}}" >/dev/null
   rpc "$1" nvmf_subsystem_add_listener "{\"nqn\":\"$NQN:$2\",\"listen_address\":{\"trtype\":\"tcp\",\"adrfam\":\"ipv4\",\"traddr\":\"127.0.0.1\",\"trsvcid\":\"${PORT[$1]}\"}}" >/dev/null
 }
@@ -120,7 +120,7 @@ expect_shard() {  # expect_shard node mb: the shard's client range [0, mb) equal
   echo "  shard $1 [0, $2 MiB) holds the same data"
 }
 
-info() { rpc a sds_rvol_info '{"name":"rvol1"}'; }
+info() { rpc a nvx_rvol_info '{"name":"rvol1"}'; }
 
 summary() {
   info | python3 -c "$(cat <<'PY'
@@ -161,7 +161,7 @@ wait_in_sync() {  # wait_in_sync seconds
 create_rvol() {  # create_rvol [in_sync-json]
   local extra=""
   [[ -n "${1:-}" ]] && extra=",\"in_sync\":$1"
-  rpc a sds_rvol_create "{\"name\":\"rvol1\",\"size_mb\":$VOL_MB,\"io_timeout_ms\":2000,\"members\":[
+  rpc a nvx_rvol_create "{\"name\":\"rvol1\",\"size_mb\":$VOL_MB,\"io_timeout_ms\":2000,\"members\":[
     {\"id\":1,\"shard\":\"shard\"},{\"id\":2,\"trid\":\"$(trid b)\"},{\"id\":3,\"trid\":\"$(trid c)\"}]$extra}"
 }
 
@@ -175,8 +175,8 @@ for n in a b c; do initiator "init-$n.json" "${PORT[$n]}" "shard-$n"; done
 
 step "1. three nodes, one pool and one ${SHARD_MB} MiB thin shard each"
 for n in a b c; do
-  "$BUILD/sds_disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
-  "$BUILD/sds_disk" pool-create "$n.img" >/dev/null
+  "$BUILD/nuvex-disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
+  "$BUILD/nuvex-disk" pool-create "$n.img" >/dev/null
   start_node "$n" create
 done
 echo "  nodes up: A port ${PORT[a]}, B port ${PORT[b]}, C port ${PORT[c]}"
@@ -255,7 +255,7 @@ done
 echo "  every shard equals rvol1 after recovery; flushed data intact"
 
 step "8. bdevperf 4 KB QD 32 (5 s): rvol1 with 3 copies, then a plain local volume"
-rpc a sds_vol_create '{"name":"plain","size_mb":1024}' >/dev/null
+rpc a nvx_vol_create '{"name":"plain","size_mb":1024}' >/dev/null
 export_bdev a plain plain
 initiator init-plain.json "${PORT[a]}" plain
 for target in rvol plain; do
@@ -278,12 +278,12 @@ summary
 step "9. delete rvol1; its local shard is free again"
 rpc a nvmf_delete_subsystem "{\"nqn\":\"$NQN:rvol1\"}" >/dev/null
 rpc a nvmf_delete_subsystem "{\"nqn\":\"$NQN:shard-a\"}" >/dev/null
-if rpc a sds_vol_delete '{"name":"shard"}' >/dev/null 2>&1; then fail "a shard in use was deleted"; fi
-rpc a sds_rvol_delete '{"name":"rvol1"}' >/dev/null
-rpc a sds_vol_delete '{"name":"shard"}' >/dev/null
+if rpc a nvx_vol_delete '{"name":"shard"}' >/dev/null 2>&1; then fail "a shard in use was deleted"; fi
+rpc a nvx_rvol_delete '{"name":"rvol1"}' >/dev/null
+rpc a nvx_vol_delete '{"name":"shard"}' >/dev/null
 echo "  rvol1 deleted, shard released"
 
 for n in a b c; do kill -INT "${PID[$n]}"; wait "${PID[$n]}" 2>/dev/null || true; PID[$n]=""; done
-grep -h "sds_rvol" a.log | sed 's/^.*sds_rvol/sds_rvol/' | sort | uniq -c | sort -rn | head -12 || true
+grep -h "nvx_rvol" a.log | sed 's/^.*nvx_rvol/nvx_rvol/' | sort | uniq -c | sort -rn | head -12 || true
 echo
 echo "REPLICATION TEST PASSED"

@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"sds/controlplane/internal/schema"
+	"nuvex/controlplane/internal/schema"
 )
 
 // startEtcd runs a throwaway single-member etcd. Skips if no etcd binary is found
-// (set SDS_ETCD_BIN, or put etcd on PATH; scripts/setup-dev.sh installs one).
+// (set NVX_ETCD_BIN, or put etcd on PATH; scripts/setup-dev.sh installs one).
 func startEtcd(t *testing.T) string {
 	t.Helper()
-	bin := os.Getenv("SDS_ETCD_BIN")
+	bin := os.Getenv("NVX_ETCD_BIN")
 	if bin == "" {
 		if p, err := exec.LookPath("etcd"); err == nil {
 			bin = p

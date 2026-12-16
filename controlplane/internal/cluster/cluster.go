@@ -10,7 +10,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"sds/controlplane/internal/schema"
+	"nuvex/controlplane/internal/schema"
 )
 
 // Client wraps an etcd client.

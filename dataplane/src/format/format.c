@@ -1,5 +1,5 @@
-#include "sds/format.h"
-#include "sds/slabmap.h"
+#include "nuvex/format.h"
+#include "nuvex/slabmap.h"
 
 #include "spdk/crc32.h"
 
@@ -17,16 +17,16 @@ div_up(uint64_t a, uint64_t b)
 }
 
 uint64_t
-sds_default_meta_blocks(uint64_t disk_blocks)
+nvx_default_meta_blocks(uint64_t disk_blocks)
 {
-	uint64_t one_gib = (1ull << 30) / SDS_BLOCK_SIZE;
+	uint64_t one_gib = (1ull << 30) / NVX_BLOCK_SIZE;
 	uint64_t pct = disk_blocks / 100;
 
 	return pct > one_gib ? pct : one_gib;
 }
 
 int
-sds_layout_compute(uint64_t disk_blocks, const struct sds_format_opts *o, struct sds_layout *l)
+nvx_layout_compute(uint64_t disk_blocks, const struct nvx_format_opts *o, struct nvx_layout *l)
 {
 	uint64_t off = 1, max_slabs, end;
 
@@ -35,14 +35,14 @@ sds_layout_compute(uint64_t disk_blocks, const struct sds_format_opts *o, struct
 		return -ENOSPC;
 	}
 	l->disk_blocks = disk_blocks;
-	max_slabs = disk_blocks / SDS_SLAB_BLOCKS;
+	max_slabs = disk_blocks / NVX_SLAB_BLOCKS;
 
 	/* BIR: 4 bytes per block, bounded by the whole disk (about 0.1% of capacity). */
 	l->bir_start = off;
-	l->bir_blocks = div_up(disk_blocks * 4, SDS_BLOCK_SIZE);
+	l->bir_blocks = div_up(disk_blocks * 4, NVX_BLOCK_SIZE);
 	off += l->bir_blocks;
 
-	l->smap_blocks = 1 + div_up(max_slabs ? max_slabs : 1, SDS_BITS_PER_BLOCK);
+	l->smap_blocks = 1 + div_up(max_slabs ? max_slabs : 1, NVX_BITS_PER_BLOCK);
 	l->smap_a_start = off;
 	off += l->smap_blocks;
 	l->smap_b_start = off;
@@ -51,36 +51,36 @@ sds_layout_compute(uint64_t disk_blocks, const struct sds_format_opts *o, struct
 	if (o->tier0) {
 		l->reactors = o->reactors ? o->reactors : 1;
 		l->journal_start = off;
-		l->journal_blocks = (uint64_t)l->reactors * (o->ring_blocks ? o->ring_blocks : SDS_JOURNAL_RING_BLKS);
+		l->journal_blocks = (uint64_t)l->reactors * (o->ring_blocks ? o->ring_blocks : NVX_JOURNAL_RING_BLKS);
 		off += l->journal_blocks;
 		l->meta_start = off;
-		l->meta_blocks = o->meta_blocks ? o->meta_blocks : sds_default_meta_blocks(disk_blocks);
+		l->meta_blocks = o->meta_blocks ? o->meta_blocks : nvx_default_meta_blocks(disk_blocks);
 		off += l->meta_blocks;
 	}
 
-	l->data_start = div_up(off, SDS_SLAB_BLOCKS) * SDS_SLAB_BLOCKS;
+	l->data_start = div_up(off, NVX_SLAB_BLOCKS) * NVX_SLAB_BLOCKS;
 	end = disk_blocks - 1; /* backup superblock */
-	if (end <= l->data_start || (end - l->data_start) / SDS_SLAB_BLOCKS == 0) {
+	if (end <= l->data_start || (end - l->data_start) / NVX_SLAB_BLOCKS == 0) {
 		return -ENOSPC;
 	}
-	l->nslabs = (uint32_t)((end - l->data_start) / SDS_SLAB_BLOCKS);
+	l->nslabs = (uint32_t)((end - l->data_start) / NVX_SLAB_BLOCKS);
 	return 0;
 }
 
 void
-sds_sb_seal(sds_superblock_t *sb)
+nvx_sb_seal(nvx_superblock_t *sb)
 {
 	sb->crc32c = 0;
 	sb->crc32c = spdk_crc32c_update(sb, sizeof(*sb), ~0u) ^ ~0u;
 }
 
 int
-sds_sb_check(const sds_superblock_t *sb)
+nvx_sb_check(const nvx_superblock_t *sb)
 {
-	sds_superblock_t tmp;
+	nvx_superblock_t tmp;
 	uint64_t end;
 
-	if (sb->magic != SDS_SB_MAGIC) {
+	if (sb->magic != NVX_SB_MAGIC) {
 		return -EUCLEAN;
 	}
 	memcpy(&tmp, sb, sizeof(tmp));
@@ -88,13 +88,13 @@ sds_sb_check(const sds_superblock_t *sb)
 	if ((spdk_crc32c_update(&tmp, sizeof(tmp), ~0u) ^ ~0u) != sb->crc32c) {
 		return -EUCLEAN;
 	}
-	if (sb->format_major != SDS_FORMAT_MAJOR) {
+	if (sb->format_major != NVX_FORMAT_MAJOR) {
 		return -EPROTONOSUPPORT;
 	}
 	/* Geometry sanity: regions in order and inside the disk. */
-	end = sb->data_start + (uint64_t)sb->nslabs * SDS_SLAB_BLOCKS;
-	if (sb->block_size != SDS_BLOCK_SIZE || sb->slab_blocks != SDS_SLAB_BLOCKS || sb->nslabs == 0 ||
-	    sb->data_start % SDS_SLAB_BLOCKS || end > sb->disk_blocks - 1 || sb->bir_start != 1 ||
+	end = sb->data_start + (uint64_t)sb->nslabs * NVX_SLAB_BLOCKS;
+	if (sb->block_size != NVX_BLOCK_SIZE || sb->slab_blocks != NVX_SLAB_BLOCKS || sb->nslabs == 0 ||
+	    sb->data_start % NVX_SLAB_BLOCKS || end > sb->disk_blocks - 1 || sb->bir_start != 1 ||
 	    sb->smap_b_start != sb->smap_a_start + sb->smap_blocks ||
 	    sb->smap_a_start < sb->bir_start + sb->bir_blocks || sb->smap_b_start + sb->smap_blocks > sb->data_start) {
 		return -EUCLEAN;
@@ -103,7 +103,7 @@ sds_sb_check(const sds_superblock_t *sb)
 }
 
 void
-sds_sb_to_layout(const sds_superblock_t *sb, struct sds_layout *l)
+nvx_sb_to_layout(const nvx_superblock_t *sb, struct nvx_layout *l)
 {
 	memset(l, 0, sizeof(*l));
 	l->disk_blocks = sb->disk_blocks;
@@ -122,7 +122,7 @@ sds_sb_to_layout(const sds_superblock_t *sb, struct sds_layout *l)
 }
 
 static int
-write_sb(struct sds_blkdev *dev, uint64_t lba, const sds_superblock_t *sb)
+write_sb(struct nvx_blkdev *dev, uint64_t lba, const nvx_superblock_t *sb)
 {
 	int rc = dev->write(dev->ctx, lba, 1, sb);
 
@@ -130,21 +130,21 @@ write_sb(struct sds_blkdev *dev, uint64_t lba, const sds_superblock_t *sb)
 }
 
 int
-sds_sb_update(struct sds_blkdev *dev, sds_superblock_t *sb)
+nvx_sb_update(struct nvx_blkdev *dev, nvx_superblock_t *sb)
 {
 	int rc;
 
 	sb->generation++;
-	sds_sb_seal(sb);
+	nvx_sb_seal(sb);
 	rc = write_sb(dev, 0, sb);
 	return rc ? rc : write_sb(dev, sb->disk_blocks - 1, sb);
 }
 
 static int
-zero_range(struct sds_blkdev *dev, uint64_t lba, uint64_t n)
+zero_range(struct nvx_blkdev *dev, uint64_t lba, uint64_t n)
 {
 	const uint32_t chunk = 256; /* 1 MB */
-	void *z = calloc(chunk, SDS_BLOCK_SIZE);
+	void *z = calloc(chunk, NVX_BLOCK_SIZE);
 	int rc = 0;
 
 	if (!z) {
@@ -162,12 +162,12 @@ zero_range(struct sds_blkdev *dev, uint64_t lba, uint64_t n)
 }
 
 int
-sds_format(struct sds_blkdev *dev, const struct sds_format_opts *o, sds_superblock_t *out)
+nvx_format(struct nvx_blkdev *dev, const struct nvx_format_opts *o, nvx_superblock_t *out)
 {
 	static const uint8_t zero_uuid[16];
-	struct sds_layout l;
-	sds_superblock_t *sb;
-	int rc = sds_layout_compute(dev->num_blocks, o, &l);
+	struct nvx_layout l;
+	nvx_superblock_t *sb;
+	int rc = nvx_layout_compute(dev->num_blocks, o, &l);
 
 	if (rc) {
 		return rc;
@@ -189,16 +189,16 @@ sds_format(struct sds_blkdev *dev, const struct sds_format_opts *o, sds_superblo
 		rc = zero_range(dev, l.bir_start, l.bir_blocks);
 	}
 	if (!rc) {
-		rc = sds_slabmap_init_on_disk(dev, &l);
+		rc = nvx_slabmap_init_on_disk(dev, &l);
 	}
 	if (rc) {
 		goto out;
 	}
 
-	sb->magic = SDS_SB_MAGIC;
-	sb->format_major = SDS_FORMAT_MAJOR;
-	sb->format_minor = SDS_FORMAT_MINOR;
-	sb->block_size = SDS_BLOCK_SIZE;
+	sb->magic = NVX_SB_MAGIC;
+	sb->format_major = NVX_FORMAT_MAJOR;
+	sb->format_minor = NVX_FORMAT_MINOR;
+	sb->block_size = NVX_BLOCK_SIZE;
 	if (memcmp(o->pool_uuid, zero_uuid, 16) == 0) {
 		if (getrandom(sb->pool_uuid, 16, 0) != 16) {
 			rc = -EIO;
@@ -217,9 +217,9 @@ sds_format(struct sds_blkdev *dev, const struct sds_format_opts *o, sds_superblo
 	sb->disk_uuid[8] = (sb->disk_uuid[8] & 0x3f) | 0x80;
 	sb->disk_id = o->disk_id;
 	sb->media_tier = o->media_tier;
-	sb->flags = o->tier0 ? SDS_SB_TIER0 : 0;
-	sb->slab_blocks = SDS_SLAB_BLOCKS;
-	sb->generation = 0; /* sds_sb_update makes it 1 */
+	sb->flags = o->tier0 ? NVX_SB_TIER0 : 0;
+	sb->slab_blocks = NVX_SLAB_BLOCKS;
+	sb->generation = 0; /* nvx_sb_update makes it 1 */
 	sb->created_unix = (uint64_t)time(NULL);
 	sb->disk_blocks = l.disk_blocks;
 	sb->bir_start = l.bir_start;
@@ -238,7 +238,7 @@ sds_format(struct sds_blkdev *dev, const struct sds_format_opts *o, sds_superblo
 		strncpy(sb->label, o->label, sizeof(sb->label) - 1);
 	}
 	/* Superblocks last: the disk only counts as formatted once they are durable. */
-	rc = sds_sb_update(dev, sb);
+	rc = nvx_sb_update(dev, sb);
 	if (!rc && out) {
 		memcpy(out, sb, sizeof(*sb));
 	}
@@ -248,10 +248,10 @@ out:
 }
 
 int
-sds_mount(struct sds_blkdev *dev, sds_superblock_t *sb, struct sds_mount_info *info)
+nvx_mount(struct nvx_blkdev *dev, nvx_superblock_t *sb, struct nvx_mount_info *info)
 {
-	sds_superblock_t *p = malloc(2 * sizeof(*p)), *b, *win;
-	struct sds_mount_info mi = {0};
+	nvx_superblock_t *p = malloc(2 * sizeof(*p)), *b, *win;
+	struct nvx_mount_info mi = {0};
 	int rp, rb, rc = 0;
 
 	if (!p) {
@@ -259,10 +259,10 @@ sds_mount(struct sds_blkdev *dev, sds_superblock_t *sb, struct sds_mount_info *i
 	}
 	b = p + 1;
 	rp = dev->read(dev->ctx, 0, 1, p);
-	rp = rp ? rp : sds_sb_check(p);
+	rp = rp ? rp : nvx_sb_check(p);
 	/* The backup is at the recorded end of the disk; fall back to the device end. */
 	rb = dev->read(dev->ctx, (rp == 0 ? p->disk_blocks : dev->num_blocks) - 1, 1, b);
-	rb = rb ? rb : sds_sb_check(b);
+	rb = rb ? rb : nvx_sb_check(b);
 	mi.primary_valid = rp == 0;
 	mi.backup_valid = rb == 0;
 

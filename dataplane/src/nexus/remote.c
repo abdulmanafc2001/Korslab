@@ -1,7 +1,7 @@
 /*
- * Remote Nexus member over the SPDK NVMe/TCP initiator (see sds/nexus_remote.h).
+ * Remote Nexus member over the SPDK NVMe/TCP initiator (see nuvex/nexus_remote.h).
  */
-#include "sds/nexus_remote.h"
+#include "nuvex/nexus_remote.h"
 
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -18,10 +18,10 @@
 #define NSLOT            1024u  /* commands in flight per remote (a write batch) */
 #define DEFAULT_TIMEOUT  5000u
 #define ADMIN_POLL_MS    100u
-#define CREATE_WAIT_MS   5000u  /* sds_remote_create waits this long for the first connect */
+#define CREATE_WAIT_MS   5000u  /* nvx_remote_create waits this long for the first connect */
 
 struct slot {
-	struct sds_remote *r;
+	struct nvx_remote *r;
 	uint32_t gen;
 	bool used;
 	bool done;
@@ -30,7 +30,7 @@ struct slot {
 	uint64_t deadline_ms;
 };
 
-struct sds_remote {
+struct nvx_remote {
 	char *trid_str;
 	struct spdk_nvme_transport_id trid;
 	uint32_t nsid;
@@ -47,15 +47,15 @@ struct sds_remote {
 	struct spdk_nvme_ctrlr *attached;
 	struct slot slot[NSLOT];
 	uint32_t next;
-	struct sds_remote_stats st;
-	TAILQ_ENTRY(sds_remote) link;
+	struct nvx_remote_stats st;
+	TAILQ_ENTRY(nvx_remote) link;
 };
 
 /* Every remote of the owner thread (one Nexus thread per process). */
-TAILQ_HEAD(remote_list, sds_remote);
+TAILQ_HEAD(remote_list, nvx_remote);
 static __thread struct remote_list g_remotes;
 static __thread bool g_remotes_init;
-/* Controllers being detached in the background, polled by sds_remote_poll_all(). */
+/* Controllers being detached in the background, polled by nvx_remote_poll_all(). */
 static __thread struct spdk_nvme_detach_ctx *g_detach;
 
 static struct remote_list *
@@ -79,12 +79,12 @@ now_ms(void)
 
 /* ---------------------------------------------------------------- connection */
 static void
-fail_conn(struct sds_remote *r, const char *why)
+fail_conn(struct nvx_remote *r, const char *why)
 {
 	if (!r->qp) {
 		return;
 	}
-	SPDK_ERRLOG("sds remote %s: connection failed (%s)\n", r->trid_str, why);
+	SPDK_ERRLOG("nuvex remote %s: connection failed (%s)\n", r->trid_str, why);
 	/* Aborts every outstanding command; the transport touches no buffer afterwards. */
 	spdk_nvme_ctrlr_free_io_qpair(r->qp);
 	r->qp = NULL;
@@ -110,12 +110,12 @@ release_ctrlr(struct spdk_nvme_ctrlr *c)
 {
 	spdk_nvme_ctrlr_fail(c);
 	if (spdk_nvme_detach_async(c, &g_detach) != 0) {
-		SPDK_ERRLOG("sds remote: detach failed\n");
+		SPDK_ERRLOG("nuvex remote: detach failed\n");
 	}
 }
 
 static void
-drop_ctrlr(struct sds_remote *r)
+drop_ctrlr(struct nvx_remote *r)
 {
 	fail_conn(r, "closing");
 	if (r->ctrlr) {
@@ -128,7 +128,7 @@ static void
 attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid, struct spdk_nvme_ctrlr *ctrlr,
 	  const struct spdk_nvme_ctrlr_opts *opts)
 {
-	struct sds_remote *r = SPDK_CONTAINEROF(cb_ctx, struct sds_remote, copts);
+	struct nvx_remote *r = SPDK_CONTAINEROF(cb_ctx, struct nvx_remote, copts);
 
 	(void)trid;
 	(void)opts;
@@ -137,15 +137,15 @@ attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid, struct spdk_n
 
 /* The controller is attached: check the namespace and open the I/O queue pair. */
 static int
-connect_finish(struct sds_remote *r)
+connect_finish(struct nvx_remote *r)
 {
 	struct spdk_nvme_ns *ns;
 
 	r->ctrlr = r->attached;
 	r->attached = NULL;
 	ns = spdk_nvme_ctrlr_get_ns(r->ctrlr, r->nsid);
-	if (!ns || !spdk_nvme_ns_is_active(ns) || spdk_nvme_ns_get_sector_size(ns) != SDS_BLOCK_SIZE) {
-		SPDK_ERRLOG("sds remote %s: namespace %u missing or not 4 KiB blocks\n", r->trid_str, r->nsid);
+	if (!ns || !spdk_nvme_ns_is_active(ns) || spdk_nvme_ns_get_sector_size(ns) != NVX_BLOCK_SIZE) {
+		SPDK_ERRLOG("nuvex remote %s: namespace %u missing or not 4 KiB blocks\n", r->trid_str, r->nsid);
 		drop_ctrlr(r);
 		r->st.connect_failures++;
 		return -ENODEV;
@@ -167,13 +167,13 @@ connect_finish(struct sds_remote *r)
 	r->blocks = spdk_nvme_ns_get_num_sectors(ns);
 	r->last_admin_ms = now_ms();
 	r->st.connects++;
-	SPDK_NOTICELOG("sds remote %s: connected\n", r->trid_str);
+	SPDK_NOTICELOG("nuvex remote %s: connected\n", r->trid_str);
 	return 0;
 }
 
 /* Advance a connect in progress: 0 connected, -EINPROGRESS still going, or the failure. */
 static int
-connect_poll(struct sds_remote *r)
+connect_poll(struct nvx_remote *r)
 {
 	if (spdk_nvme_probe_poll_async(r->probe) == -EAGAIN) {
 		return -EINPROGRESS;
@@ -187,7 +187,7 @@ connect_poll(struct sds_remote *r)
 }
 
 int
-sds_remote_connect(struct sds_remote *r)
+nvx_remote_connect(struct nvx_remote *r)
 {
 	if (!r) {
 		return -EINVAL;
@@ -214,34 +214,34 @@ sds_remote_connect(struct sds_remote *r)
 
 /* Connect and wait for the outcome, up to ms; other remotes keep being polled. */
 static int
-connect_wait(struct sds_remote *r, uint32_t ms)
+connect_wait(struct nvx_remote *r, uint32_t ms)
 {
 	uint64_t end = now_ms() + ms;
-	int rc = sds_remote_connect(r);
+	int rc = nvx_remote_connect(r);
 
 	while (rc == -EINPROGRESS && now_ms() < end) {
-		sds_remote_poll_all();
+		nvx_remote_poll_all();
 		rc = r->qp ? 0 : r->probe ? -EINPROGRESS : -ECONNREFUSED;
 	}
 	return rc == -EINPROGRESS ? -ETIMEDOUT : rc;
 }
 
 bool
-sds_remote_connected(const struct sds_remote *r)
+nvx_remote_connected(const struct nvx_remote *r)
 {
 	return r && r->qp;
 }
 
 uint64_t
-sds_remote_blocks(const struct sds_remote *r)
+nvx_remote_blocks(const struct nvx_remote *r)
 {
 	return r && r->qp ? r->blocks : 0;
 }
 
 int
-sds_remote_create(struct sds_remote **out, const struct sds_remote_opts *opts)
+nvx_remote_create(struct nvx_remote **out, const struct nvx_remote_opts *opts)
 {
-	struct sds_remote *r;
+	struct nvx_remote *r;
 
 	if (!out || !opts || !opts->trid) {
 		return -EINVAL;
@@ -266,7 +266,7 @@ sds_remote_create(struct sds_remote **out, const struct sds_remote_opts *opts)
 }
 
 void
-sds_remote_destroy(struct sds_remote *r)
+nvx_remote_destroy(struct nvx_remote *r)
 {
 	if (!r) {
 		return;
@@ -284,13 +284,13 @@ sds_remote_destroy(struct sds_remote *r)
 }
 
 const char *
-sds_remote_trid(const struct sds_remote *r)
+nvx_remote_trid(const struct nvx_remote *r)
 {
 	return r ? r->trid_str : "";
 }
 
 void
-sds_remote_get_stats(const struct sds_remote *r, struct sds_remote_stats *st)
+nvx_remote_get_stats(const struct nvx_remote *r, struct nvx_remote_stats *st)
 {
 	if (r && st) {
 		*st = r->st;
@@ -299,7 +299,7 @@ sds_remote_get_stats(const struct sds_remote *r, struct sds_remote_stats *st)
 
 /* ---------------------------------------------------------------- polling */
 static void
-poll_one(struct sds_remote *r, uint64_t now)
+poll_one(struct nvx_remote *r, uint64_t now)
 {
 	if (r->probe) {
 		(void)connect_poll(r);
@@ -317,10 +317,10 @@ poll_one(struct sds_remote *r, uint64_t now)
 }
 
 void
-sds_remote_poll_all(void)
+nvx_remote_poll_all(void)
 {
 	uint64_t now = now_ms();
-	struct sds_remote *r;
+	struct nvx_remote *r;
 
 	TAILQ_FOREACH(r, remotes(), link) {
 		poll_one(r, now);
@@ -335,7 +335,7 @@ static void
 cmd_done(void *arg, const struct spdk_nvme_cpl *cpl)
 {
 	struct slot *s = arg;
-	struct sds_remote *r = s->r;
+	struct nvx_remote *r = s->r;
 
 	if (spdk_nvme_cpl_is_error(cpl)) {
 		r->st.errors++;
@@ -355,7 +355,7 @@ cmd_done(void *arg, const struct spdk_nvme_cpl *cpl)
 }
 
 static struct slot *
-slot_get(struct sds_remote *r, uint64_t *tag)
+slot_get(struct nvx_remote *r, uint64_t *tag)
 {
 	for (uint32_t k = 0; k < NSLOT; k++) {
 		uint32_t i = (r->next + k) % NSLOT;
@@ -378,7 +378,7 @@ slot_get(struct sds_remote *r, uint64_t *tag)
 }
 
 static int
-submit_rc(struct sds_remote *r, struct slot *s, int rc)
+submit_rc(struct nvx_remote *r, struct slot *s, int rc)
 {
 	if (rc) {
 		s->used = false;
@@ -393,7 +393,7 @@ submit_rc(struct sds_remote *r, struct slot *s, int rc)
 static int
 r_wait(void *ctx, uint64_t tag)
 {
-	struct sds_remote *r = ctx;
+	struct nvx_remote *r = ctx;
 	uint32_t i = (uint32_t)tag;
 	struct slot *s;
 	int rc;
@@ -406,7 +406,7 @@ r_wait(void *ctx, uint64_t tag)
 		uint64_t now = now_ms();
 
 		/* Every remote: their transfers (R2T, data) only move while we poll them. */
-		sds_remote_poll_all();
+		nvx_remote_poll_all();
 		if (!s->done && now >= s->deadline_ms) {
 			r->st.timeouts++;
 			fail_conn(r, "I/O timeout");
@@ -420,7 +420,7 @@ r_wait(void *ctx, uint64_t tag)
 static int
 r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsigned flags, uint64_t *tag)
 {
-	struct sds_remote *r = ctx;
+	struct nvx_remote *r = ctx;
 	struct slot *s;
 
 	if (!r->qp) {
@@ -432,7 +432,7 @@ r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsign
 	if (!(s = slot_get(r, tag))) {
 		return -EBUSY;
 	}
-	s->then_flush = (flags & SDS_NEXUS_FUA) != 0;
+	s->then_flush = (flags & NVX_NEXUS_FUA) != 0;
 	r->st.writes++;
 	return submit_rc(r, s, spdk_nvme_ns_cmd_write(r->ns, r->qp, (void *)buf, lba, nblocks, cmd_done, s, 0));
 }
@@ -440,7 +440,7 @@ r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsign
 static int
 r_start_flush(void *ctx, uint64_t *tag)
 {
-	struct sds_remote *r = ctx;
+	struct nvx_remote *r = ctx;
 	struct slot *s;
 
 	if (!r->qp) {
@@ -456,7 +456,7 @@ r_start_flush(void *ctx, uint64_t *tag)
 static int
 r_read(void *ctx, uint64_t lba, uint32_t nblocks, void *buf)
 {
-	struct sds_remote *r = ctx;
+	struct nvx_remote *r = ctx;
 	struct slot *s;
 	uint64_t tag;
 	int rc;
@@ -496,7 +496,7 @@ r_flush(void *ctx)
 }
 
 void
-sds_remote_target(struct sds_remote *r, struct sds_nexus_target *t)
+nvx_remote_target(struct nvx_remote *r, struct nvx_nexus_target *t)
 {
 	memset(t, 0, sizeof(*t));
 	t->ctx = r;

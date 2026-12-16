@@ -1,24 +1,24 @@
-#include "sds/bptree.h"
-#include "sds/journal.h" /* sds_crc32c */
+#include "nuvex/bptree.h"
+#include "nuvex/journal.h" /* nvx_crc32c */
 
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* Internal nodes keep child pointers in v[] (cast through uintptr_t). */
-struct sds_bpt_node {
+struct nvx_bpt_node {
 	uint16_t level;
 	uint16_t nkeys;
-	uint32_t keys[SDS_BPT_FANOUT];
-	uint64_t v[SDS_BPT_FANOUT];
+	uint32_t keys[NVX_BPT_FANOUT];
+	uint64_t v[NVX_BPT_FANOUT];
 };
 
-#define CHILD(n, i) ((struct sds_bpt_node *)(uintptr_t)(n)->v[i])
+#define CHILD(n, i) ((struct nvx_bpt_node *)(uintptr_t)(n)->v[i])
 
-static struct sds_bpt_node *
-node_new(struct sds_bptree *t, uint16_t level)
+static struct nvx_bpt_node *
+node_new(struct nvx_bptree *t, uint16_t level)
 {
-	struct sds_bpt_node *n = calloc(1, sizeof(*n));
+	struct nvx_bpt_node *n = calloc(1, sizeof(*n));
 
 	if (n) {
 		n->level = level;
@@ -28,7 +28,7 @@ node_new(struct sds_bptree *t, uint16_t level)
 }
 
 static void
-node_free(struct sds_bptree *t, struct sds_bpt_node *n)
+node_free(struct nvx_bptree *t, struct nvx_bpt_node *n)
 {
 	if (n->level > 0) {
 		for (uint16_t i = 0; i < n->nkeys; i++) {
@@ -40,7 +40,7 @@ node_free(struct sds_bptree *t, struct sds_bpt_node *n)
 }
 
 int
-sds_bpt_init(struct sds_bptree *t)
+nvx_bpt_init(struct nvx_bptree *t)
 {
 	memset(t, 0, sizeof(*t));
 	t->root = node_new(t, 0);
@@ -49,7 +49,7 @@ sds_bpt_init(struct sds_bptree *t)
 }
 
 void
-sds_bpt_destroy(struct sds_bptree *t)
+nvx_bpt_destroy(struct nvx_bptree *t)
 {
 	if (t->root) {
 		node_free(t, t->root);
@@ -59,7 +59,7 @@ sds_bpt_destroy(struct sds_bptree *t)
 
 /* First index with keys[i] >= key. */
 static uint16_t
-lower(const struct sds_bpt_node *n, uint32_t key)
+lower(const struct nvx_bpt_node *n, uint32_t key)
 {
 	uint16_t lo = 0, hi = n->nkeys;
 
@@ -77,7 +77,7 @@ lower(const struct sds_bpt_node *n, uint32_t key)
 
 /* Internal node: last child whose first_key <= key (0 if key is below all). */
 static uint16_t
-child_idx(const struct sds_bpt_node *n, uint32_t key)
+child_idx(const struct nvx_bpt_node *n, uint32_t key)
 {
 	uint16_t i = lower(n, key);
 
@@ -88,9 +88,9 @@ child_idx(const struct sds_bpt_node *n, uint32_t key)
 }
 
 int
-sds_bpt_lookup(const struct sds_bptree *t, uint32_t key, uint64_t *val)
+nvx_bpt_lookup(const struct nvx_bptree *t, uint32_t key, uint64_t *val)
 {
-	const struct sds_bpt_node *n = t->root;
+	const struct nvx_bpt_node *n = t->root;
 
 	while (n && n->level > 0) {
 		if (n->nkeys == 0 || key < n->keys[0]) {
@@ -113,20 +113,20 @@ sds_bpt_lookup(const struct sds_bptree *t, uint32_t key, uint64_t *val)
  * Insert (key, v) at position pos of n, splitting n first if it is full. Returns the
  * new right sibling (or NULL), or sets *err on allocation failure.
  */
-static struct sds_bpt_node *
-insert_at(struct sds_bptree *t, struct sds_bpt_node *n, uint16_t pos, uint32_t key, uint64_t v, int *err)
+static struct nvx_bpt_node *
+insert_at(struct nvx_bptree *t, struct nvx_bpt_node *n, uint16_t pos, uint32_t key, uint64_t v, int *err)
 {
-	struct sds_bpt_node *r = NULL, *dst = n;
+	struct nvx_bpt_node *r = NULL, *dst = n;
 
-	if (n->nkeys == SDS_BPT_FANOUT) {
-		uint16_t mid = SDS_BPT_FANOUT / 2;
+	if (n->nkeys == NVX_BPT_FANOUT) {
+		uint16_t mid = NVX_BPT_FANOUT / 2;
 
 		r = node_new(t, n->level);
 		if (!r) {
 			*err = -ENOMEM;
 			return NULL;
 		}
-		r->nkeys = (uint16_t)(SDS_BPT_FANOUT - mid);
+		r->nkeys = (uint16_t)(NVX_BPT_FANOUT - mid);
 		memcpy(r->keys, n->keys + mid, r->nkeys * sizeof(uint32_t));
 		memcpy(r->v, n->v + mid, r->nkeys * sizeof(uint64_t));
 		n->nkeys = mid;
@@ -143,10 +143,10 @@ insert_at(struct sds_bptree *t, struct sds_bpt_node *n, uint16_t pos, uint32_t k
 	return r;
 }
 
-static struct sds_bpt_node *
-ins(struct sds_bptree *t, struct sds_bpt_node *n, uint32_t key, uint64_t val, int *err)
+static struct nvx_bpt_node *
+ins(struct nvx_bptree *t, struct nvx_bpt_node *n, uint32_t key, uint64_t val, int *err)
 {
-	struct sds_bpt_node *split;
+	struct nvx_bpt_node *split;
 	uint16_t i;
 
 	if (n->level == 0) {
@@ -170,10 +170,10 @@ ins(struct sds_bptree *t, struct sds_bpt_node *n, uint32_t key, uint64_t val, in
 }
 
 int
-sds_bpt_insert(struct sds_bptree *t, uint32_t key, uint64_t val)
+nvx_bpt_insert(struct nvx_bptree *t, uint32_t key, uint64_t val)
 {
 	int err = 0;
-	struct sds_bpt_node *split = ins(t, t->root, key, val, &err), *root;
+	struct nvx_bpt_node *split = ins(t, t->root, key, val, &err), *root;
 
 	if (err) {
 		return err;
@@ -195,7 +195,7 @@ sds_bpt_insert(struct sds_bptree *t, uint32_t key, uint64_t val)
 }
 
 static void
-remove_at(struct sds_bpt_node *n, uint16_t i)
+remove_at(struct nvx_bpt_node *n, uint16_t i)
 {
 	memmove(n->keys + i, n->keys + i + 1, (n->nkeys - i - 1) * sizeof(uint32_t));
 	memmove(n->v + i, n->v + i + 1, (n->nkeys - i - 1) * sizeof(uint64_t));
@@ -203,9 +203,9 @@ remove_at(struct sds_bpt_node *n, uint16_t i)
 }
 
 static int
-rem(struct sds_bptree *t, struct sds_bpt_node *n, uint32_t key, uint64_t *old)
+rem(struct nvx_bptree *t, struct nvx_bpt_node *n, uint32_t key, uint64_t *old)
 {
-	struct sds_bpt_node *c;
+	struct nvx_bpt_node *c;
 	uint16_t i;
 	int rc;
 
@@ -234,14 +234,14 @@ rem(struct sds_bptree *t, struct sds_bpt_node *n, uint32_t key, uint64_t *old)
 }
 
 int
-sds_bpt_remove(struct sds_bptree *t, uint32_t key, uint64_t *old)
+nvx_bpt_remove(struct nvx_bptree *t, uint32_t key, uint64_t *old)
 {
 	uint64_t dummy;
 	int rc = rem(t, t->root, key, old ? old : &dummy);
 
 	/* Collapse a root with a single child; an emptied internal root becomes a leaf. */
 	while (t->root->level > 0 && t->root->nkeys <= 1) {
-		struct sds_bpt_node *r = t->root;
+		struct nvx_bpt_node *r = t->root;
 
 		if (r->nkeys == 1) {
 			t->root = CHILD(r, 0);
@@ -258,7 +258,7 @@ sds_bpt_remove(struct sds_bptree *t, uint32_t key, uint64_t *old)
 }
 
 static int
-walk(const struct sds_bpt_node *n, sds_bpt_visit_fn fn, void *ctx)
+walk(const struct nvx_bpt_node *n, nvx_bpt_visit_fn fn, void *ctx)
 {
 	int rc = 0;
 
@@ -269,13 +269,13 @@ walk(const struct sds_bpt_node *n, sds_bpt_visit_fn fn, void *ctx)
 }
 
 int
-sds_bpt_walk(const struct sds_bptree *t, sds_bpt_visit_fn fn, void *ctx)
+nvx_bpt_walk(const struct nvx_bptree *t, nvx_bpt_visit_fn fn, void *ctx)
 {
 	return walk(t->root, fn, ctx);
 }
 
 uint32_t
-sds_bpt_pages(const struct sds_bptree *t)
+nvx_bpt_pages(const struct nvx_bptree *t)
 {
 	return t->nnodes;
 }
@@ -284,33 +284,33 @@ sds_bpt_pages(const struct sds_bptree *t)
 static uint32_t
 page_crc(uint8_t *page)
 {
-	sds_bpt_page_hdr_t *h = (sds_bpt_page_hdr_t *)page;
+	nvx_bpt_page_hdr_t *h = (nvx_bpt_page_hdr_t *)page;
 	uint32_t saved = h->crc32c, crc;
 
 	h->crc32c = 0;
-	crc = sds_crc32c(page, SDS_BLOCK_SIZE);
+	crc = nvx_crc32c(page, NVX_BLOCK_SIZE);
 	h->crc32c = saved;
 	return crc;
 }
 
 struct save_ctx {
 	uint64_t volume_id, generation, next;
-	sds_bpt_put_fn put;
+	nvx_bpt_put_fn put;
 	void *ctx;
 };
 
 static int
-save_node(struct save_ctx *s, const struct sds_bpt_node *n, uint64_t *my_page)
+save_node(struct save_ctx *s, const struct nvx_bpt_node *n, uint64_t *my_page)
 {
-	uint8_t *page = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
-	sds_bpt_page_hdr_t *h = (sds_bpt_page_hdr_t *)page;
-	sds_bpt_page_ent_t *ent = (sds_bpt_page_ent_t *)(page + sizeof(*h));
+	uint8_t *page = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
+	nvx_bpt_page_hdr_t *h = (nvx_bpt_page_hdr_t *)page;
+	nvx_bpt_page_ent_t *ent = (nvx_bpt_page_ent_t *)(page + sizeof(*h));
 	int rc = 0;
 
 	if (!page) {
 		return -ENOMEM;
 	}
-	memset(page, 0, SDS_BLOCK_SIZE);
+	memset(page, 0, NVX_BLOCK_SIZE);
 	for (uint16_t i = 0; i < n->nkeys; i++) {
 		ent[i].key = n->keys[i];
 		if (n->level) {
@@ -325,7 +325,7 @@ save_node(struct save_ctx *s, const struct sds_bpt_node *n, uint64_t *my_page)
 			ent[i].val = n->v[i];
 		}
 	}
-	h->magic = SDS_BPT_MAGIC;
+	h->magic = NVX_BPT_MAGIC;
 	h->level = n->level;
 	h->nkeys = n->nkeys;
 	h->volume_id = s->volume_id;
@@ -339,8 +339,8 @@ out:
 }
 
 int
-sds_bpt_save(const struct sds_bptree *t, uint64_t volume_id, uint64_t generation, uint64_t first_page,
-	     sds_bpt_put_fn put, void *ctx, uint64_t *root_page)
+nvx_bpt_save(const struct nvx_bptree *t, uint64_t volume_id, uint64_t generation, uint64_t first_page,
+	     nvx_bpt_put_fn put, void *ctx, uint64_t *root_page)
 {
 	struct save_ctx s = { .volume_id = volume_id, .generation = generation, .next = first_page,
 			      .put = put, .ctx = ctx };
@@ -349,21 +349,21 @@ sds_bpt_save(const struct sds_bptree *t, uint64_t volume_id, uint64_t generation
 }
 
 struct load_ctx {
-	struct sds_bptree *t;
+	struct nvx_bptree *t;
 	uint64_t volume_id, first_page, end_page;
 	uint32_t budget;
-	sds_bpt_get_fn get;
+	nvx_bpt_get_fn get;
 	void *ctx;
 };
 
 static int
 load_node(struct load_ctx *l, uint64_t page_no, int expect_level, uint64_t parent_page,
-	  struct sds_bpt_node **out)
+	  struct nvx_bpt_node **out)
 {
 	uint8_t *page;
-	sds_bpt_page_hdr_t *h;
-	sds_bpt_page_ent_t *ent;
-	struct sds_bpt_node *n = NULL;
+	nvx_bpt_page_hdr_t *h;
+	nvx_bpt_page_ent_t *ent;
+	struct nvx_bpt_node *n = NULL;
 	int rc;
 
 	/* Post-order: a child's page number is always below its parent's (no cycles). */
@@ -371,19 +371,19 @@ load_node(struct load_ctx *l, uint64_t page_no, int expect_level, uint64_t paren
 		return -EUCLEAN;
 	}
 	l->budget--;
-	page = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+	page = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 	if (!page) {
 		return -ENOMEM;
 	}
-	h = (sds_bpt_page_hdr_t *)page;
-	ent = (sds_bpt_page_ent_t *)(page + sizeof(*h));
+	h = (nvx_bpt_page_hdr_t *)page;
+	ent = (nvx_bpt_page_ent_t *)(page + sizeof(*h));
 	rc = l->get(l->ctx, page_no, page);
 	if (rc) {
 		goto out;
 	}
 	rc = -EUCLEAN;
-	if (h->magic != SDS_BPT_MAGIC || page_crc(page) != h->crc32c || h->volume_id != l->volume_id ||
-	    h->nkeys > SDS_BPT_FANOUT || (expect_level >= 0 && h->level != expect_level) ||
+	if (h->magic != NVX_BPT_MAGIC || page_crc(page) != h->crc32c || h->volume_id != l->volume_id ||
+	    h->nkeys > NVX_BPT_FANOUT || (expect_level >= 0 && h->level != expect_level) ||
 	    (h->level > 0 && h->nkeys == 0)) {
 		goto out;
 	}
@@ -401,7 +401,7 @@ load_node(struct load_ctx *l, uint64_t page_no, int expect_level, uint64_t paren
 		n->keys[i] = ent[i].key;
 		n->nkeys++;
 		if (h->level) {
-			struct sds_bpt_node *c = NULL;
+			struct nvx_bpt_node *c = NULL;
 
 			n->v[i] = 0;
 			rc = load_node(l, ent[i].val, h->level - 1, page_no, &c);
@@ -427,12 +427,12 @@ out:
 }
 
 int
-sds_bpt_load(struct sds_bptree *t, uint64_t volume_id, uint64_t first_page, uint32_t npages,
-	     uint64_t root_page, sds_bpt_get_fn get, void *ctx)
+nvx_bpt_load(struct nvx_bptree *t, uint64_t volume_id, uint64_t first_page, uint32_t npages,
+	     uint64_t root_page, nvx_bpt_get_fn get, void *ctx)
 {
 	struct load_ctx l = { .t = t, .volume_id = volume_id, .first_page = first_page,
 			      .end_page = first_page + npages, .budget = npages, .get = get, .ctx = ctx };
-	struct sds_bpt_node *root = NULL;
+	struct nvx_bpt_node *root = NULL;
 	int rc;
 
 	memset(t, 0, sizeof(*t));
@@ -443,8 +443,8 @@ sds_bpt_load(struct sds_bptree *t, uint64_t volume_id, uint64_t first_page, uint
 	}
 	t->root = root;
 	t->height = (uint32_t)root->level + 1;
-	if (sds_bpt_check(t)) {
-		sds_bpt_destroy(t);
+	if (nvx_bpt_check(t)) {
+		nvx_bpt_destroy(t);
 		return -EUCLEAN;
 	}
 	return 0;
@@ -452,7 +452,7 @@ sds_bpt_load(struct sds_bptree *t, uint64_t volume_id, uint64_t first_page, uint
 
 /* ---------------------------------------------------------------- self-check */
 static int
-check(const struct sds_bpt_node *n, int64_t lo, int64_t hi, uint64_t *count)
+check(const struct nvx_bpt_node *n, int64_t lo, int64_t hi, uint64_t *count)
 {
 	for (uint16_t i = 0; i < n->nkeys; i++) {
 		if ((int64_t)n->keys[i] < lo || (int64_t)n->keys[i] >= hi || (i && n->keys[i] <= n->keys[i - 1])) {
@@ -467,7 +467,7 @@ check(const struct sds_bpt_node *n, int64_t lo, int64_t hi, uint64_t *count)
 		return -EUCLEAN;
 	}
 	for (uint16_t i = 0; i < n->nkeys; i++) {
-		const struct sds_bpt_node *c = CHILD(n, i);
+		const struct nvx_bpt_node *c = CHILD(n, i);
 		int64_t clo = n->keys[i], chi = i + 1 < n->nkeys ? (int64_t)n->keys[i + 1] : hi;
 
 		if (c->level + 1 != n->level || c->nkeys == 0 || check(c, clo, chi, count)) {
@@ -478,7 +478,7 @@ check(const struct sds_bpt_node *n, int64_t lo, int64_t hi, uint64_t *count)
 }
 
 int
-sds_bpt_check(const struct sds_bptree *t)
+nvx_bpt_check(const struct nvx_bptree *t)
 {
 	uint64_t count = 0;
 

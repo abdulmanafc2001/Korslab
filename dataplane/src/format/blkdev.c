@@ -1,5 +1,5 @@
-#include "sds/blkdev.h"
-#include "sds/crashsim.h"
+#include "nuvex/blkdev.h"
+#include "nuvex/crashsim.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,10 +13,10 @@
 #include <unistd.h>
 
 /* 64 KB of zeroes for devices without write_zeroes. */
-static const uint8_t zero_buf[16 * SDS_BLOCK_SIZE];
+static const uint8_t zero_buf[16 * NVX_BLOCK_SIZE];
 
 int
-sds_blkdev_write_zeroes(struct sds_blkdev *dev, uint64_t lba, uint32_t n)
+nvx_blkdev_write_zeroes(struct nvx_blkdev *dev, uint64_t lba, uint32_t n)
 {
 	if (dev->write_zeroes) {
 		return dev->write_zeroes(dev->ctx, lba, n);
@@ -38,25 +38,25 @@ sds_blkdev_write_zeroes(struct sds_blkdev *dev, uint64_t lba, uint32_t n)
 static int
 cs_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 {
-	return sds_crashsim_read(ctx, lba, n, buf);
+	return nvx_crashsim_read(ctx, lba, n, buf);
 }
 
 static int
 cs_write(void *ctx, uint64_t lba, uint32_t n, const void *buf)
 {
-	return sds_crashsim_write(ctx, lba, n, buf, 0);
+	return nvx_crashsim_write(ctx, lba, n, buf, 0);
 }
 
 static int
 cs_write_fua(void *ctx, uint64_t lba, uint32_t n, const void *buf)
 {
-	return sds_crashsim_write(ctx, lba, n, buf, SDS_CS_WRITE_FUA);
+	return nvx_crashsim_write(ctx, lba, n, buf, NVX_CS_WRITE_FUA);
 }
 
 static int
 cs_flush(void *ctx)
 {
-	return sds_crashsim_flush(ctx);
+	return nvx_crashsim_flush(ctx);
 }
 
 /* A volatile write of zero buffers: lost or torn by a crash like any other write. */
@@ -65,7 +65,7 @@ cs_write_zeroes(void *ctx, uint64_t lba, uint32_t n)
 {
 	while (n) {
 		uint32_t cnt = n < 16 ? n : 16;
-		int rc = sds_crashsim_write(ctx, lba, cnt, zero_buf, 0);
+		int rc = nvx_crashsim_write(ctx, lba, cnt, zero_buf, 0);
 
 		if (rc) {
 			return rc;
@@ -77,10 +77,10 @@ cs_write_zeroes(void *ctx, uint64_t lba, uint32_t n)
 }
 
 void
-sds_blkdev_from_crashsim(struct sds_blkdev *dev, struct sds_crashsim *cs)
+nvx_blkdev_from_crashsim(struct nvx_blkdev *dev, struct nvx_crashsim *cs)
 {
 	dev->ctx = cs;
-	dev->num_blocks = sds_crashsim_num_blocks(cs);
+	dev->num_blocks = nvx_crashsim_num_blocks(cs);
 	dev->read = cs_read;
 	dev->write = cs_write;
 	dev->flush = cs_flush;
@@ -99,8 +99,8 @@ enum { ZM_BUFFERS, ZM_FALLOCATE, ZM_BLKZEROOUT };
 static int
 f_io(int fd, uint64_t lba, uint32_t n, void *buf, int wr)
 {
-	size_t len = (size_t)n * SDS_BLOCK_SIZE, done = 0;
-	off_t off = (off_t)(lba * SDS_BLOCK_SIZE);
+	size_t len = (size_t)n * NVX_BLOCK_SIZE, done = 0;
+	off_t off = (off_t)(lba * NVX_BLOCK_SIZE);
 
 	while (done < len) {
 		ssize_t r = wr ? pwrite(fd, (const char *)buf + done, len - done, off + (off_t)done)
@@ -135,7 +135,7 @@ static int
 f_write_zeroes(void *ctx, uint64_t lba, uint32_t n)
 {
 	struct file_dev *f = ctx;
-	off_t off = (off_t)(lba * SDS_BLOCK_SIZE), len = (off_t)n * SDS_BLOCK_SIZE;
+	off_t off = (off_t)(lba * NVX_BLOCK_SIZE), len = (off_t)n * NVX_BLOCK_SIZE;
 
 	if (f->zero_mode == ZM_FALLOCATE) {
 		if (fallocate(f->fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, off, len) == 0) {
@@ -197,7 +197,7 @@ f_flush(void *ctx)
 }
 
 int
-sds_blkdev_open_file(struct sds_blkdev *dev, const char *path, int create, uint64_t size_bytes)
+nvx_blkdev_open_file(struct nvx_blkdev *dev, const char *path, int create, uint64_t size_bytes)
 {
 	struct file_dev *f;
 	struct stat st;
@@ -232,7 +232,7 @@ sds_blkdev_open_file(struct sds_blkdev *dev, const char *path, int create, uint6
 	f->zero_mode = S_ISBLK(st.st_mode) ? (blk_offloads_zeroes(st.st_rdev) ? ZM_BLKZEROOUT : ZM_BUFFERS)
 					   : ZM_FALLOCATE;
 	dev->ctx = f;
-	dev->num_blocks = bytes / SDS_BLOCK_SIZE;
+	dev->num_blocks = bytes / NVX_BLOCK_SIZE;
 	dev->read = f_read;
 	dev->write = f_write;
 	dev->flush = f_flush;
@@ -249,7 +249,7 @@ err:
 }
 
 void
-sds_blkdev_close_file(struct sds_blkdev *dev)
+nvx_blkdev_close_file(struct nvx_blkdev *dev)
 {
 	struct file_dev *f = dev->ctx;
 

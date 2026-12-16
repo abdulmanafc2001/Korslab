@@ -1,0 +1,51 @@
+/*
+ * Private interface between the nvx_vol module (pool worker, local volumes) and the
+ * nvx_rvol module (replicated volumes on the Nexus thread).
+ */
+#ifndef NVX_BDEV_NVXVOL_INTERNAL_H
+#define NVX_BDEV_NVXVOL_INTERNAL_H
+
+#include "nuvex/pool.h"
+
+#include "spdk/stdinc.h"
+#include "spdk/queue.h"
+
+struct spdk_thread;
+struct sv_work;
+typedef void (*sv_fn)(struct sv_work *w);
+
+/* Request for the pool worker. Lives in the bdev_io driver context for I/O. */
+struct sv_work {
+	sv_fn run;               /* on the worker */
+	sv_fn done;              /* back on `thread`; NULL thread (sv_call): on the worker */
+	struct spdk_thread *thread;
+	int rc;
+	void *arg;               /* bdev_io or jsonrpc request */
+	char name[NVX_VOL_NAME_MAX + 1];
+	uint64_t size_bytes, vol_id;
+	uint64_t src_id;         /* snapshot / clone / restore source */
+	char src_name[NVX_VOL_NAME_MAX + 1];
+	bool snap;
+	uint8_t tier;
+	bool thick;
+	uint16_t disk_id;
+	TAILQ_ENTRY(sv_work) link;
+};
+
+/*
+ * Queue `run` for the pool worker from any thread. `done` then runs on the worker right
+ * after it; it must only signal the caller (which may reuse w at once).
+ */
+void sv_call(struct sv_work *w, sv_fn run, sv_fn done, void *arg);
+/* The pool; only for use inside `run` on the worker. */
+struct nvx_pool *sv_pool(void);
+/*
+ * Reactor (app) thread: claim local volume `name` as the shard of a replicated volume.
+ * It cannot be deleted until sv_shard_put. -ENOENT, -ENODEV (no pool), -EROFS (snapshot).
+ */
+int sv_shard_get(const char *name, uint64_t *vol_id, uint64_t *blocks);
+void sv_shard_put(uint64_t vol_id);
+/* Move the calling pthread off the reactor cores (see bdev_nvxvol.c). */
+void sv_leave_reactor_cores(void);
+
+#endif

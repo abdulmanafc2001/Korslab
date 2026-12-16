@@ -2,8 +2,8 @@
  * SPDK bdev module for the crash simulator. TEST INFRASTRUCTURE ONLY: it uses a mutex
  * and malloc on the I/O path, which production data-plane code must never do.
  */
-#include "sds/bdev_crashsim.h"
-#include "sds/crashsim.h"
+#include "nuvex/bdev_crashsim.h"
+#include "nuvex/crashsim.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/bdev_module.h"
@@ -17,7 +17,7 @@
 
 struct crashsim_disk {
 	struct spdk_bdev bdev;
-	struct sds_crashsim *cs;
+	struct nvx_crashsim *cs;
 	pthread_mutex_t lock;
 	TAILQ_ENTRY(crashsim_disk) link;
 };
@@ -63,7 +63,7 @@ find_disk(const char *name)
 static void
 free_disk(struct crashsim_disk *d)
 {
-	sds_crashsim_destroy(d->cs);
+	nvx_crashsim_destroy(d->cs);
 	pthread_mutex_destroy(&d->lock);
 	free(d->bdev.name);
 	free(d);
@@ -90,7 +90,7 @@ do_rw(struct crashsim_disk *d, struct spdk_bdev_io *io)
 {
 	uint64_t lba = io->u.bdev.offset_blocks;
 	uint32_t n = (uint32_t)io->u.bdev.num_blocks;
-	size_t len = (size_t)n * SDS_CS_BLOCK_SIZE;
+	size_t len = (size_t)n * NVX_CS_BLOCK_SIZE;
 	void *tmp = malloc(len);
 	int rc;
 
@@ -100,13 +100,13 @@ do_rw(struct crashsim_disk *d, struct spdk_bdev_io *io)
 	}
 	pthread_mutex_lock(&d->lock);
 	if (io->type == SPDK_BDEV_IO_TYPE_READ) {
-		rc = sds_crashsim_read(d->cs, lba, n, tmp);
+		rc = nvx_crashsim_read(d->cs, lba, n, tmp);
 		if (rc == 0) {
 			spdk_copy_buf_to_iovs(io->u.bdev.iovs, io->u.bdev.iovcnt, tmp, len);
 		}
 	} else {
 		spdk_copy_iovs_to_buf(tmp, len, io->u.bdev.iovs, io->u.bdev.iovcnt);
-		rc = sds_crashsim_write(d->cs, lba, n, tmp, 0);
+		rc = nvx_crashsim_write(d->cs, lba, n, tmp, 0);
 	}
 	pthread_mutex_unlock(&d->lock);
 	free(tmp);
@@ -139,7 +139,7 @@ crashsim_submit(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
 		return;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
 		pthread_mutex_lock(&d->lock);
-		sds_crashsim_flush(d->cs);
+		nvx_crashsim_flush(d->cs);
 		pthread_mutex_unlock(&d->lock);
 		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_SUCCESS);
 		return;
@@ -196,10 +196,10 @@ static int
 crashsim_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 {
 	struct crashsim_disk *d = ctx;
-	struct sds_crashsim_stats st;
+	struct nvx_crashsim_stats st;
 
 	pthread_mutex_lock(&d->lock);
-	sds_crashsim_get_stats(d->cs, &st);
+	nvx_crashsim_get_stats(d->cs, &st);
 	pthread_mutex_unlock(&d->lock);
 	spdk_json_write_named_object_begin(w, "crashsim");
 	spdk_json_write_named_uint64(w, "pending_writes", st.pending_writes);
@@ -235,10 +235,10 @@ bdev_crashsim_create(const char *name, uint64_t num_blocks, struct spdk_bdev **o
 	if (!d) {
 		return -ENOMEM;
 	}
-	d->cs = sds_crashsim_create(num_blocks);
+	d->cs = nvx_crashsim_create(num_blocks);
 	d->bdev.name = strdup(name);
 	if (!d->cs || !d->bdev.name) {
-		sds_crashsim_destroy(d->cs);
+		nvx_crashsim_destroy(d->cs);
 		free(d->bdev.name);
 		free(d);
 		return -ENOMEM;
@@ -246,7 +246,7 @@ bdev_crashsim_create(const char *name, uint64_t num_blocks, struct spdk_bdev **o
 	pthread_mutex_init(&d->lock, NULL);
 	d->bdev.product_name = "Crash Simulator Disk";
 	d->bdev.module = &crashsim_if;
-	d->bdev.blocklen = SDS_CS_BLOCK_SIZE;
+	d->bdev.blocklen = NVX_CS_BLOCK_SIZE;
 	d->bdev.blockcnt = num_blocks;
 	d->bdev.write_cache = 1;
 	d->bdev.ctxt = d;
@@ -284,15 +284,15 @@ bdev_crashsim_crash(const char *name, uint64_t seed, unsigned persist_pct, unsig
 		return -ENODEV;
 	}
 	pthread_mutex_lock(&d->lock);
-	sds_crashsim_crash(d->cs, seed, persist_pct, flags);
+	nvx_crashsim_crash(d->cs, seed, persist_pct, flags);
 	pthread_mutex_unlock(&d->lock);
 	SPDK_NOTICELOG("crashsim %s: power cut (seed %" PRIu64 ", keep %u%%%s)\n", name, seed, persist_pct,
-		       (flags & SDS_CS_CRASH_TEAR_SECTORS) ? ", 512 B tearing" : "");
+		       (flags & NVX_CS_CRASH_TEAR_SECTORS) ? ", 512 B tearing" : "");
 	return 0;
 }
 
 int
-bdev_crashsim_stats(const char *name, struct sds_crashsim_stats *st)
+bdev_crashsim_stats(const char *name, struct nvx_crashsim_stats *st)
 {
 	struct crashsim_disk *d = find_disk(name);
 
@@ -300,7 +300,7 @@ bdev_crashsim_stats(const char *name, struct sds_crashsim_stats *st)
 		return -ENODEV;
 	}
 	pthread_mutex_lock(&d->lock);
-	sds_crashsim_get_stats(d->cs, st);
+	nvx_crashsim_get_stats(d->cs, st);
 	pthread_mutex_unlock(&d->lock);
 	return 0;
 }

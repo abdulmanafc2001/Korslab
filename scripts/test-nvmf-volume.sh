@@ -3,7 +3,7 @@
 # NVMe/TCP, survive a target crash; a clone diverges without touching the snapshot.
 #
 #   1. format a sparse Tier 0 (NVMe) pool image, create the pool
-#   2. start sds_dataplane, open the pool, add a second (HDD) disk image and a third
+#   2. start nuvex-dataplane, open the pool, add a second (HDD) disk image and a third
 #      (NVMe) one as the metadata mirror, create a thin volume (its extents spread over
 #      the disks), export it over NVMe/TCP
 #   3. build an ext4 filesystem image with test files (mkfs.ext4 -d, no root needed)
@@ -29,13 +29,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPDK="$ROOT/third_party/spdk"
 BUILD="$ROOT/build"
-SDS_CTL="$BUILD/sds-ctl"
+NVX_CTL="$BUILD/nuvctl"
 WORK="${1:-$BUILD/nvmf-test}"
-SOCK="$WORK/sds.sock"
-PORT="${SDS_NVMF_PORT:-4420}"
-# SDS_HUGE=1 uses real hugepages (a server or k8s pod); the default --no-huge suits WSL.
-if [[ "${SDS_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
-NQN="nqn.2026-12.io.sds:vol1"
+SOCK="$WORK/nuvex.sock"
+PORT="${NVX_NVMF_PORT:-4420}"
+# NVX_HUGE=1 uses real hugepages (a server or k8s pod); the default --no-huge suits WSL.
+if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
+NQN="nqn.2026-12.io.nuvex:vol1"
 RPC=("$ROOT/scripts/rpc_call.py" -s "$SOCK")
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 PATH="$PATH:/usr/sbin:/sbin"
@@ -43,7 +43,7 @@ PATH="$PATH:/usr/sbin:/sbin"
 for t in mkfs.ext4 e2fsck debugfs; do
   command -v "$t" >/dev/null || { echo "missing $t (apt install e2fsprogs)"; exit 2; }
 done
-[[ -x "$BUILD/sds_dataplane" && -x "$SDS_CTL" && -x "$SPDK/build/bin/spdk_dd" ]] || {
+[[ -x "$BUILD/nuvex-dataplane" && -x "$NVX_CTL" && -x "$SPDK/build/bin/spdk_dd" ]] || {
   echo "build first: make spdk dataplane controlplane"; exit 2
 }
 
@@ -63,7 +63,7 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
 
 start_target() {
-  "$BUILD/sds_dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
+  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
   TGT_PID=$!; STARTED+=("$!")
   for _ in $(seq 100); do
     [[ -S "$SOCK" ]] && "${RPC[@]}" spdk_get_version >/dev/null 2>&1 && return 0
@@ -79,7 +79,7 @@ add_ns() {  # namespaces are numbered in the order they are added: vol1 n1, snap
 
 export_volume() {  # export_volume bdev...
   "${RPC[@]}" nvmf_create_transport '{"trtype":"TCP"}' >/dev/null
-  "${RPC[@]}" nvmf_create_subsystem "{\"nqn\":\"$NQN\",\"allow_any_host\":true,\"serial_number\":\"SDS00000000000001\",\"model_number\":\"SDS Thin Volume\"}" >/dev/null
+  "${RPC[@]}" nvmf_create_subsystem "{\"nqn\":\"$NQN\",\"allow_any_host\":true,\"serial_number\":\"NVX00000000000001\",\"model_number\":\"Nuvex Thin Volume\"}" >/dev/null
   for b in "$@"; do add_ns "$b"; done
   "${RPC[@]}" nvmf_subsystem_add_listener "{\"nqn\":\"$NQN\",\"listen_address\":{\"trtype\":\"tcp\",\"adrfam\":\"ipv4\",\"traddr\":\"127.0.0.1\",\"trsvcid\":\"$PORT\"}}" >/dev/null
   echo "exported $* as $NQN on 127.0.0.1:$PORT"
@@ -98,7 +98,7 @@ flush_nvmf() {
 }
 
 vols() {
-  "${RPC[@]}" sds_vol_list | python3 -c "$(cat <<'PY'
+  "${RPC[@]}" nvx_vol_list | python3 -c "$(cat <<'PY'
 import json, sys
 for v in json.load(sys.stdin):
     kind = "snapshot" if v["snapshot"] else ("clone" if "origin" in v else "volume")
@@ -111,7 +111,7 @@ PY
 
 # check_nexus NAME EXPECTED_PG_COUNT READ_ONLY
 check_nexus() {
-  "${RPC[@]}" sds_nexus_info "{\"name\":\"$1\"}" | python3 -c "$(cat <<'PY'
+  "${RPC[@]}" nvx_nexus_info "{\"name\":\"$1\"}" | python3 -c "$(cat <<'PY'
 import json, sys
 n = json.load(sys.stdin)
 pg, ro = int(sys.argv[1]), sys.argv[2] == "true"
@@ -141,11 +141,11 @@ cat >initiator.json <<EOF
 EOF
 
 step "1. format a 4 GiB sparse pool image and create the pool"
-"$BUILD/sds_disk" format pool.img --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label nvmf-test --yes | tail -2
-"$BUILD/sds_disk" pool-create pool.img | head -1
+"$BUILD/nuvex-disk" format pool.img --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label nvmf-test --yes | tail -2
+"$BUILD/nuvex-disk" pool-create pool.img | head -1
 
 disks() {
-  "${RPC[@]}" sds_pool_info | python3 -c "$(cat <<'PY'
+  "${RPC[@]}" nvx_pool_info | python3 -c "$(cat <<'PY'
 import json, sys
 d = json.load(sys.stdin)
 for k in d["disks"]:
@@ -160,50 +160,50 @@ PY
 step "2. start the target, open the pool, add a 2 GiB HDD and a 2 GiB NVMe metadata mirror, create a 1 GiB thin volume, export it"
 start_target
 # Periodic checkpoints off (1 hour) so the crash in step 5 really leaves a journal to replay.
-"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\",\"checkpoint_interval_ms\":3600000}" | tr -d '\n ' ; echo
+"${RPC[@]}" nvx_pool_open "{\"path\":\"$WORK/pool.img\",\"checkpoint_interval_ms\":3600000}" | tr -d '\n ' ; echo
 truncate -s 2G hdd.img
-"${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
+"${RPC[@]}" nvx_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"label\":\"hdd0\"}" | tr -d '\n ' ; echo
 truncate -s 2G nvme2.img
-"$SDS_CTL" --rpc "$SOCK" pool add-disk --path "$WORK/nvme2.img" --tier nvme --label mirror0 --mirror
-"$SDS_CTL" --rpc "$SOCK" pool info | grep -c "mirror" >/dev/null || { echo "pool info does not show the mirror"; exit 1; }
-MIRROR_ID=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print([d["disk_id"] for d in json.load(sys.stdin)["disks"] if d.get("metadata_mirror")][0])')
-if "${RPC[@]}" sds_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"metadata_mirror\":true}" >/dev/null 2>&1; then
+"$NVX_CTL" --rpc "$SOCK" pool add-disk --path "$WORK/nvme2.img" --tier nvme --label mirror0 --mirror
+"$NVX_CTL" --rpc "$SOCK" pool info | grep -c "mirror" >/dev/null || { echo "pool info does not show the mirror"; exit 1; }
+MIRROR_ID=$("${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; print([d["disk_id"] for d in json.load(sys.stdin)["disks"] if d.get("metadata_mirror")][0])')
+if "${RPC[@]}" nvx_pool_add_disk "{\"path\":\"$WORK/hdd.img\",\"tier\":\"hdd\",\"metadata_mirror\":true}" >/dev/null 2>&1; then
   echo "second mirror accepted: WRONG"; exit 1
 fi
 disks
-"${RPC[@]}" sds_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
+"${RPC[@]}" nvx_vol_create '{"name":"vol1","size_mb":1024}' >/dev/null
 check_nexus vol1 1 false
 
 step "2a. the Go CLI drives the same data plane over JSON-RPC"
 # grep -c, not grep -q: -q stops reading at the first match, and with pipefail an
-# sds-ctl still writing would then fail the test with SIGPIPE (exit 141).
-"$SDS_CTL" --rpc "$SOCK" volume list | grep -c vol1 >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume create --name cli1 --size 1GiB >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume snapshot cli1 cli-snap >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume clone cli-snap cli-clone >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume restore cli1 cli-snap >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume list | grep -c cli1 >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume info cli1 | grep -c "pg_count" >/dev/null
-"$SDS_CTL" --rpc "$SOCK" nexus list | grep -c cli1 >/dev/null
-"$SDS_CTL" --rpc "$SOCK" pool info | grep -c "extents" >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume delete cli-clone >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume delete cli-snap >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume delete cli1 >/dev/null
+# nuvctl still writing would then fail the test with SIGPIPE (exit 141).
+"$NVX_CTL" --rpc "$SOCK" volume list | grep -c vol1 >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume create --name cli1 --size 1GiB >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume snapshot cli1 cli-snap >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume clone cli-snap cli-clone >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume restore cli1 cli-snap >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume list | grep -c cli1 >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume info cli1 | grep -c "pg_count" >/dev/null
+"$NVX_CTL" --rpc "$SOCK" nexus list | grep -c cli1 >/dev/null
+"$NVX_CTL" --rpc "$SOCK" pool info | grep -c "extents" >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume delete cli-clone >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume delete cli-snap >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume delete cli1 >/dev/null
 echo "Go CLI: create/list/info/snapshot/clone/restore/delete ok"
 
 step "2a2. thick provisioning reserves every extent at creation (spec 4.1)"
-"$SDS_CTL" --rpc "$SOCK" volume create --name thick1 --size 32MiB --thick >/dev/null
-"${RPC[@]}" sds_vol_list | python3 -c 'import json,sys; v=[x for x in json.load(sys.stdin) if x["name"]=="thick1"][0]; assert v.get("thick") and v["allocated_mb"]==32 and v["size_mb"]==32, v; print("  thick1: thick, all 32 MiB reserved at creation")'
-"$SDS_CTL" --rpc "$SOCK" volume info thick1 | grep -Ec "provisioning: +thick" >/dev/null
-"$SDS_CTL" --rpc "$SOCK" volume delete thick1 >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume create --name thick1 --size 32MiB --thick >/dev/null
+"${RPC[@]}" nvx_vol_list | python3 -c 'import json,sys; v=[x for x in json.load(sys.stdin) if x["name"]=="thick1"][0]; assert v.get("thick") and v["allocated_mb"]==32 and v["size_mb"]==32, v; print("  thick1: thick, all 32 MiB reserved at creation")'
+"$NVX_CTL" --rpc "$SOCK" volume info thick1 | grep -Ec "provisioning: +thick" >/dev/null
+"$NVX_CTL" --rpc "$SOCK" volume delete thick1 >/dev/null
 echo "Go CLI: thick provisioning reserves extents"
 
 export_volume vol1
 
 step "2b. a 100 GiB thin volume derives two PGs (spec 3.1) without allocating data"
-"${RPC[@]}" sds_vol_create '{"name":"big1","size_mb":102400}' >/dev/null
+"${RPC[@]}" nvx_vol_create '{"name":"big1","size_mb":102400}' >/dev/null
 check_nexus big1 2 false
-"${RPC[@]}" sds_vol_delete '{"name":"big1"}' >/dev/null
+"${RPC[@]}" nvx_vol_delete '{"name":"big1"}' >/dev/null
 echo "big1 deleted (thin: no extents were allocated)"
 
 step "3. build an ext4 filesystem image with test files"
@@ -212,7 +212,7 @@ for i in $(seq 1 20); do head -c $((RANDOM * 8 + 4096)) /dev/urandom >"files/doc
 head -c $((24 << 20)) /dev/urandom >files/bin/large.bin
 echo "hello from a thin volume served over NVMe/TCP" >files/hello.txt
 (cd files && find . -type f -print0 | sort -z | xargs -0 md5sum) >files.md5
-mkfs.ext4 -q -F -b 4096 -L sdsvol -d files fs.img 256M
+mkfs.ext4 -q -F -b 4096 -L nvxvol -d files fs.img 256M
 echo "$(wc -l <files.md5) files, $(du -sh files | cut -f1) of data, 256 MiB filesystem image"
 
 step "4. write the filesystem onto vol1 over NVMe/TCP"
@@ -221,12 +221,12 @@ dd_nvmf dd-write.log --if fs.img --ob Nvme0n1 || { tail -20 dd-write.log; exit 1
 t1=$(date +%s.%N)
 grep -o "Copying: .*" dd-write.log | tail -1 || true
 echo "write: $(python3 -c "print(f'{256/($t1-$t0):.0f}')") MiB/s end to end (includes initiator start-up)"
-"${RPC[@]}" sds_vol_list | tr -d '\n ' ; echo
+"${RPC[@]}" nvx_vol_list | tr -d '\n ' ; echo
 echo "vol1's extents over the two disks:"
 disks
 
 step "5. snapshot vol1, then overwrite its first 64 MiB over NVMe/TCP (copy-on-write)"
-"${RPC[@]}" sds_vol_snapshot '{"volume":"vol1","name":"snap1"}' >/dev/null
+"${RPC[@]}" nvx_vol_snapshot '{"volume":"vol1","name":"snap1"}' >/dev/null
 check_nexus snap1 1 true
 add_ns snap1
 head -c $((64 << 20)) /dev/urandom >junk.img
@@ -234,7 +234,7 @@ dd_nvmf dd-junk.log --if junk.img --ob Nvme0n1 || { tail -20 dd-junk.log; exit 1
 flush_nvmf
 echo "64 MiB overwrite written and flushed"
 vols
-"${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool: extents used", d["extents_used"])'
+"${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool: extents used", d["extents_used"])'
 
 step "6. kill -9 the target (no clean shutdown, no final checkpoint)"
 kill -9 "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
@@ -258,12 +258,12 @@ PY
 
 step "7. restart and reopen the pool (journal replay from the mirror)"
 start_target
-if "${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":[\"$WORK/nvme2.img\"]}" >open-missing.log 2>&1; then
+if "${RPC[@]}" nvx_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":[\"$WORK/nvme2.img\"]}" >open-missing.log 2>&1; then
   echo "opening without the HDD member succeeded: WRONG"; exit 1
 fi
 echo "open without the HDD refused: $(grep -o 'disk [0-9]* is missing' target.log | tail -1)"
 # Members in another order: the Tier 0 disks are found by their superblocks, not their position.
-"${RPC[@]}" sds_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\",\"$WORK/nvme2.img\"]}" >open.json
+"${RPC[@]}" nvx_pool_open "{\"path\":\"$WORK/hdd.img\",\"data_paths\":[\"$WORK/pool.img\",\"$WORK/nvme2.img\"]}" >open.json
 tr -d '\n ' <open.json; echo
 python3 - "$MIRROR_ID" open.json <<'PY'
 import json, sys
@@ -297,7 +297,7 @@ done <files.md5
 debugfs -R "cat /hello.txt" snap-readback.img 2>/dev/null
 
 step "9. clone snap1, write 8 MiB into the clone at 100 MiB; snap1 must not change"
-"${RPC[@]}" sds_vol_clone '{"snapshot":"snap1","name":"clone1"}' >/dev/null
+"${RPC[@]}" nvx_vol_clone '{"snapshot":"snap1","name":"clone1"}' >/dev/null
 check_nexus clone1 1 false
 add_ns clone1
 head -c $((8 << 20)) /dev/urandom >junk2.img
@@ -312,7 +312,7 @@ raise SystemExit(0 if ok else 1)
 PY
 # spdk_dd exits 0 even when writes fail: look for the refusal on both sides.
 dd_nvmf dd-snapw.log --if junk2.img --ob Nvme0n2 --count 1 || true
-if grep -q "INTERNAL DEVICE ERROR" dd-snapw.log && grep -q "sds_vol snap1: .* Read-only file system" target.log; then
+if grep -q "INTERNAL DEVICE ERROR" dd-snapw.log && grep -q "nvx_vol snap1: .* Read-only file system" target.log; then
   echo "snap1: write refused (read-only)"
 else
   echo "write to snap1 was not refused: WRONG"; exit 1
@@ -322,10 +322,10 @@ cmp -s fs.img snap-readback.img && echo "snap1: still identical" || { echo "snap
 vols
 
 step "9b. restore vol1 from snap1 (undo the 64 MiB overwrite); a snapshot cannot be the target"
-if "${RPC[@]}" sds_vol_restore '{"volume":"snap1","snapshot":"vol1"}' >/dev/null 2>&1; then
+if "${RPC[@]}" nvx_vol_restore '{"volume":"snap1","snapshot":"vol1"}' >/dev/null 2>&1; then
   echo "restore into a snapshot accepted: WRONG"; exit 1
 fi
-"${RPC[@]}" sds_vol_restore '{"volume":"vol1","snapshot":"snap1"}' >/dev/null
+"${RPC[@]}" nvx_vol_restore '{"volume":"vol1","snapshot":"snap1"}' >/dev/null
 dd_nvmf dd-restore.log --ib Nvme0n1 --of restore-readback.img --count 256 || { tail -20 dd-restore.log; exit 1; }
 cmp -s fs.img restore-readback.img && echo "vol1: identical to snap1 again (the overwrite is gone)" \
   || { echo "vol1 after restore: DIFFERENT"; exit 1; }
@@ -333,7 +333,7 @@ cmp -s fs.img snap-readback.img && echo "snap1: unchanged" || { echo "snap1: CHA
 vols
 
 step "9c. Nexus splits an I/O that crosses the 256 MiB segment boundary (2 PGs)"
-"${RPC[@]}" sds_vol_create '{"name":"xseg","size_mb":102400}' >/dev/null
+"${RPC[@]}" nvx_vol_create '{"name":"xseg","size_mb":102400}' >/dev/null
 check_nexus xseg 2 false
 add_ns xseg
 head -c $((2 << 20)) /dev/urandom >xseg.img
@@ -343,7 +343,7 @@ dd_nvmf dd-xseg-read.log --ib Nvme0n4 --of xseg-readback.img --skip 255 --count 
 cmp -s xseg.img xseg-readback.img && echo "xseg: 2 MiB written across 255/256 MiB read back identical" \
   || { echo "xseg: DIFFERENT"; exit 1; }
 "${RPC[@]}" nvmf_subsystem_remove_ns "{\"nqn\":\"$NQN\",\"nsid\":4}" >/dev/null
-"${RPC[@]}" sds_vol_delete '{"name":"xseg"}' >/dev/null
+"${RPC[@]}" nvx_vol_delete '{"name":"xseg"}' >/dev/null
 echo "xseg removed and deleted"
 
 step "9d. grow vol1 online from 1 GiB to 1.5 GiB while a host stays connected (spec 4.4)"
@@ -359,13 +359,13 @@ host_mb() {
 HOST_PID=$!; STARTED+=("$!")
 for _ in $(seq 100); do host_mb >/dev/null 2>&1 && break; sleep 0.1; done
 [[ "$(host_mb)" == 1024 ]] || { tail -20 host.log; echo "host does not see vol1 as 1024 MiB"; exit 1; }
-if "${RPC[@]}" sds_vol_grow '{"name":"vol1","size_mb":512}' >/dev/null 2>&1; then
+if "${RPC[@]}" nvx_vol_grow '{"name":"vol1","size_mb":512}' >/dev/null 2>&1; then
   echo "shrink accepted: WRONG"; exit 1
 fi
-if "${RPC[@]}" sds_vol_grow '{"name":"snap1","size_mb":2048}' >/dev/null 2>&1; then
+if "${RPC[@]}" nvx_vol_grow '{"name":"snap1","size_mb":2048}' >/dev/null 2>&1; then
   echo "snapshot grow accepted: WRONG"; exit 1
 fi
-"$SDS_CTL" --rpc "$SOCK" volume grow vol1 1536MiB
+"$NVX_CTL" --rpc "$SOCK" volume grow vol1 1536MiB
 for _ in $(seq 50); do [[ "$(host_mb)" == 1536 ]] && break; sleep 0.1; done
 [[ "$(host_mb)" == 1536 ]] || { echo "connected host still sees $(host_mb) MiB"; exit 1; }
 echo "connected host: Nvme0n1 grew 1024 -> 1536 MiB without reconnecting"
@@ -388,9 +388,9 @@ step "10. delete clone1 and snap1, then bdevperf over NVMe/TCP (4 KB, QD 32, 5 s
 for nsid in 3 2; do
   "${RPC[@]}" nvmf_subsystem_remove_ns "{\"nqn\":\"$NQN\",\"nsid\":$nsid}" >/dev/null
 done
-before=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
-for v in clone1 snap1; do "${RPC[@]}" sds_vol_delete "{\"name\":\"$v\"}" >/dev/null; done
-after=$("${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
+before=$("${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
+for v in clone1 snap1; do "${RPC[@]}" nvx_vol_delete "{\"name\":\"$v\"}" >/dev/null; done
+after=$("${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["extents_used"])')
 echo "deleted clone1 and snap1: extents in use $before -> $after"
 [[ "$after" -lt "$before" ]] || { echo "delete freed nothing: WRONG"; exit 1; }
 vols
@@ -407,11 +407,11 @@ for line in open(path, errors="replace"):
         print(f"{wl:<10} {float(f[0]):>10,.0f} IOPS  {float(f[1]):8.2f} MiB/s  avg latency {float(f[4]) / 1000:8.2f} ms")
 PY
 done
-"${RPC[@]}" sds_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool:", ", ".join(f"{k}={d[k]}" for k in ("ndisks","extents_used","checkpoints","journal_records","dirty_marks","grain_first_writes","crc_errors")))'
+"${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool:", ", ".join(f"{k}={d[k]}" for k in ("ndisks","extents_used","checkpoints","journal_records","dirty_marks","grain_first_writes","crc_errors")))'
 disks
 
 step "clean shutdown"
 kill -INT "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
-grep -E "closed cleanly|recovery replayed" target.log | sed 's/^.*sds_vol/sds_vol/' || true
+grep -E "closed cleanly|recovery replayed" target.log | sed 's/^.*nvx_vol/nvx_vol/' || true
 echo
 echo "NVMF VOLUME TEST PASSED"

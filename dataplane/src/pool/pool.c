@@ -1,7 +1,7 @@
-#include "sds/pool.h"
-#include "sds/bptree.h"
-#include "sds/ett.h"
-#include "sds/journal.h"
+#include "nuvex/pool.h"
+#include "nuvex/bptree.h"
+#include "nuvex/ett.h"
+#include "nuvex/journal.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -48,13 +48,13 @@ typedef struct __attribute__((packed)) {
 	uint32_t image_crc;
 	uint32_t pad;
 	uint32_t ndisks;
-	disk_rec_t disks[SDS_POOL_MAX_DISKS];
+	disk_rec_t disks[NVX_POOL_MAX_DISKS];
 	uint32_t carry_entries;  /* carried dirty grains: carry_rec_t at the end of the image */
 	uint32_t carry_blocks;
-	uint8_t  reserved[SDS_BLOCK_SIZE - 92 - SDS_POOL_MAX_DISKS * sizeof(disk_rec_t) - 8 - 4];
+	uint8_t  reserved[NVX_BLOCK_SIZE - 92 - NVX_POOL_MAX_DISKS * sizeof(disk_rec_t) - 8 - 4];
 	uint32_t crc32c;
 } ckpt_hdr_t;
-_Static_assert(sizeof(ckpt_hdr_t) == SDS_BLOCK_SIZE, "checkpoint header is 4 KB");
+_Static_assert(sizeof(ckpt_hdr_t) == NVX_BLOCK_SIZE, "checkpoint header is 4 KB");
 
 typedef struct __attribute__((packed)) {
 	uint64_t id;
@@ -64,13 +64,13 @@ typedef struct __attribute__((packed)) {
 	uint32_t pad;
 	uint64_t nentries;
 	char     name[64];
-	uint8_t  tier;           /* preferred media tier or SDS_TIER_ANY */
+	uint8_t  tier;           /* preferred media tier or NVX_TIER_ANY */
 	uint8_t  vflags;         /* VOL_SNAPSHOT */
 	uint64_t origin_id;      /* snapshot: source volume; clone: source snapshot */
 	uint8_t  reserved[14];
 } vol_rec_t;
 _Static_assert(sizeof(vol_rec_t) == 128, "volume record is 128 bytes");
-#define VOLS_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(vol_rec_t))
+#define VOLS_PER_BLOCK (NVX_BLOCK_SIZE / sizeof(vol_rec_t))
 
 /*
  * Carried dirty grains: grains written in place during the epoch a checkpoint closes
@@ -82,10 +82,10 @@ typedef struct __attribute__((packed)) {
 	uint64_t grains;
 } carry_rec_t;
 _Static_assert(sizeof(carry_rec_t) == 16, "carry record is 16 bytes");
-#define CARRY_PER_BLOCK (SDS_BLOCK_SIZE / sizeof(carry_rec_t))
+#define CARRY_PER_BLOCK (NVX_BLOCK_SIZE / sizeof(carry_rec_t))
 #define VOL_SNAPSHOT 1u
 #define VOL_THICK    2u
-#define FLATTEN_OWNED (SDS_GRAINS_PER_EXT * 3 / 4)  /* flatten a child once it owns 75% */
+#define FLATTEN_OWNED (NVX_GRAINS_PER_EXT * 3 / 4)  /* flatten a child once it owns 75% */
 #define CARRY_MAX_DEFAULT 16384u /* 1 GiB of grains: bounds the recovery rescan */
 #define DIRTY_EXT_MAX_DEFAULT 2048u /* whole-extent DIRTY marks per epoch (8 GiB to rescan) */
 #define PEND_MAX 4096u  /* first-written grains (256 MiB) that may wait for the next flush */
@@ -94,29 +94,29 @@ _Static_assert(sizeof(carry_rec_t) == 16, "carry record is 16 bytes");
 struct vol {
 	int used;
 	uint64_t id;
-	char name[SDS_VOL_NAME_MAX + 1];
+	char name[NVX_VOL_NAME_MAX + 1];
 	uint64_t size_blocks;
 	uint8_t tier;
 	uint8_t snap;             /* read-only snapshot */
 	uint8_t thick;            /* all extents allocated at creation */
 	uint64_t origin;
-	struct sds_bptree map;
+	struct nvx_bptree map;
 };
 
 struct pdisk {
-	struct sds_blkdev *dev;
-	sds_superblock_t sb;
-	struct sds_layout l;
+	struct nvx_blkdev *dev;
+	nvx_superblock_t sb;
+	struct nvx_layout l;
 	uint32_t *bir;            /* CRC32C per disk block */
 	uint8_t *bir_dirty;       /* bit per BIR page */
 	int unflushed;            /* data written since this disk's last flush */
 	uint64_t read_ios, write_ios, flushes;
 };
 
-struct sds_pool {
-	struct pdisk d[SDS_POOL_MAX_DISKS]; /* member order = ETT disk order; d[0] is Tier 0 */
+struct nvx_pool {
+	struct pdisk d[NVX_POOL_MAX_DISKS]; /* member order = ETT disk order; d[0] is Tier 0 */
 	uint32_t ndisks;
-	struct sds_ett ett;
+	struct nvx_ett ett;
 	/*
 	 * Per ETT slot. dirty: grains that may be written in place without a DIRTY record
 	 * (journaled DIRTY/OWN this epoch, or carried by the checkpoint). touched: grains
@@ -124,8 +124,8 @@ struct sds_pool {
 	 */
 	uint64_t *dirty;
 	uint64_t *touched;
-	struct sds_journal j;
-	struct vol vols[SDS_MAX_VOLUMES];
+	struct nvx_journal j;
+	struct vol vols[NVX_MAX_VOLUMES];
 	uint32_t nvols;
 	uint64_t next_vol_id;
 	uint64_t generation;
@@ -139,10 +139,10 @@ struct sds_pool {
 	uint32_t crc_zero;        /* CRC32C of a zero block */
 	struct { uint64_t extent_id; uint16_t grain; } *pend; /* first writes awaiting OWN */
 	uint32_t npend, cappend;
-	int batch;                /* inside sds_pool_batch_begin/end */
+	int batch;                /* inside nvx_pool_batch_begin/end */
 	int marks_unsynced;       /* DIRTY records appended but not yet flushed */
 	int failed;
-	struct sds_pool_stats st;
+	struct nvx_pool_stats st;
 	/*
 	 * Members holding the journal ring and the checkpoints (spec 3.4: "mirrored on 2
 	 * Tier 0 disks when available"): meta[0] = 0, the primary; meta[1], if any, the
@@ -151,7 +151,7 @@ struct sds_pool {
 	 */
 	uint32_t meta[2];
 	uint32_t nmeta;
-	struct sds_blkdev jdev;
+	struct nvx_blkdev jdev;
 };
 
 #define T0(p) (&(p)->d[0])
@@ -164,9 +164,9 @@ div_up(uint64_t a, uint64_t b)
 }
 
 static uint32_t
-pool_tag(const sds_superblock_t *sb)
+pool_tag(const nvx_superblock_t *sb)
 {
-	return sds_crc32c(sb->pool_uuid, sizeof(sb->pool_uuid));
+	return nvx_crc32c(sb->pool_uuid, sizeof(sb->pool_uuid));
 }
 
 static uint32_t
@@ -175,34 +175,34 @@ hdr_crc(ckpt_hdr_t *h)
 	uint32_t saved = h->crc32c, crc;
 
 	h->crc32c = 0;
-	crc = sds_crc32c(h, sizeof(*h));
+	crc = nvx_crc32c(h, sizeof(*h));
 	h->crc32c = saved;
 	return crc;
 }
 
 static uint64_t
-hdr_lba(const struct sds_layout *l, uint32_t slot)
+hdr_lba(const struct nvx_layout *l, uint32_t slot)
 {
 	return l->meta_start + slot;
 }
 
 static uint64_t
-area_lba(const struct sds_layout *l, uint64_t area_blocks, uint32_t slot)
+area_lba(const struct nvx_layout *l, uint64_t area_blocks, uint32_t slot)
 {
 	return l->meta_start + 2 + (uint64_t)slot * area_blocks;
 }
 
 static int
-is_tier0(const sds_superblock_t *sb)
+is_tier0(const nvx_superblock_t *sb)
 {
-	return (sb->flags & SDS_SB_TIER0) && sb->journal_blocks != 0 && sb->reactors != 0 && sb->meta_blocks >= 8;
+	return (sb->flags & NVX_SB_TIER0) && sb->journal_blocks != 0 && sb->reactors != 0 && sb->meta_blocks >= 8;
 }
 
 static int
-read_mounted(struct sds_blkdev *dev, sds_superblock_t *sb, struct sds_layout *l)
+read_mounted(struct nvx_blkdev *dev, nvx_superblock_t *sb, struct nvx_layout *l)
 {
-	struct sds_mount_info mi;
-	int rc = sds_mount(dev, sb, &mi);
+	struct nvx_mount_info mi;
+	int rc = nvx_mount(dev, sb, &mi);
 
 	if (rc) {
 		return rc;
@@ -210,13 +210,13 @@ read_mounted(struct sds_blkdev *dev, sds_superblock_t *sb, struct sds_layout *l)
 	if (!is_tier0(sb)) {
 		return -EMEDIUMTYPE; /* a pool starts on a disk with the Tier 0 journal and metadata regions */
 	}
-	sds_sb_to_layout(sb, l);
+	nvx_sb_to_layout(sb, l);
 	return 0;
 }
 
 /* Valid header in slot s of this Tier 0 disk, with a sane member table, or -EUCLEAN. */
 static int
-read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_layout *l, uint32_t s,
+read_hdr(struct nvx_blkdev *dev, const nvx_superblock_t *sb, const struct nvx_layout *l, uint32_t s,
 	 ckpt_hdr_t *h)
 {
 	uint64_t area = (l->meta_blocks - 2) / 2, slots = 0;
@@ -226,9 +226,9 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 	if (rc) {
 		return rc;
 	}
-	if (h->magic != SDS_CKPT_MAGIC || hdr_crc(h) != h->crc32c || h->slot != s ||
+	if (h->magic != NVX_CKPT_MAGIC || hdr_crc(h) != h->crc32c || h->slot != s ||
 	    memcmp(h->pool_uuid, sb->pool_uuid, 16) != 0 || h->image_blocks > area || h->ndisks == 0 ||
-	    h->ndisks > SDS_POOL_MAX_DISKS) {
+	    h->ndisks > NVX_POOL_MAX_DISKS) {
 		return -EUCLEAN;
 	}
 	for (uint32_t i = 0; i < h->ndisks; i++) {
@@ -242,7 +242,7 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 				return -EUCLEAN;
 			}
 		}
-		slots += (uint64_t)r->nslabs * SDS_EXTENTS_PER_SLAB;
+		slots += (uint64_t)r->nslabs * NVX_EXTENTS_PER_SLAB;
 	}
 	/*
 	 * The disk it was read from must be the primary (member 0) or the one metadata
@@ -251,11 +251,11 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 	for (uint32_t i = 0; i < h->ndisks; i++) {
 		const disk_rec_t *r = &h->disks[i];
 
-		if (i > 0 && (r->flags & SDS_SB_TIER0)) {
+		if (i > 0 && (r->flags & NVX_SB_TIER0)) {
 			mirrors++;
 		}
 		if (memcmp(r->disk_uuid, sb->disk_uuid, 16) == 0) {
-			self = (i == 0 || (r->flags & SDS_SB_TIER0)) && r->nslabs == sb->nslabs &&
+			self = (i == 0 || (r->flags & NVX_SB_TIER0)) && r->nslabs == sb->nslabs &&
 			       r->data_start == sb->data_start;
 		}
 	}
@@ -264,9 +264,9 @@ read_hdr(struct sds_blkdev *dev, const sds_superblock_t *sb, const struct sds_la
 
 /* ---------------------------------------------------------------- disks */
 static struct pdisk *
-slot_disk(struct sds_pool *p, uint64_t extent_id)
+slot_disk(struct nvx_pool *p, uint64_t extent_id)
 {
-	return &p->d[sds_ett_slot_disk(&p->ett, (uint32_t)(extent_id - 1))];
+	return &p->d[nvx_ett_slot_disk(&p->ett, (uint32_t)(extent_id - 1))];
 }
 
 static int
@@ -284,7 +284,7 @@ disk_flush(struct pdisk *d)
 /* ---------------------------------------------------------------- metadata members */
 /* Flush every member that holds the journal and checkpoints. */
 static int
-meta_flush(struct sds_pool *p)
+meta_flush(struct nvx_pool *p)
 {
 	int rc = 0;
 
@@ -298,7 +298,7 @@ meta_flush(struct sds_pool *p)
 static int
 jdev_write(void *ctx, uint64_t lba, uint32_t n, const void *buf)
 {
-	struct sds_pool *p = ctx;
+	struct nvx_pool *p = ctx;
 	int rc = 0;
 
 	for (uint32_t m = 0; m < p->nmeta && !rc; m++) {
@@ -312,7 +312,7 @@ jdev_write(void *ctx, uint64_t lba, uint32_t n, const void *buf)
 static int
 jdev_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 {
-	struct sds_pool *p = ctx;
+	struct nvx_pool *p = ctx;
 	struct pdisk *d = META(p, 0);
 
 	return d->dev->read(d->dev->ctx, d->l.journal_start + lba, n, buf);
@@ -326,7 +326,7 @@ jdev_flush(void *ctx)
 
 /* Write the same blocks at the same offset of every metadata member's meta region. */
 static int
-meta_write(struct sds_pool *p, uint64_t off, uint32_t n, const void *buf)
+meta_write(struct nvx_pool *p, uint64_t off, uint32_t n, const void *buf)
 {
 	int rc = 0;
 
@@ -340,7 +340,7 @@ meta_write(struct sds_pool *p, uint64_t off, uint32_t n, const void *buf)
 
 /* A mirror must have exactly the primary's journal ring and metadata area. */
 static int
-mirror_layout_ok(const struct sds_layout *t0, const struct sds_layout *m)
+mirror_layout_ok(const struct nvx_layout *t0, const struct nvx_layout *m)
 {
 	return m->journal_blocks == t0->journal_blocks && m->reactors == t0->reactors &&
 	       m->meta_blocks == t0->meta_blocks;
@@ -348,12 +348,12 @@ mirror_layout_ok(const struct sds_layout *t0, const struct sds_layout *m)
 
 /* After the members are attached: find the metadata mirror (a Tier 0 member other than 0). */
 static int
-setup_meta(struct sds_pool *p)
+setup_meta(struct nvx_pool *p)
 {
 	p->meta[0] = 0;
 	p->nmeta = 1;
 	for (uint32_t i = 1; i < p->ndisks; i++) {
-		if (!(p->d[i].sb.flags & SDS_SB_TIER0)) {
+		if (!(p->d[i].sb.flags & NVX_SB_TIER0)) {
 			continue;
 		}
 		if (p->nmeta == 2 || !mirror_layout_ok(&T0(p)->l, &p->d[i].l)) {
@@ -366,7 +366,7 @@ setup_meta(struct sds_pool *p)
 
 /* Flush every disk with data writes not yet flushed. */
 static int
-flush_data(struct sds_pool *p)
+flush_data(struct nvx_pool *p)
 {
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		if (p->d[i].unflushed) {
@@ -398,7 +398,7 @@ data_zero(struct pdisk *d, uint64_t lba, uint32_t n)
 	}
 	d->unflushed = 1;
 	d->write_ios++;
-	return sds_blkdev_write_zeroes(d->dev, lba, n);
+	return nvx_blkdev_write_zeroes(d->dev, lba, n);
 }
 
 /*
@@ -406,26 +406,26 @@ data_zero(struct pdisk *d, uint64_t lba, uint32_t n)
  * On failure nothing changes.
  */
 static int
-attach_disk(struct sds_pool *p, struct sds_blkdev *dev, const sds_superblock_t *sb)
+attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *sb)
 {
 	struct pdisk *d = &p->d[p->ndisks];
 	uint64_t *dirty;
 	int idx;
 
-	if (p->ndisks == SDS_POOL_MAX_DISKS) {
+	if (p->ndisks == NVX_POOL_MAX_DISKS) {
 		return -E2BIG;
 	}
 	memset(d, 0, sizeof(*d));
 	d->dev = dev;
 	d->sb = *sb;
-	sds_sb_to_layout(sb, &d->l);
-	d->bir = aligned_alloc(SDS_BLOCK_SIZE, d->l.bir_blocks * SDS_BLOCK_SIZE);
+	nvx_sb_to_layout(sb, &d->l);
+	d->bir = aligned_alloc(NVX_BLOCK_SIZE, d->l.bir_blocks * NVX_BLOCK_SIZE);
 	d->bir_dirty = calloc(div_up(d->l.bir_blocks, 8), 1);
 	if (!d->bir || !d->bir_dirty) {
 		goto nomem;
 	}
-	memset(d->bir, 0, d->l.bir_blocks * SDS_BLOCK_SIZE);
-	idx = sds_ett_add_disk(&p->ett, sb->nslabs * SDS_EXTENTS_PER_SLAB, sb->data_start, sb->disk_id, sb->media_tier);
+	memset(d->bir, 0, d->l.bir_blocks * NVX_BLOCK_SIZE);
+	idx = nvx_ett_add_disk(&p->ett, sb->nslabs * NVX_EXTENTS_PER_SLAB, sb->data_start, sb->disk_id, sb->media_tier);
 	if (idx < 0) {
 		free(d->bir);
 		free(d->bir_dirty);
@@ -433,13 +433,13 @@ attach_disk(struct sds_pool *p, struct sds_blkdev *dev, const sds_superblock_t *
 	}
 	dirty = realloc(p->dirty, (size_t)p->ett.n * sizeof(uint64_t));
 	if (!dirty) {
-		sds_ett_remove_last_disk(&p->ett);
+		nvx_ett_remove_last_disk(&p->ett);
 		goto nomem;
 	}
 	p->dirty = dirty;
 	dirty = realloc(p->touched, (size_t)p->ett.n * sizeof(uint64_t));
 	if (!dirty) {
-		sds_ett_remove_last_disk(&p->ett);
+		nvx_ett_remove_last_disk(&p->ett);
 		goto nomem;
 	}
 	p->touched = dirty;
@@ -454,14 +454,14 @@ nomem:
 }
 
 static void
-detach_last_disk(struct sds_pool *p)
+detach_last_disk(struct nvx_pool *p)
 {
 	struct pdisk *d = &p->d[p->ndisks - 1];
 
 	if (p->nmeta > 1 && p->meta[p->nmeta - 1] == p->ndisks - 1) {
 		p->nmeta--;
 	}
-	sds_ett_remove_last_disk(&p->ett);
+	nvx_ett_remove_last_disk(&p->ett);
 	free(d->bir);
 	free(d->bir_dirty);
 	memset(d, 0, sizeof(*d));
@@ -470,9 +470,9 @@ detach_last_disk(struct sds_pool *p)
 
 /* ---------------------------------------------------------------- volumes */
 static struct vol *
-vol_get(struct sds_pool *p, uint64_t id)
+vol_get(struct nvx_pool *p, uint64_t id)
 {
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (p->vols[i].used && p->vols[i].id == id) {
 			return &p->vols[i];
 		}
@@ -481,9 +481,9 @@ vol_get(struct sds_pool *p, uint64_t id)
 }
 
 static struct vol *
-vol_slot(struct sds_pool *p)
+vol_slot(struct nvx_pool *p)
 {
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (!p->vols[i].used) {
 			return &p->vols[i];
 		}
@@ -497,10 +497,10 @@ vol_slot(struct sds_pool *p)
  * checkpoint) and releases its own parent, and so on up the chain.
  */
 static int
-unref(struct sds_pool *p, uint64_t id)
+unref(struct nvx_pool *p, uint64_t id)
 {
 	while (id) {
-		sds_ett_entry_t *e = sds_ett_get(&p->ett, id);
+		nvx_ett_entry_t *e = nvx_ett_get(&p->ett, id);
 		uint64_t parent;
 
 		if (!e || e->refcount == 0) {
@@ -512,7 +512,7 @@ unref(struct sds_pool *p, uint64_t id)
 		parent = e->parent_extent_id;
 		p->dirty[id - 1] = 0;
 		p->touched[id - 1] = 0;
-		sds_ett_free(&p->ett, id);
+		nvx_ett_free(&p->ett, id);
 		id = parent;
 	}
 	return 0;
@@ -520,12 +520,12 @@ unref(struct sds_pool *p, uint64_t id)
 
 /* Parent hops from e to the end of its chain; -EUCLEAN if broken or too long. */
 static int
-chain_depth(struct sds_pool *p, const sds_ett_entry_t *e)
+chain_depth(struct nvx_pool *p, const nvx_ett_entry_t *e)
 {
 	int d = 0;
 
 	while (e->parent_extent_id) {
-		if (++d > (int)SDS_COW_MAX_DEPTH || !(e = sds_ett_get(&p->ett, e->parent_extent_id))) {
+		if (++d > (int)NVX_COW_MAX_DEPTH || !(e = nvx_ett_get(&p->ett, e->parent_extent_id))) {
 			return -EUCLEAN;
 		}
 	}
@@ -538,7 +538,7 @@ chain_depth(struct sds_pool *p, const sds_ett_entry_t *e)
  * deallocated at some level).
  */
 static int
-grain_src(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, sds_ett_entry_t **src)
+grain_src(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g, nvx_ett_entry_t **src)
 {
 	uint64_t bit = 1ull << g;
 
@@ -553,7 +553,7 @@ grain_src(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, sds_ett_entry_t **
 		if (!e->parent_extent_id) {
 			break;
 		}
-		if (hop == SDS_COW_MAX_DEPTH || !(e = sds_ett_get(&p->ett, e->parent_extent_id))) {
+		if (hop == NVX_COW_MAX_DEPTH || !(e = nvx_ett_get(&p->ett, e->parent_extent_id))) {
 			return -EUCLEAN;
 		}
 	}
@@ -562,7 +562,7 @@ grain_src(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, sds_ett_entry_t **
 }
 
 struct refcnt {
-	struct sds_pool *p;
+	struct nvx_pool *p;
 	uint32_t *cnt;            /* references found, per slot */
 	uint16_t *last;           /* index + 1 of the last volume that mapped the slot */
 	uint16_t vi;
@@ -575,7 +575,7 @@ refcnt_visit(void *ctx, uint32_t key, uint64_t extent_id)
 {
 	struct refcnt *c = ctx;
 
-	if (key >= c->nlext || !sds_ett_get(&c->p->ett, extent_id) || c->last[extent_id - 1] == c->vi) {
+	if (key >= c->nlext || !nvx_ett_get(&c->p->ett, extent_id) || c->last[extent_id - 1] == c->vi) {
 		return -EUCLEAN; /* outside the volume, dangling, or mapped twice by one volume */
 	}
 	c->last[extent_id - 1] = c->vi;
@@ -589,7 +589,7 @@ refcnt_visit(void *ctx, uint32_t key, uint64_t extent_id)
  * within bounds, and in use (refcount > 0 means referenced: no leaks).
  */
 static int
-check_refs(struct sds_pool *p)
+check_refs(struct nvx_pool *p)
 {
 	struct refcnt c = { .p = p };
 	int rc = 0;
@@ -600,27 +600,27 @@ check_refs(struct sds_pool *p)
 		rc = -ENOMEM;
 		goto out;
 	}
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES && !rc; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES && !rc; i++) {
 		if (p->vols[i].used) {
 			c.vi = (uint16_t)(i + 1);
-			c.nlext = (uint32_t)div_up(p->vols[i].size_blocks, SDS_EXTENT_BLOCKS);
-			rc = sds_bpt_walk(&p->vols[i].map, refcnt_visit, &c);
+			c.nlext = (uint32_t)div_up(p->vols[i].size_blocks, NVX_EXTENT_BLOCKS);
+			rc = nvx_bpt_walk(&p->vols[i].map, refcnt_visit, &c);
 		}
 	}
 	for (uint32_t i = 0; i < p->ett.n && !rc; i++) {
-		const sds_ett_entry_t *e = &p->ett.e[i];
+		const nvx_ett_entry_t *e = &p->ett.e[i];
 
-		if (!(e->flags & SDS_ETT_VALID)) {
+		if (!(e->flags & NVX_ETT_VALID)) {
 			continue;
 		}
-		if (!sds_ett_entry_consistent(&p->ett, i) || chain_depth(p, e) < 0) {
+		if (!nvx_ett_entry_consistent(&p->ett, i) || chain_depth(p, e) < 0) {
 			rc = -EUCLEAN;
 		} else if (e->parent_extent_id) {
 			c.cnt[e->parent_extent_id - 1]++;
 		}
 	}
 	for (uint32_t i = 0; i < p->ett.n && !rc; i++) {
-		if ((p->ett.e[i].flags & SDS_ETT_VALID) && p->ett.e[i].refcount != c.cnt[i]) {
+		if ((p->ett.e[i].flags & NVX_ETT_VALID) && p->ett.e[i].refcount != c.cnt[i]) {
 			rc = -EUCLEAN;
 		}
 	}
@@ -634,7 +634,7 @@ out:
 static void
 bir_set(struct pdisk *d, uint64_t lba, uint32_t crc)
 {
-	uint64_t page = lba * 4 / SDS_BLOCK_SIZE;
+	uint64_t page = lba * 4 / NVX_BLOCK_SIZE;
 
 	d->bir[lba] = crc;
 	d->bir_dirty[page / 8] |= (uint8_t)(1u << (page % 8));
@@ -657,7 +657,7 @@ bir_flush_pages(struct pdisk *d)
 			continue;
 		}
 		rc = d->dev->write(d->dev->ctx, d->l.bir_start + pg, (uint32_t)run,
-				   (const uint8_t *)d->bir + pg * SDS_BLOCK_SIZE);
+				   (const uint8_t *)d->bir + pg * NVX_BLOCK_SIZE);
 		if (rc) {
 			return rc;
 		}
@@ -677,31 +677,31 @@ img_put_page(void *ctx, uint64_t page_no, const void *page)
 {
 	struct img_put *ip = ctx;
 
-	memcpy(ip->img + (ip->tree_off + page_no) * SDS_BLOCK_SIZE, page, SDS_BLOCK_SIZE);
+	memcpy(ip->img + (ip->tree_off + page_no) * NVX_BLOCK_SIZE, page, NVX_BLOCK_SIZE);
 	return 0;
 }
 
 /* Image size for an extent table of ett_n slots and the current volumes. */
 static uint64_t
-image_blocks(struct sds_pool *p, uint64_t ett_n)
+image_blocks(struct nvx_pool *p, uint64_t ett_n)
 {
 	uint64_t tree_pages = 0;
 
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (p->vols[i].used) {
-			tree_pages += sds_bpt_pages(&p->vols[i].map);
+			tree_pages += nvx_bpt_pages(&p->vols[i].map);
 		}
 	}
-	return div_up(ett_n, SDS_ETT_PER_BLOCK) + div_up(p->nvols, VOLS_PER_BLOCK) + tree_pages;
+	return div_up(ett_n, NVX_ETT_PER_BLOCK) + div_up(p->nvols, VOLS_PER_BLOCK) + tree_pages;
 }
 
 /* Grains of slot i the next checkpoint carries: written this epoch, still owned. */
 static uint64_t
-carry_bits(struct sds_pool *p, uint32_t i)
+carry_bits(struct nvx_pool *p, uint32_t i)
 {
-	const sds_ett_entry_t *e = &p->ett.e[i];
+	const nvx_ett_entry_t *e = &p->ett.e[i];
 
-	return (e->flags & SDS_ETT_VALID) ? p->touched[i] & e->owned_grains : 0;
+	return (e->flags & NVX_ETT_VALID) ? p->touched[i] & e->owned_grains : 0;
 }
 
 /*
@@ -710,7 +710,7 @@ carry_bits(struct sds_pool *p, uint32_t i)
  * they just need a DIRTY record again before their next overwrite.
  */
 static void
-select_carry(struct sds_pool *p)
+select_carry(struct nvx_pool *p)
 {
 	uint64_t budget = p->carry_max;
 
@@ -737,7 +737,7 @@ select_carry(struct sds_pool *p)
 }
 
 static uint32_t
-carry_count(struct sds_pool *p)
+carry_count(struct nvx_pool *p)
 {
 	uint32_t n = 0;
 
@@ -748,10 +748,10 @@ carry_count(struct sds_pool *p)
 }
 
 static int
-write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstart)
+write_checkpoint(struct nvx_pool *p, uint64_t gen, uint32_t slot, uint64_t jstart)
 {
 	struct pdisk *t0 = T0(p);
-	uint64_t ett_blocks = div_up(p->ett.n, SDS_ETT_PER_BLOCK);
+	uint64_t ett_blocks = div_up(p->ett.n, NVX_ETT_PER_BLOCK);
 	uint64_t vol_blocks = div_up(p->nvols, VOLS_PER_BLOCK), img_blocks, page = 0;
 	struct img_put ip;
 	ckpt_hdr_t *h = NULL;
@@ -768,25 +768,25 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 	if (img_blocks > p->area_blocks) {
 		return -ENOSPC; /* metadata area too small for this pool */
 	}
-	img = aligned_alloc(SDS_BLOCK_SIZE, img_blocks * SDS_BLOCK_SIZE);
-	h = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+	img = aligned_alloc(NVX_BLOCK_SIZE, img_blocks * NVX_BLOCK_SIZE);
+	h = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 	if (!img || !h) {
 		rc = -ENOMEM;
 		goto out;
 	}
-	memset(img, 0, img_blocks * SDS_BLOCK_SIZE);
+	memset(img, 0, img_blocks * NVX_BLOCK_SIZE);
 	for (uint64_t b = 0; b < ett_blocks; b++) {
-		uint64_t first = b * SDS_ETT_PER_BLOCK, cnt = p->ett.n - first;
+		uint64_t first = b * NVX_ETT_PER_BLOCK, cnt = p->ett.n - first;
 
-		if (cnt > SDS_ETT_PER_BLOCK) {
-			cnt = SDS_ETT_PER_BLOCK;
+		if (cnt > NVX_ETT_PER_BLOCK) {
+			cnt = NVX_ETT_PER_BLOCK;
 		}
-		memcpy(img + b * SDS_BLOCK_SIZE, &p->ett.e[first], cnt * sizeof(sds_ett_entry_t));
+		memcpy(img + b * NVX_BLOCK_SIZE, &p->ett.e[first], cnt * sizeof(nvx_ett_entry_t));
 	}
-	vr = (vol_rec_t *)(img + ett_blocks * SDS_BLOCK_SIZE);
+	vr = (vol_rec_t *)(img + ett_blocks * NVX_BLOCK_SIZE);
 	ip.img = img;
 	ip.tree_off = ett_blocks + vol_blocks;
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		struct vol *v = &p->vols[i];
 		uint64_t root_page;
 
@@ -795,13 +795,13 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		}
 		vr[vi].id = v->id;
 		vr[vi].size_blocks = v->size_blocks;
-		vr[vi].npages = sds_bpt_pages(&v->map);
+		vr[vi].npages = nvx_bpt_pages(&v->map);
 		vr[vi].nentries = v->map.nentries;
 		vr[vi].tier = v->tier;
 		vr[vi].vflags = (v->snap ? VOL_SNAPSHOT : 0) | (v->thick ? VOL_THICK : 0);
 		vr[vi].origin_id = v->origin;
 		memcpy(vr[vi].name, v->name, sizeof(v->name));
-		rc = sds_bpt_save(&v->map, v->id, gen, page, img_put_page, &ip, &root_page);
+		rc = nvx_bpt_save(&v->map, v->id, gen, page, img_put_page, &ip, &root_page);
 		if (rc) {
 			goto out;
 		}
@@ -809,7 +809,7 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		page += vr[vi].npages;
 		vi++;
 	}
-	cr = (carry_rec_t *)(img + (ett_blocks + vol_blocks + page) * SDS_BLOCK_SIZE);
+	cr = (carry_rec_t *)(img + (ett_blocks + vol_blocks + page) * NVX_BLOCK_SIZE);
 	for (uint32_t i = 0; i < p->ett.n; i++) {
 		uint64_t m = carry_bits(p, i);
 
@@ -829,7 +829,7 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		goto out;
 	}
 	memset(h, 0, sizeof(*h));
-	h->magic = SDS_CKPT_MAGIC;
+	h->magic = NVX_CKPT_MAGIC;
 	h->generation = gen;
 	h->journal_start_seq = jstart;
 	memcpy(h->pool_uuid, t0->sb.pool_uuid, 16);
@@ -843,7 +843,7 @@ write_checkpoint(struct sds_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 	h->image_blocks = img_blocks;
 	h->carry_entries = ncarry;
 	h->carry_blocks = (uint32_t)carry_blocks;
-	h->image_crc = sds_crc32c(img, img_blocks * SDS_BLOCK_SIZE);
+	h->image_crc = nvx_crc32c(img, img_blocks * NVX_BLOCK_SIZE);
 	h->ndisks = p->ndisks;
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		disk_rec_t *r = &h->disks[i];
@@ -874,10 +874,10 @@ out:
 }
 
 int
-sds_pool_checkpoint(struct sds_pool *p)
+nvx_pool_checkpoint(struct nvx_pool *p)
 {
 	uint32_t slot = 1 - p->cur_slot;
-	uint64_t jstart = sds_journal_next_seq(&p->j);
+	uint64_t jstart = nvx_journal_next_seq(&p->j);
 	int rc;
 
 	if (p->failed) {
@@ -885,7 +885,7 @@ sds_pool_checkpoint(struct sds_pool *p)
 	}
 	select_carry(p);
 	/* 1. Everything acknowledged so far, data (all disks) and journal, becomes durable. */
-	rc = sds_journal_commit(&p->j);
+	rc = nvx_journal_commit(&p->j);
 	for (uint32_t i = 0; i < p->ndisks && !rc; i++) {
 		rc = disk_flush(&p->d[i]);
 	}
@@ -912,7 +912,7 @@ sds_pool_checkpoint(struct sds_pool *p)
 	p->cur_slot = slot;
 	p->npend = 0;          /* the image records those grains as owned */
 	p->marks_unsynced = 0; /* step 1 flushed them */
-	sds_journal_reset(&p->j, p->generation, jstart);
+	nvx_journal_reset(&p->j, p->generation, jstart);
 	/* The new epoch may overwrite what the image carried without journaling again. */
 	for (uint32_t i = 0; i < p->ett.n; i++) {
 		p->dirty[i] = carry_bits(p, i);
@@ -922,16 +922,16 @@ sds_pool_checkpoint(struct sds_pool *p)
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		memset(p->d[i].bir_dirty, 0, div_up(p->d[i].l.bir_blocks, 8));
 	}
-	sds_ett_release_deferred(&p->ett);
+	nvx_ett_release_deferred(&p->ett);
 	p->st.checkpoints++;
 	return 0;
 }
 
 static int
-jappend(struct sds_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16, uint64_t b, uint64_t c)
+jappend(struct nvx_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16, uint64_t b, uint64_t c)
 {
-	sds_jrec_t r = { .type = type, .u16 = u16, .u32 = u32, .a = a, .b = b, .c = c };
-	int rc = sds_journal_append(&p->j, &r);
+	nvx_jrec_t r = { .type = type, .u16 = u16, .u32 = u32, .a = a, .b = b, .c = c };
+	int rc = nvx_journal_append(&p->j, &r);
 
 	if (rc == -ENOSPC) {
 		/*
@@ -939,9 +939,9 @@ jappend(struct sds_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16
 		 * again in the new epoch. Records are idempotent, and a DIRTY mark must be in
 		 * the epoch whose recovery will rescan the grain.
 		 */
-		rc = sds_pool_checkpoint(p);
+		rc = nvx_pool_checkpoint(p);
 		if (!rc) {
-			rc = sds_journal_append(&p->j, &r);
+			rc = nvx_journal_append(&p->j, &r);
 		}
 	}
 	if (rc) {
@@ -952,16 +952,16 @@ jappend(struct sds_pool *p, uint8_t type, uint64_t a, uint32_t u32, uint16_t u16
 
 /* ---------------------------------------------------------------- create / open / close */
 static int
-pool_alloc(struct sds_blkdev *dev, const sds_superblock_t *sb, struct sds_pool **out)
+pool_alloc(struct nvx_blkdev *dev, const nvx_superblock_t *sb, struct nvx_pool **out)
 {
-	struct sds_pool *p = calloc(1, sizeof(*p));
+	struct nvx_pool *p = calloc(1, sizeof(*p));
 	uint64_t ring_blocks;
 	int rc;
 
 	if (!p) {
 		return -ENOMEM;
 	}
-	sds_ett_init(&p->ett);
+	nvx_ett_init(&p->ett);
 	rc = attach_disk(p, dev, sb);
 	if (rc) {
 		free(p);
@@ -969,21 +969,21 @@ pool_alloc(struct sds_blkdev *dev, const sds_superblock_t *sb, struct sds_pool *
 	}
 	ring_blocks = T0(p)->l.journal_blocks / T0(p)->l.reactors;
 	p->area_blocks = (T0(p)->l.meta_blocks - 2) / 2;
-	p->grain = aligned_alloc(SDS_BLOCK_SIZE, SDS_GRAIN_BLOCKS * SDS_BLOCK_SIZE);
+	p->grain = aligned_alloc(NVX_BLOCK_SIZE, NVX_GRAIN_BLOCKS * NVX_BLOCK_SIZE);
 	{
-		static const uint8_t zero_block[SDS_BLOCK_SIZE];
+		static const uint8_t zero_block[NVX_BLOCK_SIZE];
 
-		p->crc_zero = sds_crc32c(zero_block, SDS_BLOCK_SIZE);
+		p->crc_zero = nvx_crc32c(zero_block, NVX_BLOCK_SIZE);
 	}
 	p->meta[0] = 0;
 	p->nmeta = 1;
-	p->jdev = (struct sds_blkdev) {
+	p->jdev = (struct nvx_blkdev) {
 		.ctx = p, .num_blocks = T0(p)->l.journal_blocks,
 		.read = jdev_read, .write = jdev_write, .flush = jdev_flush,
 	};
-	rc = !p->grain ? -ENOMEM : sds_journal_init(&p->j, &p->jdev, 0, ring_blocks, 0, pool_tag(sb));
+	rc = !p->grain ? -ENOMEM : nvx_journal_init(&p->j, &p->jdev, 0, ring_blocks, 0, pool_tag(sb));
 	if (rc) {
-		sds_pool_abandon(p);
+		nvx_pool_abandon(p);
 		return rc;
 	}
 	p->ckpt_thresh = ring_blocks / 2;
@@ -994,11 +994,11 @@ pool_alloc(struct sds_blkdev *dev, const sds_superblock_t *sb, struct sds_pool *
 }
 
 int
-sds_pool_create(struct sds_blkdev *dev)
+nvx_pool_create(struct nvx_blkdev *dev)
 {
-	sds_superblock_t sb;
-	struct sds_layout l;
-	struct sds_pool *p;
+	nvx_superblock_t sb;
+	struct nvx_layout l;
+	struct nvx_pool *p;
 	ckpt_hdr_t *old;
 	uint64_t gen = 0;
 	int rc = read_mounted(dev, &sb, &l);
@@ -1011,9 +1011,9 @@ sds_pool_create(struct sds_blkdev *dev)
 		return rc;
 	}
 	/* Continue past any earlier pool's generations so its journal blocks never replay. */
-	old = aligned_alloc(SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+	old = aligned_alloc(NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 	if (!old) {
-		sds_pool_abandon(p);
+		nvx_pool_abandon(p);
 		return -ENOMEM;
 	}
 	for (uint32_t s = 0; s < 2; s++) {
@@ -1028,13 +1028,13 @@ sds_pool_create(struct sds_blkdev *dev)
 	rc = write_checkpoint(p, gen + 1, 0, 1);
 	if (!rc) {
 		/* Invalidate slot 1 so an old header there cannot win. */
-		memset(p->grain, 0, SDS_BLOCK_SIZE);
+		memset(p->grain, 0, NVX_BLOCK_SIZE);
 		rc = dev->write(dev->ctx, hdr_lba(&l, 1), 1, p->grain);
 	}
 	if (!rc) {
 		rc = dev->flush(dev->ctx);
 	}
-	sds_pool_abandon(p);
+	nvx_pool_abandon(p);
 	return rc;
 }
 
@@ -1048,15 +1048,15 @@ img_get_page(void *ctx, uint64_t page_no, void *page)
 {
 	struct img_get *ig = ctx;
 
-	memcpy(page, ig->img + (ig->tree_off + page_no) * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE);
+	memcpy(page, ig->img + (ig->tree_off + page_no) * NVX_BLOCK_SIZE, NVX_BLOCK_SIZE);
 	return 0;
 }
 
 static int
-load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
+load_image(struct nvx_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 {
 	struct pdisk *t0 = &p->d[leg];
-	uint8_t *img = aligned_alloc(SDS_BLOCK_SIZE, (h->image_blocks ? h->image_blocks : 1) * SDS_BLOCK_SIZE);
+	uint8_t *img = aligned_alloc(NVX_BLOCK_SIZE, (h->image_blocks ? h->image_blocks : 1) * NVX_BLOCK_SIZE);
 	const vol_rec_t *vr;
 	struct img_get ig;
 	uint64_t pages_seen = 0;
@@ -1070,28 +1070,28 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 		goto out;
 	}
 	rc = -EUCLEAN;
-	if (sds_crc32c(img, h->image_blocks * SDS_BLOCK_SIZE) != h->image_crc ||
-	    h->ett_slots != p->ett.n || h->ett_blocks != div_up(p->ett.n, SDS_ETT_PER_BLOCK) ||
-	    h->nvols > SDS_MAX_VOLUMES || h->vol_blocks != div_up(h->nvols, VOLS_PER_BLOCK) ||
+	if (nvx_crc32c(img, h->image_blocks * NVX_BLOCK_SIZE) != h->image_crc ||
+	    h->ett_slots != p->ett.n || h->ett_blocks != div_up(p->ett.n, NVX_ETT_PER_BLOCK) ||
+	    h->nvols > NVX_MAX_VOLUMES || h->vol_blocks != div_up(h->nvols, VOLS_PER_BLOCK) ||
 	    h->carry_entries > p->ett.n || h->carry_blocks != div_up(h->carry_entries, CARRY_PER_BLOCK) ||
 	    (uint64_t)h->ett_blocks + h->vol_blocks + h->tree_pages + h->carry_blocks != h->image_blocks) {
 		goto out;
 	}
 	for (uint64_t b = 0; b < h->ett_blocks; b++) {
-		uint64_t first = b * SDS_ETT_PER_BLOCK, cnt = p->ett.n - first;
+		uint64_t first = b * NVX_ETT_PER_BLOCK, cnt = p->ett.n - first;
 
-		if (cnt > SDS_ETT_PER_BLOCK) {
-			cnt = SDS_ETT_PER_BLOCK;
+		if (cnt > NVX_ETT_PER_BLOCK) {
+			cnt = NVX_ETT_PER_BLOCK;
 		}
-		memcpy(&p->ett.e[first], img + b * SDS_BLOCK_SIZE, cnt * sizeof(sds_ett_entry_t));
+		memcpy(&p->ett.e[first], img + b * NVX_BLOCK_SIZE, cnt * sizeof(nvx_ett_entry_t));
 	}
 	for (uint32_t i = 0; i < p->ett.n; i++) {
-		if ((p->ett.e[i].flags & SDS_ETT_VALID) && !sds_ett_entry_consistent(&p->ett, i)) {
+		if ((p->ett.e[i].flags & NVX_ETT_VALID) && !nvx_ett_entry_consistent(&p->ett, i)) {
 			goto out;
 		}
 	}
-	sds_ett_rebuild_free(&p->ett);
-	vr = (const vol_rec_t *)(img + (uint64_t)h->ett_blocks * SDS_BLOCK_SIZE);
+	nvx_ett_rebuild_free(&p->ett);
+	vr = (const vol_rec_t *)(img + (uint64_t)h->ett_blocks * NVX_BLOCK_SIZE);
 	ig.img = img;
 	ig.tree_off = (uint64_t)h->ett_blocks + h->vol_blocks;
 	for (uint32_t i = 0; i < h->nvols; i++) {
@@ -1099,11 +1099,11 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 
 		if (vr[i].id == 0 || vr[i].id >= h->next_vol_id || vr[i].name[sizeof(vr[i].name) - 1] != '\0' ||
 		    vr[i].npages == 0 || pages_seen + vr[i].npages > h->tree_pages || vol_get(p, vr[i].id) ||
-		    (vr[i].tier > SDS_TIER_HDD && vr[i].tier != SDS_TIER_ANY) ||
+		    (vr[i].tier > NVX_TIER_HDD && vr[i].tier != NVX_TIER_ANY) ||
 		    (vr[i].vflags & ~(VOL_SNAPSHOT | VOL_THICK)) || vr[i].origin_id >= h->next_vol_id) {
 			goto out;
 		}
-		rc = sds_bpt_load(&v->map, vr[i].id, pages_seen, vr[i].npages, vr[i].root_page, img_get_page, &ig);
+		rc = nvx_bpt_load(&v->map, vr[i].id, pages_seen, vr[i].npages, vr[i].root_page, img_get_page, &ig);
 		if (rc) {
 			goto out;
 		}
@@ -1129,16 +1129,16 @@ load_image(struct sds_pool *p, const ckpt_hdr_t *h, uint32_t leg)
 	memset(p->dirty, 0, (size_t)p->ett.n * sizeof(uint64_t));
 	{
 		const carry_rec_t *cr = (const carry_rec_t *)(img + ((uint64_t)h->ett_blocks + h->vol_blocks +
-								       h->tree_pages) * SDS_BLOCK_SIZE);
+								       h->tree_pages) * NVX_BLOCK_SIZE);
 
 		for (uint32_t i = 0; i < h->carry_entries; i++) {
-			const sds_ett_entry_t *e;
+			const nvx_ett_entry_t *e;
 
 			if (cr[i].slot >= p->ett.n) {
 				goto out;
 			}
 			e = &p->ett.e[cr[i].slot];
-			if (!(e->flags & SDS_ETT_VALID) || (cr[i].grains & ~e->owned_grains) || !cr[i].grains) {
+			if (!(e->flags & NVX_ETT_VALID) || (cr[i].grains & ~e->owned_grains) || !cr[i].grains) {
 				goto out;
 			}
 			p->dirty[cr[i].slot] = cr[i].grains;
@@ -1154,35 +1154,35 @@ out:
 }
 
 static int
-replay_rec(void *ctx, const sds_jrec_t *r)
+replay_rec(void *ctx, const nvx_jrec_t *r)
 {
-	struct sds_pool *p = ctx;
-	sds_ett_entry_t *e;
+	struct nvx_pool *p = ctx;
+	nvx_ett_entry_t *e;
 	struct vol *v;
 	uint64_t cur;
 
 	switch (r->type) {
 	case J_MAP_NEW:
 		v = vol_get(p, r->a);
-		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, SDS_EXTENT_BLOCKS) ||
-		    (sds_bpt_lookup(&v->map, r->u32, &cur) == 0 && cur != r->b) || sds_ett_set_alloc(&p->ett, r->b)) {
+		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, NVX_EXTENT_BLOCKS) ||
+		    (nvx_bpt_lookup(&v->map, r->u32, &cur) == 0 && cur != r->b) || nvx_ett_set_alloc(&p->ett, r->b)) {
 			return -EUCLEAN;
 		}
-		return sds_bpt_insert(&v->map, r->u32, r->b);
+		return nvx_bpt_insert(&v->map, r->u32, r->b);
 	case J_COW:
 		/*
 		 * The parent loses this map reference and gains the child's: its refcount is
 		 * unchanged. Idempotent: the map may already point at the child.
 		 */
 		v = vol_get(p, r->a);
-		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, SDS_EXTENT_BLOCKS) ||
-		    sds_bpt_lookup(&v->map, r->u32, &cur) != 0 || (cur != r->b && cur != r->c) ||
-		    !sds_ett_get(&p->ett, r->c) || sds_ett_set_alloc_child(&p->ett, r->b, r->c)) {
+		if (!v || v->snap || (uint64_t)r->u32 >= div_up(v->size_blocks, NVX_EXTENT_BLOCKS) ||
+		    nvx_bpt_lookup(&v->map, r->u32, &cur) != 0 || (cur != r->b && cur != r->c) ||
+		    !nvx_ett_get(&p->ett, r->c) || nvx_ett_set_alloc_child(&p->ett, r->b, r->c)) {
 			return -EUCLEAN;
 		}
-		return sds_bpt_insert(&v->map, r->u32, r->b);
+		return nvx_bpt_insert(&v->map, r->u32, r->b);
 	case J_UNPARENT:
-		e = sds_ett_get(&p->ett, r->a);
+		e = nvx_ett_get(&p->ett, r->a);
 		if (!e || (e->parent_extent_id != r->b && e->parent_extent_id != 0)) {
 			return -EUCLEAN;
 		}
@@ -1193,8 +1193,8 @@ replay_rec(void *ctx, const sds_jrec_t *r)
 		return unref(p, r->b);
 	case J_OWN:
 	case J_DIRTY:
-		e = sds_ett_get(&p->ett, r->a);
-		if (!e || r->u16 >= SDS_GRAINS_PER_EXT) {
+		e = nvx_ett_get(&p->ett, r->a);
+		if (!e || r->u16 >= NVX_GRAINS_PER_EXT) {
 			return -EUCLEAN;
 		}
 		if (r->type == J_OWN) {
@@ -1203,7 +1203,7 @@ replay_rec(void *ctx, const sds_jrec_t *r)
 		p->dirty[r->a - 1] |= 1ull << r->u16;
 		return 0;
 	case J_DIRTY_EXT:
-		if (!sds_ett_get(&p->ett, r->a)) {
+		if (!nvx_ett_get(&p->ett, r->a)) {
 			return -EUCLEAN;
 		}
 		p->dirty[r->a - 1] |= r->b;
@@ -1215,31 +1215,31 @@ replay_rec(void *ctx, const sds_jrec_t *r)
 
 /* Recompute the CRC of every block in grains that may have changed since the checkpoint. */
 static int
-rescan_dirty(struct sds_pool *p, uint64_t *grains)
+rescan_dirty(struct nvx_pool *p, uint64_t *grains)
 {
 	*grains = 0;
 	for (uint32_t i = 0; i < p->ett.n; i++) {
-		sds_ett_entry_t *e = &p->ett.e[i];
+		nvx_ett_entry_t *e = &p->ett.e[i];
 		uint64_t m = p->dirty[i] & e->owned_grains;
 		struct pdisk *d;
 
-		if (!(e->flags & SDS_ETT_VALID) || !m) {
+		if (!(e->flags & NVX_ETT_VALID) || !m) {
 			continue;
 		}
 		d = slot_disk(p, e->extent_id);
 		for (uint32_t g = 0; m; g++, m >>= 1) {
-			uint64_t lba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
+			uint64_t lba = e->phys_ref + (uint64_t)g * NVX_GRAIN_BLOCKS;
 			int rc;
 
 			if (!(m & 1)) {
 				continue;
 			}
-			rc = d->dev->read(d->dev->ctx, lba, SDS_GRAIN_BLOCKS, p->grain);
+			rc = d->dev->read(d->dev->ctx, lba, NVX_GRAIN_BLOCKS, p->grain);
 			if (rc) {
 				return rc;
 			}
-			for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
-				bir_set(d, lba + b, sds_crc32c(p->grain + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+			for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
+				bir_set(d, lba + b, nvx_crc32c(p->grain + (size_t)b * NVX_BLOCK_SIZE, NVX_BLOCK_SIZE));
 			}
 			(*grains)++;
 		}
@@ -1257,8 +1257,8 @@ now_ms(void)
 }
 
 struct candidate {
-	struct sds_blkdev *dev;
-	sds_superblock_t sb;
+	struct nvx_blkdev *dev;
+	nvx_superblock_t sb;
 	int member;
 };
 
@@ -1270,9 +1270,9 @@ struct candidate {
  */
 static int
 open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const ckpt_hdr_t *h,
-	      struct sds_pool **out, struct sds_recovery_stats *rs, int *bad_image)
+	      struct nvx_pool **out, struct nvx_recovery_stats *rs, int *bad_image)
 {
-	struct sds_pool *p;
+	struct nvx_pool *p;
 	uint32_t legidx = 0;
 	int rc;
 
@@ -1301,7 +1301,7 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 		}
 		if (c[i].sb.nslabs != r->nslabs || c[i].sb.data_start != r->data_start ||
 		    c[i].sb.disk_id != r->disk_id || c[i].sb.media_tier != r->media_tier ||
-		    (c[i].sb.flags & SDS_SB_TIER0) != (r->flags & SDS_SB_TIER0)) {
+		    (c[i].sb.flags & NVX_SB_TIER0) != (r->flags & NVX_SB_TIER0)) {
 			rc = -EUCLEAN;
 			goto fail;
 		}
@@ -1327,7 +1327,7 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 	*out = p;
 	return 0;
 fail:
-	sds_pool_abandon(p);
+	nvx_pool_abandon(p);
 	return rc;
 }
 
@@ -1339,7 +1339,7 @@ struct hcopy {
 };
 
 static int
-jcount(void *ctx, const sds_jrec_t *r)
+jcount(void *ctx, const nvx_jrec_t *r)
 {
 	(void)ctx;
 	(void)r;
@@ -1352,16 +1352,16 @@ jcount(void *ctx, const sds_jrec_t *r)
  * longest prefix holds all of them; a copy that is shorter lost blocks (torn or corrupt).
  */
 static uint32_t
-pick_journal(struct sds_pool *p, uint64_t start_seq)
+pick_journal(struct nvx_pool *p, uint64_t start_seq)
 {
 	uint32_t best = 0;
 	uint64_t best_seq = 0;
 
 	for (uint32_t m = 0; m < p->nmeta; m++) {
 		struct pdisk *d = META(p, m);
-		struct sds_jreplay_stats js;
+		struct nvx_jreplay_stats js;
 
-		if (sds_journal_replay(d->dev, d->l.journal_start, p->j.ring_blocks, 0, pool_tag(&T0(p)->sb),
+		if (nvx_journal_replay(d->dev, d->l.journal_start, p->j.ring_blocks, 0, pool_tag(&T0(p)->sb),
 				       p->generation, start_seq, jcount, NULL, &js) != 0) {
 			continue;
 		}
@@ -1374,14 +1374,14 @@ pick_journal(struct sds_pool *p, uint64_t start_seq)
 }
 
 int
-sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_pool_opts *opts,
-	      struct sds_pool **out, struct sds_recovery_stats *rs)
+nvx_pool_open(struct nvx_blkdev *const *devs, uint32_t ndevs, const struct nvx_pool_opts *opts,
+	      struct nvx_pool **out, struct nvx_recovery_stats *rs)
 {
 	uint64_t t0ms = now_ms();
-	struct sds_recovery_stats local;
-	struct sds_jreplay_stats js;
+	struct nvx_recovery_stats local;
+	struct nvx_jreplay_stats js;
 	struct candidate *c = NULL;
-	struct sds_pool *p = NULL;
+	struct nvx_pool *p = NULL;
 	struct hcopy *hc = NULL;
 	const ckpt_hdr_t *hsel = NULL;
 	uint8_t *hbuf = NULL;
@@ -1397,7 +1397,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	}
 	c = calloc(ndevs, sizeof(*c));
 	hc = calloc(2 * (size_t)ndevs, sizeof(*hc));
-	hbuf = aligned_alloc(SDS_BLOCK_SIZE, 2 * (size_t)ndevs * SDS_BLOCK_SIZE);
+	hbuf = aligned_alloc(NVX_BLOCK_SIZE, 2 * (size_t)ndevs * NVX_BLOCK_SIZE);
 	if (!c || !hc || !hbuf) {
 		rc = -ENOMEM;
 		goto out;
@@ -1405,7 +1405,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	/* 1. Mount every device; all must belong to one pool. */
 	for (uint32_t i = 0; i < ndevs; i++) {
 		c[i].dev = devs[i];
-		rc = sds_mount(devs[i], &c[i].sb, NULL);
+		rc = nvx_mount(devs[i], &c[i].sb, NULL);
 		if (rc) {
 			goto out;
 		}
@@ -1416,15 +1416,15 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	}
 	/* 2. Every valid checkpoint header on every Tier 0 disk (primary and mirror copies). */
 	for (uint32_t i = 0; i < ndevs; i++) {
-		struct sds_layout l;
+		struct nvx_layout l;
 
 		if (!is_tier0(&c[i].sb)) {
 			continue;
 		}
 		ntier0++;
-		sds_sb_to_layout(&c[i].sb, &l);
+		nvx_sb_to_layout(&c[i].sb, &l);
 		for (uint32_t s = 0; s < 2; s++) {
-			ckpt_hdr_t *h = (ckpt_hdr_t *)(hbuf + (size_t)nh * SDS_BLOCK_SIZE);
+			ckpt_hdr_t *h = (ckpt_hdr_t *)(hbuf + (size_t)nh * NVX_BLOCK_SIZE);
 
 			if (read_hdr(devs[i], &c[i].sb, &l, s, h) == 0) {
 				hc[nh].ci = i;
@@ -1435,7 +1435,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 		}
 	}
 	if (nh == 0) {
-		rc = ntier0 ? -ENOENT : -EMEDIUMTYPE; /* -ENOENT: run sds_pool_create first */
+		rc = ntier0 ? -ENOENT : -EMEDIUMTYPE; /* -ENOENT: run nvx_pool_create first */
 		goto out;
 	}
 	/* Newest generation first; at equal generation the primary's copy first. */
@@ -1489,7 +1489,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 		p->carry_max = opts->carry_max_grains;
 	}
 	if (opts && opts->dirty_extent_max) {
-		p->dirty_ext_max = opts->dirty_extent_max == SDS_DIRTY_EXTENT_NONE ? 0 : opts->dirty_extent_max;
+		p->dirty_ext_max = opts->dirty_extent_max == NVX_DIRTY_EXTENT_NONE ? 0 : opts->dirty_extent_max;
 	}
 	rs->checkpoint_generation = p->generation;
 	rs->disks = p->ndisks;
@@ -1509,7 +1509,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	jleg = pick_journal(p, hsel->journal_start_seq);
 	rs->journal_disk_id = META(p, jleg)->sb.disk_id;
 	rs->meta_copies = p->nmeta;
-	rc = sds_journal_replay(META(p, jleg)->dev, META(p, jleg)->l.journal_start, p->j.ring_blocks, 0,
+	rc = nvx_journal_replay(META(p, jleg)->dev, META(p, jleg)->l.journal_start, p->j.ring_blocks, 0,
 				pool_tag(&T0(p)->sb), p->generation, hsel->journal_start_seq, replay_rec, p, &js);
 	if (rc) {
 		goto out;
@@ -1517,7 +1517,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	rs->journal_blocks = js.blocks;
 	rs->journal_records = js.records;
 	rs->journal_stop_reason = js.stop_reason;
-	sds_ett_rebuild_free(&p->ett);
+	nvx_ett_rebuild_free(&p->ett);
 
 	/* 5. Grains written since the checkpoint: the CRCs on disk are the truth. */
 	rc = rescan_dirty(p, &rs->grains_rescanned);
@@ -1526,8 +1526,8 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	}
 
 	/* 6. Fresh checkpoint; the new epoch starts after anything replay looked at. */
-	sds_journal_reset(&p->j, p->generation, js.last_seq + 1);
-	rc = sds_pool_checkpoint(p);
+	nvx_journal_reset(&p->j, p->generation, js.last_seq + 1);
+	rc = nvx_pool_checkpoint(p);
 	if (rc) {
 		goto out;
 	}
@@ -1536,7 +1536,7 @@ sds_pool_open(struct sds_blkdev *const *devs, uint32_t ndevs, const struct sds_p
 	*out = p;
 	p = NULL;
 out:
-	sds_pool_abandon(p);
+	nvx_pool_abandon(p);
 	free(c);
 	free(hc);
 	free(hbuf);
@@ -1544,18 +1544,18 @@ out:
 }
 
 void
-sds_pool_abandon(struct sds_pool *p)
+nvx_pool_abandon(struct nvx_pool *p)
 {
 	if (!p) {
 		return;
 	}
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (p->vols[i].used) {
-			sds_bpt_destroy(&p->vols[i].map);
+			nvx_bpt_destroy(&p->vols[i].map);
 		}
 	}
-	sds_journal_fini(&p->j);
-	sds_ett_fini(&p->ett);
+	nvx_journal_fini(&p->j);
+	nvx_ett_fini(&p->ett);
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		free(p->d[i].bir);
 		free(p->d[i].bir_dirty);
@@ -1568,62 +1568,62 @@ sds_pool_abandon(struct sds_pool *p)
 }
 
 int
-sds_pool_close(struct sds_pool *p)
+nvx_pool_close(struct nvx_pool *p)
 {
-	int rc = p->failed ? -EIO : sds_pool_checkpoint(p);
+	int rc = p->failed ? -EIO : nvx_pool_checkpoint(p);
 
-	sds_pool_abandon(p);
+	nvx_pool_abandon(p);
 	return rc;
 }
 
 void
-sds_pool_get_uuid(const struct sds_pool *p, uint8_t uuid[16])
+nvx_pool_get_uuid(const struct nvx_pool *p, uint8_t uuid[16])
 {
 	memcpy(uuid, p->d[0].sb.pool_uuid, 16);
 }
 
 void
-sds_pool_get_stats(const struct sds_pool *p, struct sds_pool_stats *st)
+nvx_pool_get_stats(const struct nvx_pool *p, struct nvx_pool_stats *st)
 {
 	*st = p->st;
 	st->generation = p->generation;
 	st->volumes = p->nvols;
 	st->extents_total = p->ett.n;
 	st->extents_used = p->ett.nvalid;
-	st->slabs_total = p->ett.n / SDS_EXTENTS_PER_SLAB;
-	st->slabs_used = sds_ett_slabs_used(&p->ett);
+	st->slabs_total = p->ett.n / NVX_EXTENTS_PER_SLAB;
+	st->slabs_used = nvx_ett_slabs_used(&p->ett);
 	st->journal_records = p->j.st.records;
 	st->journal_block_writes = p->j.st.block_writes;
-	st->journal_used_blocks = sds_journal_used(&p->j);
+	st->journal_used_blocks = nvx_journal_used(&p->j);
 	st->journal_ring_blocks = p->j.ring_blocks;
 	st->disks = p->ndisks;
 }
 
 /* ---------------------------------------------------------------- disks: add, list */
 static int
-add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label, int mirror,
+add_member(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_tier, const char *label, int mirror,
 	   uint16_t *disk_id)
 {
-	struct sds_format_opts o = { .media_tier = media_tier, .label = label };
-	sds_superblock_t sb;
-	struct sds_layout l;
+	struct nvx_format_opts o = { .media_tier = media_tier, .label = label };
+	nvx_superblock_t sb;
+	struct nvx_layout l;
 	uint32_t id = 0;
 	int rc;
 
 	if (p->failed) {
 		return -EIO;
 	}
-	if (p->batch || media_tier > SDS_TIER_HDD) {
+	if (p->batch || media_tier > NVX_TIER_HDD) {
 		return -EINVAL;
 	}
-	if (p->ndisks == SDS_POOL_MAX_DISKS) {
+	if (p->ndisks == NVX_POOL_MAX_DISKS) {
 		return -E2BIG;
 	}
 	if (mirror && p->nmeta > 1) {
 		return -EEXIST; /* metadata lives on at most 2 Tier 0 disks (spec 3.4) */
 	}
 	/* Refuse a member: formatting it would destroy pool data. */
-	if (sds_mount(dev, &sb, NULL) == 0 && memcmp(sb.pool_uuid, T0(p)->sb.pool_uuid, 16) == 0) {
+	if (nvx_mount(dev, &sb, NULL) == 0 && memcmp(sb.pool_uuid, T0(p)->sb.pool_uuid, 16) == 0) {
 		for (uint32_t i = 0; i < p->ndisks; i++) {
 			if (memcmp(p->d[i].sb.disk_uuid, sb.disk_uuid, 16) == 0) {
 				return -EBUSY;
@@ -1650,7 +1650,7 @@ add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const
 		o.ring_blocks = T0(p)->l.journal_blocks / T0(p)->l.reactors;
 		o.meta_blocks = T0(p)->l.meta_blocks;
 	}
-	rc = sds_layout_compute(dev->num_blocks, &o, &l);
+	rc = nvx_layout_compute(dev->num_blocks, &o, &l);
 	if (rc) {
 		return rc;
 	}
@@ -1658,11 +1658,11 @@ add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const
 		return -EINVAL;
 	}
 	/* The checkpoint image must still fit with the larger extent table. */
-	if (image_blocks(p, (uint64_t)p->ett.n + (uint64_t)l.nslabs * SDS_EXTENTS_PER_SLAB) > p->area_blocks) {
+	if (image_blocks(p, (uint64_t)p->ett.n + (uint64_t)l.nslabs * NVX_EXTENTS_PER_SLAB) > p->area_blocks) {
 		return -ENOSPC;
 	}
 	/* Durable before the checkpoint names it: a crash in between leaves a formatted non-member. */
-	rc = sds_format(dev, &o, &sb);
+	rc = nvx_format(dev, &o, &sb);
 	if (rc) {
 		return rc;
 	}
@@ -1678,7 +1678,7 @@ add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const
 		 */
 		p->meta[p->nmeta++] = p->ndisks - 1;
 	}
-	rc = sds_pool_checkpoint(p);
+	rc = nvx_pool_checkpoint(p);
 	if (rc) {
 		if (rc == -ENOSPC) {
 			detach_last_disk(p);
@@ -1692,36 +1692,36 @@ add_member(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const
 }
 
 int
-sds_pool_add_disk(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+nvx_pool_add_disk(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_tier, const char *label,
 		  uint16_t *disk_id)
 {
 	return add_member(p, dev, media_tier, label, 0, disk_id);
 }
 
 int
-sds_pool_add_mirror(struct sds_pool *p, struct sds_blkdev *dev, uint8_t media_tier, const char *label,
+nvx_pool_add_mirror(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_tier, const char *label,
 		    uint16_t *disk_id)
 {
 	return add_member(p, dev, media_tier, label, 1, disk_id);
 }
 
 int
-sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max)
+nvx_pool_list_disks(const struct nvx_pool *p, struct nvx_disk_info *out, int max)
 {
 	for (uint32_t i = 0; i < p->ndisks && (int)i < max; i++) {
 		const struct pdisk *d = &p->d[i];
-		const struct sds_ett_disk *ed = &p->ett.d[i];
-		struct sds_disk_info *o = &out[i];
+		const struct nvx_ett_disk *ed = &p->ett.d[i];
+		struct nvx_disk_info *o = &out[i];
 
 		memset(o, 0, sizeof(*o));
 		o->disk_id = d->sb.disk_id;
 		o->media_tier = d->sb.media_tier;
-		o->tier0 = i == 0 || (d->sb.flags & SDS_SB_TIER0) != 0;
-		o->meta_mirror = i > 0 && (d->sb.flags & SDS_SB_TIER0) != 0;
+		o->tier0 = i == 0 || (d->sb.flags & NVX_SB_TIER0) != 0;
+		o->meta_mirror = i > 0 && (d->sb.flags & NVX_SB_TIER0) != 0;
 		memcpy(o->disk_uuid, d->sb.disk_uuid, 16);
 		memcpy(o->label, d->sb.label, sizeof(o->label) - 1);
 		o->slabs_total = d->sb.nslabs;
-		o->slabs_used = sds_ett_disk_slabs_used(&p->ett, i);
+		o->slabs_used = nvx_ett_disk_slabs_used(&p->ett, i);
 		o->extents_total = ed->n;
 		o->extents_used = ed->nvalid;
 		o->read_ios = d->read_ios;
@@ -1734,15 +1734,15 @@ sds_pool_list_disks(const struct sds_pool *p, struct sds_disk_info *out, int max
 
 /* Disk for a new extent: largest free fraction within the preferred tier, else any. */
 static int
-choose_disk(struct sds_pool *p, uint8_t tier)
+choose_disk(struct nvx_pool *p, uint8_t tier)
 {
 	for (int pass = 0; pass < 2; pass++) {
 		int best = -1;
 
 		for (uint32_t i = 0; i < p->ett.ndisks; i++) {
-			const struct sds_ett_disk *d = &p->ett.d[i];
+			const struct nvx_ett_disk *d = &p->ett.d[i];
 
-			if (d->nfree == 0 || (pass == 0 && tier != SDS_TIER_ANY && d->media_tier != tier)) {
+			if (d->nfree == 0 || (pass == 0 && tier != NVX_TIER_ANY && d->media_tier != tier)) {
 				continue;
 			}
 			if (best < 0 || (uint64_t)d->nfree * p->ett.d[best].n > (uint64_t)p->ett.d[best].nfree * d->n) {
@@ -1755,7 +1755,7 @@ choose_disk(struct sds_pool *p, uint8_t tier)
 			}
 			return best;
 		}
-		if (tier == SDS_TIER_ANY) {
+		if (tier == NVX_TIER_ANY) {
 			break;
 		}
 	}
@@ -1766,19 +1766,19 @@ choose_disk(struct sds_pool *p, uint8_t tier)
 /*
  * Undo an extent allocation that was never made durable: the slot was allocated after
  * the last checkpoint and no journal record names it, so it can go straight back on the
- * free list (unlike sds_ett_free, which defers until the next checkpoint).
+ * free list (unlike nvx_ett_free, which defers until the next checkpoint).
  */
 static int
-unalloc_fresh(struct sds_ett *t, uint64_t id)
+unalloc_fresh(struct nvx_ett *t, uint64_t id)
 {
 	uint32_t slot;
-	struct sds_ett_disk *d;
+	struct nvx_ett_disk *d;
 
-	if (!id || id > t->n || !(t->e[id - 1].flags & SDS_ETT_VALID)) {
+	if (!id || id > t->n || !(t->e[id - 1].flags & NVX_ETT_VALID)) {
 		return -EINVAL;
 	}
 	slot = (uint32_t)(id - 1);
-	d = &t->d[sds_ett_slot_disk(t, slot)];
+	d = &t->d[nvx_ett_slot_disk(t, slot)];
 	memset(&t->e[slot], 0, sizeof(t->e[slot]));
 	d->free[d->nfree++] = slot;
 	d->nvalid--;
@@ -1795,9 +1795,9 @@ unalloc_fresh_cb(void *ctx, uint32_t key, uint64_t id)
 
 /* Thick volume: reserve every extent covering the logical size before the checkpoint. */
 static int
-prealloc_extents(struct sds_pool *p, struct vol *v)
+prealloc_extents(struct nvx_pool *p, struct vol *v)
 {
-	uint64_t nlext = div_up(v->size_blocks, SDS_EXTENT_BLOCKS);
+	uint64_t nlext = div_up(v->size_blocks, NVX_EXTENT_BLOCKS);
 
 	if (nlext > p->ett.n) {
 		return -ENOSPC;
@@ -1810,11 +1810,11 @@ prealloc_extents(struct sds_pool *p, struct vol *v)
 		if (disk < 0) {
 			return disk;
 		}
-		rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
+		rc = nvx_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
 		if (rc) {
 			return rc;
 		}
-		rc = sds_bpt_insert(&v->map, lext, extent_id);
+		rc = nvx_bpt_insert(&v->map, lext, extent_id);
 		if (rc) {
 			unalloc_fresh(&p->ett, extent_id);
 			return rc;
@@ -1824,10 +1824,10 @@ prealloc_extents(struct sds_pool *p, struct vol *v)
 }
 
 int
-sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, int thick,
+nvx_vol_create_ex(struct nvx_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, int thick,
 		  uint64_t *vol_id)
 {
-	uint64_t blocks = div_up(size_bytes, SDS_BLOCK_SIZE);
+	uint64_t blocks = div_up(size_bytes, NVX_BLOCK_SIZE);
 	size_t len = name ? strlen(name) : 0;
 	struct vol *v;
 	int rc;
@@ -1835,18 +1835,18 @@ sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes, uin
 	if (p->failed) {
 		return -EIO;
 	}
-	if (len == 0 || len > SDS_VOL_NAME_MAX || blocks == 0 ||
-	    div_up(blocks, SDS_EXTENT_BLOCKS) > UINT32_MAX || (tier > SDS_TIER_HDD && tier != SDS_TIER_ANY)) {
+	if (len == 0 || len > NVX_VOL_NAME_MAX || blocks == 0 ||
+	    div_up(blocks, NVX_EXTENT_BLOCKS) > UINT32_MAX || (tier > NVX_TIER_HDD && tier != NVX_TIER_ANY)) {
 		return -EINVAL;
 	}
-	if (sds_vol_find(p, name, vol_id) == 0) {
+	if (nvx_vol_find(p, name, vol_id) == 0) {
 		return -EEXIST;
 	}
 	v = vol_slot(p);
 	if (!v) {
 		return -ENOSPC;
 	}
-	rc = sds_bpt_init(&v->map);
+	rc = nvx_bpt_init(&v->map);
 	if (rc) {
 		return rc;
 	}
@@ -1866,32 +1866,32 @@ sds_vol_create_ex(struct sds_pool *p, const char *name, uint64_t size_bytes, uin
 			goto undo;
 		}
 	}
-	rc = sds_pool_checkpoint(p);
+	rc = nvx_pool_checkpoint(p);
 	if (!rc) {
 		*vol_id = v->id;
 		return 0;
 	}
 undo:
 	/* Not durable: return the fresh extents and forget the volume. */
-	if (v->map.nentries && sds_bpt_walk(&v->map, unalloc_fresh_cb, &p->ett)) {
+	if (v->map.nentries && nvx_bpt_walk(&v->map, unalloc_fresh_cb, &p->ett)) {
 		p->failed = 1;
 	}
-	sds_bpt_destroy(&v->map);
+	nvx_bpt_destroy(&v->map);
 	v->used = 0;
 	p->nvols--;
 	return rc;
 }
 
 int
-sds_vol_create_tier(struct sds_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id)
+nvx_vol_create_tier(struct nvx_pool *p, const char *name, uint64_t size_bytes, uint8_t tier, uint64_t *vol_id)
 {
-	return sds_vol_create_ex(p, name, size_bytes, tier, 0, vol_id);
+	return nvx_vol_create_ex(p, name, size_bytes, tier, 0, vol_id);
 }
 
 int
-sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id)
+nvx_vol_create(struct nvx_pool *p, const char *name, uint64_t size_bytes, uint64_t *vol_id)
 {
-	return sds_vol_create_tier(p, name, size_bytes, SDS_TIER_ANY, vol_id);
+	return nvx_vol_create_tier(p, name, size_bytes, NVX_TIER_ANY, vol_id);
 }
 
 /*
@@ -1900,12 +1900,12 @@ sds_vol_create(struct sds_pool *p, const char *name, uint64_t size_bytes, uint64
  * record names them (spec 4.4 never journals a grow; the checkpoint is the commit).
  */
 static int
-unprealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
+unprealloc_range(struct nvx_pool *p, struct vol *v, uint64_t first, uint64_t last)
 {
 	for (uint64_t lext = first; lext < last; lext++) {
 		uint64_t id;
 
-		if (sds_bpt_remove(&v->map, (uint32_t)lext, &id) == 0 && unalloc_fresh(&p->ett, id)) {
+		if (nvx_bpt_remove(&v->map, (uint32_t)lext, &id) == 0 && unalloc_fresh(&p->ett, id)) {
 			return -EIO;
 		}
 	}
@@ -1914,7 +1914,7 @@ unprealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t las
 
 /* Thick grow: reserve every extent of logical extents [first, last). */
 static int
-prealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
+prealloc_range(struct nvx_pool *p, struct vol *v, uint64_t first, uint64_t last)
 {
 	if (last - first > p->ett.n - p->ett.nvalid) {
 		return -ENOSPC;
@@ -1927,11 +1927,11 @@ prealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
 		if (disk < 0) {
 			return disk;
 		}
-		rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
+		rc = nvx_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
 		if (rc) {
 			return rc;
 		}
-		rc = sds_bpt_insert(&v->map, (uint32_t)lext, extent_id);
+		rc = nvx_bpt_insert(&v->map, (uint32_t)lext, extent_id);
 		if (rc) {
 			unalloc_fresh(&p->ett, extent_id);
 			return rc;
@@ -1948,9 +1948,9 @@ prealloc_range(struct sds_pool *p, struct vol *v, uint64_t first, uint64_t last)
  * thick extent was zero-initialised.
  */
 int
-sds_vol_grow(struct sds_pool *p, uint64_t vol_id, uint64_t size_bytes, uint64_t *new_size_blocks)
+nvx_vol_grow(struct nvx_pool *p, uint64_t vol_id, uint64_t size_bytes, uint64_t *new_size_blocks)
 {
-	uint64_t blocks = div_up(size_bytes, SDS_BLOCK_SIZE);
+	uint64_t blocks = div_up(size_bytes, NVX_BLOCK_SIZE);
 	uint64_t old_blocks, old_nlext, nlext;
 	struct vol *v;
 	int rc;
@@ -1962,16 +1962,16 @@ sds_vol_grow(struct sds_pool *p, uint64_t vol_id, uint64_t size_bytes, uint64_t 
 	if (!v) {
 		return -ENOENT;
 	}
-	if (v->snap || blocks <= v->size_blocks || div_up(blocks, SDS_EXTENT_BLOCKS) > UINT32_MAX) {
+	if (v->snap || blocks <= v->size_blocks || div_up(blocks, NVX_EXTENT_BLOCKS) > UINT32_MAX) {
 		return -EINVAL; /* snapshots are fixed; shrink is not supported online */
 	}
 	old_blocks = v->size_blocks;
-	old_nlext = div_up(old_blocks, SDS_EXTENT_BLOCKS);
-	nlext = div_up(blocks, SDS_EXTENT_BLOCKS);
+	old_nlext = div_up(old_blocks, NVX_EXTENT_BLOCKS);
+	nlext = div_up(blocks, NVX_EXTENT_BLOCKS);
 	rc = v->thick ? prealloc_range(p, v, old_nlext, nlext) : 0;
 	if (!rc) {
 		v->size_blocks = blocks;
-		rc = sds_pool_checkpoint(p);
+		rc = nvx_pool_checkpoint(p);
 	}
 	if (!rc) {
 		p->st.grows++;
@@ -1996,7 +1996,7 @@ unref_extent(void *ctx, uint32_t key, uint64_t extent_id)
 }
 
 int
-sds_vol_delete(struct sds_pool *p, uint64_t vol_id)
+nvx_vol_delete(struct nvx_pool *p, uint64_t vol_id)
 {
 	struct vol *v = vol_get(p, vol_id);
 	int rc;
@@ -2008,8 +2008,8 @@ sds_vol_delete(struct sds_pool *p, uint64_t vol_id)
 		return -ENOENT;
 	}
 	/* Extents shared with snapshots, clones or children only lose this reference. */
-	rc = sds_bpt_walk(&v->map, unref_extent, p);
-	sds_bpt_destroy(&v->map);
+	rc = nvx_bpt_walk(&v->map, unref_extent, p);
+	nvx_bpt_destroy(&v->map);
 	v->used = 0;
 	p->nvols--;
 	if (rc) {
@@ -2017,25 +2017,25 @@ sds_vol_delete(struct sds_pool *p, uint64_t vol_id)
 		return rc;
 	}
 	/* The checkpoint makes the delete durable; only then do the extents become reusable. */
-	return sds_pool_checkpoint(p);
+	return nvx_pool_checkpoint(p);
 }
 
 struct copy_ctx {
-	struct sds_pool *p;
-	struct sds_bptree *dst;
+	struct nvx_pool *p;
+	struct nvx_bptree *dst;
 };
 
 static int
 copy_ref(void *ctx, uint32_t key, uint64_t extent_id)
 {
 	struct copy_ctx *c = ctx;
-	sds_ett_entry_t *e = sds_ett_get(&c->p->ett, extent_id);
+	nvx_ett_entry_t *e = nvx_ett_get(&c->p->ett, extent_id);
 	int rc;
 
 	if (!e) {
 		return -EUCLEAN;
 	}
-	rc = sds_bpt_insert(c->dst, key, extent_id);
+	rc = nvx_bpt_insert(c->dst, key, extent_id);
 	if (!rc) {
 		e->refcount++;
 	}
@@ -2048,13 +2048,13 @@ drop_ref(void *ctx, uint32_t key, uint64_t extent_id)
 	struct copy_ctx *c = ctx;
 
 	(void)key;
-	sds_ett_get(&c->p->ett, extent_id)->refcount--; /* never reaches 0: the source still maps it */
+	nvx_ett_get(&c->p->ett, extent_id)->refcount--; /* never reaches 0: the source still maps it */
 	return 0;
 }
 
 /* New volume sharing every extent of src (snapshot or clone), made durable by a checkpoint. */
 static int
-vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64_t *vol_id)
+vol_copy(struct nvx_pool *p, struct vol *src, const char *name, int snap, uint64_t *vol_id)
 {
 	size_t len = name ? strlen(name) : 0;
 	struct copy_ctx cc = { .p = p };
@@ -2065,22 +2065,22 @@ vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64
 	if (p->failed) {
 		return -EIO;
 	}
-	if (len == 0 || len > SDS_VOL_NAME_MAX) {
+	if (len == 0 || len > NVX_VOL_NAME_MAX) {
 		return -EINVAL;
 	}
-	if (sds_vol_find(p, name, &dummy) == 0) {
+	if (nvx_vol_find(p, name, &dummy) == 0) {
 		return -EEXIST;
 	}
 	v = vol_slot(p);
 	if (!v) {
 		return -ENOSPC;
 	}
-	rc = sds_bpt_init(&v->map);
+	rc = nvx_bpt_init(&v->map);
 	if (rc) {
 		return rc;
 	}
 	cc.dst = &v->map;
-	rc = sds_bpt_walk(&src->map, copy_ref, &cc);
+	rc = nvx_bpt_walk(&src->map, copy_ref, &cc);
 	if (rc) {
 		goto undo;
 	}
@@ -2094,7 +2094,7 @@ vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64
 	memset(v->name, 0, sizeof(v->name));
 	memcpy(v->name, name, len);
 	p->nvols++;
-	rc = sds_pool_checkpoint(p);
+	rc = nvx_pool_checkpoint(p);
 	if (rc) {
 		v->used = 0;
 		p->nvols--;
@@ -2104,13 +2104,13 @@ vol_copy(struct sds_pool *p, struct vol *src, const char *name, int snap, uint64
 	return 0;
 undo:
 	/* Not durable: forget it again (refcounts back to what the source alone holds). */
-	sds_bpt_walk(&v->map, drop_ref, &cc);
-	sds_bpt_destroy(&v->map);
+	nvx_bpt_walk(&v->map, drop_ref, &cc);
+	nvx_bpt_destroy(&v->map);
 	return rc;
 }
 
 int
-sds_vol_snapshot(struct sds_pool *p, uint64_t vol_id, const char *name, uint64_t *snap_id)
+nvx_vol_snapshot(struct nvx_pool *p, uint64_t vol_id, const char *name, uint64_t *snap_id)
 {
 	struct vol *src = vol_get(p, vol_id);
 
@@ -2121,7 +2121,7 @@ sds_vol_snapshot(struct sds_pool *p, uint64_t vol_id, const char *name, uint64_t
 }
 
 int
-sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *clone_id)
+nvx_vol_clone(struct nvx_pool *p, uint64_t snap_id, const char *name, uint64_t *clone_id)
 {
 	struct vol *src = vol_get(p, snap_id);
 
@@ -2139,10 +2139,10 @@ sds_vol_clone(struct sds_pool *p, uint64_t snap_id, const char *name, uint64_t *
  * so a batch's earlier prepare is harmless; the checkpoint drops its stale marks and OWNs.
  */
 int
-sds_vol_restore(struct sds_pool *p, uint64_t vol_id, uint64_t snap_id)
+nvx_vol_restore(struct nvx_pool *p, uint64_t vol_id, uint64_t snap_id)
 {
 	struct vol *v = vol_get(p, vol_id), *s = vol_get(p, snap_id);
-	struct sds_bptree nm, old;
+	struct nvx_bptree nm, old;
 	struct copy_ctx cc = { .p = p, .dst = &nm };
 	int rc;
 
@@ -2155,22 +2155,22 @@ sds_vol_restore(struct sds_pool *p, uint64_t vol_id, uint64_t snap_id)
 	if (v->snap || !s->snap || v->size_blocks != s->size_blocks) {
 		return -EINVAL;
 	}
-	rc = sds_bpt_init(&nm);
+	rc = nvx_bpt_init(&nm);
 	if (rc) {
 		return rc;
 	}
-	rc = sds_bpt_walk(&s->map, copy_ref, &cc);
+	rc = nvx_bpt_walk(&s->map, copy_ref, &cc);
 	if (rc) {
-		sds_bpt_walk(&nm, drop_ref, &cc);
-		sds_bpt_destroy(&nm);
+		nvx_bpt_walk(&nm, drop_ref, &cc);
+		nvx_bpt_destroy(&nm);
 		return rc;
 	}
 	old = v->map;
 	v->map = nm;
-	rc = sds_bpt_walk(&old, unref_extent, p);
-	sds_bpt_destroy(&old);
+	rc = nvx_bpt_walk(&old, unref_extent, p);
+	nvx_bpt_destroy(&old);
 	if (!rc) {
-		rc = sds_pool_checkpoint(p);
+		rc = nvx_pool_checkpoint(p);
 	}
 	if (rc) {
 		/* Memory no longer matches disk + journal: stop rather than journal on top. */
@@ -2182,9 +2182,9 @@ sds_vol_restore(struct sds_pool *p, uint64_t vol_id, uint64_t snap_id)
 }
 
 int
-sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id)
+nvx_vol_find(struct nvx_pool *p, const char *name, uint64_t *vol_id)
 {
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (p->vols[i].used && strcmp(p->vols[i].name, name) == 0) {
 			*vol_id = p->vols[i].id;
 			return 0;
@@ -2194,7 +2194,7 @@ sds_vol_find(struct sds_pool *p, const char *name, uint64_t *vol_id)
 }
 
 struct shared_ctx {
-	struct sds_pool *p;
+	struct nvx_pool *p;
 	uint64_t n;
 };
 
@@ -2202,7 +2202,7 @@ static int
 count_shared(void *ctx, uint32_t key, uint64_t extent_id)
 {
 	struct shared_ctx *c = ctx;
-	const sds_ett_entry_t *e = sds_ett_get(&c->p->ett, extent_id);
+	const nvx_ett_entry_t *e = nvx_ett_get(&c->p->ett, extent_id);
 
 	(void)key;
 	if (e && e->refcount > 1) {
@@ -2212,7 +2212,7 @@ count_shared(void *ctx, uint32_t key, uint64_t extent_id)
 }
 
 static void
-fill_info(struct sds_pool *p, const struct vol *v, struct sds_vol_info *o)
+fill_info(struct nvx_pool *p, const struct vol *v, struct nvx_vol_info *o)
 {
 	struct shared_ctx sc = { .p = p };
 
@@ -2225,16 +2225,16 @@ fill_info(struct sds_pool *p, const struct vol *v, struct sds_vol_info *o)
 	o->snapshot = v->snap;
 	o->thick = v->thick;
 	o->origin_id = v->origin;
-	sds_bpt_walk(&v->map, count_shared, &sc);
+	nvx_bpt_walk(&v->map, count_shared, &sc);
 	o->shared_extents = sc.n;
 }
 
 int
-sds_vol_list(struct sds_pool *p, struct sds_vol_info *out, int max)
+nvx_vol_list(struct nvx_pool *p, struct nvx_vol_info *out, int max)
 {
 	int n = 0;
 
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES; i++) {
 		if (p->vols[i].used) {
 			if (n < max) {
 				fill_info(p, &p->vols[i], &out[n]);
@@ -2246,7 +2246,7 @@ sds_vol_list(struct sds_pool *p, struct sds_vol_info *out, int max)
 }
 
 int
-sds_vol_info(struct sds_pool *p, uint64_t vol_id, struct sds_vol_info *out)
+nvx_vol_info(struct nvx_pool *p, uint64_t vol_id, struct nvx_vol_info *out)
 {
 	struct vol *v = vol_get(p, vol_id);
 
@@ -2259,7 +2259,7 @@ sds_vol_info(struct sds_pool *p, uint64_t vol_id, struct sds_vol_info *out)
 
 /* ---------------------------------------------------------------- I/O */
 static int
-check_io(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct vol **v)
+check_io(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct vol **v)
 {
 	if (p->failed) {
 		return -EIO;
@@ -2274,10 +2274,10 @@ check_io(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct v
 	return 0;
 }
 
-_Static_assert(SDS_READ_SEGS_MAX(SDS_GRAIN_BLOCKS) == 3, "SDS_READ_SEGS_MAX assumes 16-block grains");
+_Static_assert(NVX_READ_SEGS_MAX(NVX_GRAIN_BLOCKS) == 3, "NVX_READ_SEGS_MAX assumes 16-block grains");
 
 int
-sds_read_seg_run(const struct sds_read_seg *s)
+nvx_read_seg_run(const struct nvx_read_seg *s)
 {
 	int rc = s->dev->read(s->dev->ctx, s->phys, s->n, s->buf);
 
@@ -2285,7 +2285,7 @@ sds_read_seg_run(const struct sds_read_seg *s)
 		return rc;
 	}
 	for (uint32_t b = 0; b < s->n; b++) {
-		if (sds_crc32c((const uint8_t *)s->buf + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE) != s->crc[b]) {
+		if (nvx_crc32c((const uint8_t *)s->buf + (size_t)b * NVX_BLOCK_SIZE, NVX_BLOCK_SIZE) != s->crc[b]) {
 			return -EBADMSG;
 		}
 	}
@@ -2293,7 +2293,7 @@ sds_read_seg_run(const struct sds_read_seg *s)
 }
 
 int
-sds_pool_read_done(struct sds_pool *p, int rc)
+nvx_pool_read_done(struct nvx_pool *p, int rc)
 {
 	if (rc == -EBADMSG) {
 		p->st.crc_errors++;
@@ -2304,55 +2304,55 @@ sds_pool_read_done(struct sds_pool *p, int rc)
 
 /* Blocks [off, off + n) of extent e (its own blocks), verified against the BIR. */
 static int
-read_checked(struct sds_pool *p, const sds_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
+read_checked(struct nvx_pool *p, const nvx_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
 {
 	struct pdisk *d = slot_disk(p, e->extent_id);
-	struct sds_read_seg s = { d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf };
+	struct nvx_read_seg s = { d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf };
 
 	d->read_ios++;
-	return sds_pool_read_done(p, sds_read_seg_run(&s));
+	return nvx_pool_read_done(p, nvx_read_seg_run(&s));
 }
 
 static int
-read_plan(struct sds_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf, struct sds_read_seg *segs,
+read_plan(struct nvx_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf, struct nvx_read_seg *segs,
 	  uint32_t max, uint32_t *nsegs)
 {
 	uint8_t *out = buf;
 
 	while (n) {
-		uint64_t off = lba % SDS_EXTENT_BLOCKS, extent_id;
-		uint32_t g = (uint32_t)(off / SDS_GRAIN_BLOCKS);
-		uint32_t cnt = SDS_GRAIN_BLOCKS - (uint32_t)(off % SDS_GRAIN_BLOCKS);
-		sds_ett_entry_t *e = NULL;
+		uint64_t off = lba % NVX_EXTENT_BLOCKS, extent_id;
+		uint32_t g = (uint32_t)(off / NVX_GRAIN_BLOCKS);
+		uint32_t cnt = NVX_GRAIN_BLOCKS - (uint32_t)(off % NVX_GRAIN_BLOCKS);
+		nvx_ett_entry_t *e = NULL;
 
 		if (cnt > n) {
 			cnt = n;
 		}
-		if (sds_bpt_lookup(&v->map, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &extent_id) == 0) {
-			e = sds_ett_get(&p->ett, extent_id);
+		if (nvx_bpt_lookup(&v->map, (uint32_t)(lba / NVX_EXTENT_BLOCKS), &extent_id) == 0) {
+			e = nvx_ett_get(&p->ett, extent_id);
 			if (!e || grain_src(p, e, g, &e)) {
 				return -EUCLEAN;
 			}
 		}
 		if (!e) {
-			memset(out, 0, (size_t)cnt * SDS_BLOCK_SIZE);
+			memset(out, 0, (size_t)cnt * NVX_BLOCK_SIZE);
 		} else {
 			struct pdisk *d = slot_disk(p, e->extent_id);
 			uint64_t phys = e->phys_ref + off;
-			struct sds_read_seg *last = *nsegs ? &segs[*nsegs - 1] : NULL;
+			struct nvx_read_seg *last = *nsegs ? &segs[*nsegs - 1] : NULL;
 
 			if (last && last->dev == d->dev && last->phys + last->n == phys &&
-			    (uint8_t *)last->buf + (size_t)last->n * SDS_BLOCK_SIZE == out) {
+			    (uint8_t *)last->buf + (size_t)last->n * NVX_BLOCK_SIZE == out) {
 				last->n += cnt; /* contiguous on disk and in buf: one read */
 			} else {
 				if (*nsegs >= max) {
 					return -ENOSPC;
 				}
-				segs[(*nsegs)++] = (struct sds_read_seg){ d->dev, phys, cnt, &d->bir[phys], out };
+				segs[(*nsegs)++] = (struct nvx_read_seg){ d->dev, phys, cnt, &d->bir[phys], out };
 				d->read_ios++;
 			}
 		}
-		out += (size_t)cnt * SDS_BLOCK_SIZE;
+		out += (size_t)cnt * NVX_BLOCK_SIZE;
 		lba += cnt;
 		n -= cnt;
 	}
@@ -2360,8 +2360,8 @@ read_plan(struct sds_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf
 }
 
 int
-sds_vol_read_plan(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf,
-		  struct sds_read_seg *segs, uint32_t max, uint32_t *nsegs)
+nvx_vol_read_plan(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf,
+		  struct nvx_read_seg *segs, uint32_t max, uint32_t *nsegs)
 {
 	struct vol *v;
 	int rc = check_io(p, vol_id, lba, n, &v);
@@ -2374,7 +2374,7 @@ sds_vol_read_plan(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n,
 }
 
 int
-sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf)
+nvx_vol_read(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void *buf)
 {
 	uint8_t *out = buf;
 	struct vol *v;
@@ -2386,44 +2386,44 @@ sds_vol_read(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void
 	p->st.reads++;
 	/* In pieces of at most one extent, so the segment array stays small. */
 	while (n) {
-		struct sds_read_seg segs[SDS_READ_SEGS_MAX(SDS_EXTENT_BLOCKS)];
-		uint32_t cnt = n < SDS_EXTENT_BLOCKS ? n : SDS_EXTENT_BLOCKS, nsegs = 0;
+		struct nvx_read_seg segs[NVX_READ_SEGS_MAX(NVX_EXTENT_BLOCKS)];
+		uint32_t cnt = n < NVX_EXTENT_BLOCKS ? n : NVX_EXTENT_BLOCKS, nsegs = 0;
 
-		rc = read_plan(p, v, lba, cnt, out, segs, SDS_READ_SEGS_MAX(SDS_EXTENT_BLOCKS), &nsegs);
+		rc = read_plan(p, v, lba, cnt, out, segs, NVX_READ_SEGS_MAX(NVX_EXTENT_BLOCKS), &nsegs);
 		for (uint32_t i = 0; rc == 0 && i < nsegs; i++) {
-			rc = sds_pool_read_done(p, sds_read_seg_run(&segs[i]));
+			rc = nvx_pool_read_done(p, nvx_read_seg_run(&segs[i]));
 		}
 		if (rc) {
 			return rc;
 		}
-		out += (size_t)cnt * SDS_BLOCK_SIZE;
+		out += (size_t)cnt * NVX_BLOCK_SIZE;
 		lba += cnt;
 		n -= cnt;
 	}
 	return 0;
 }
 
-static int finalize_owned(struct sds_pool *p);
-static int pend_owned(struct sds_pool *p, uint64_t extent_id, uint16_t g);
+static int finalize_owned(struct nvx_pool *p);
+static int pend_owned(struct nvx_pool *p, uint64_t extent_id, uint16_t g);
 
 /* Grain g of e (unowned) gets the data it currently reads as; first-write rule. */
 static int
-own_grain_from_chain(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, int *copied)
+own_grain_from_chain(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g, int *copied)
 {
 	struct pdisk *d = slot_disk(p, e->extent_id);
-	uint64_t glba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
-	sds_ett_entry_t *src;
+	uint64_t glba = e->phys_ref + (uint64_t)g * NVX_GRAIN_BLOCKS;
+	nvx_ett_entry_t *src;
 	int rc = grain_src(p, e, g, &src);
 
 	*copied = 0;
 	if (rc || !src) {
 		return rc; /* reads as zeroes: nothing to copy */
 	}
-	rc = read_checked(p, src, (uint64_t)g * SDS_GRAIN_BLOCKS, SDS_GRAIN_BLOCKS, p->grain);
+	rc = read_checked(p, src, (uint64_t)g * NVX_GRAIN_BLOCKS, NVX_GRAIN_BLOCKS, p->grain);
 	if (rc) {
 		return rc;
 	}
-	rc = data_write(d, glba, SDS_GRAIN_BLOCKS, p->grain);
+	rc = data_write(d, glba, NVX_GRAIN_BLOCKS, p->grain);
 	if (!rc) {
 		rc = pend_owned(p, e->extent_id, (uint16_t)g);
 	}
@@ -2431,8 +2431,8 @@ own_grain_from_chain(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, int *co
 		p->failed = 1;
 		return rc;
 	}
-	for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
-		bir_set(d, glba + b, sds_crc32c(p->grain + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+	for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
+		bir_set(d, glba + b, nvx_crc32c(p->grain + (size_t)b * NVX_BLOCK_SIZE, NVX_BLOCK_SIZE));
 	}
 	e->owned_grains |= 1ull << g;
 	p->dirty[e->extent_id - 1] |= 1ull << g;
@@ -2448,7 +2448,7 @@ own_grain_from_chain(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g, int *co
  * be shared: copying what a grain already reads as does not change any reader's view.
  */
 static int
-flatten(struct sds_pool *p, sds_ett_entry_t *e)
+flatten(struct nvx_pool *p, nvx_ett_entry_t *e)
 {
 	uint64_t id = e->extent_id, parent = e->parent_extent_id;
 	int rc;
@@ -2456,7 +2456,7 @@ flatten(struct sds_pool *p, sds_ett_entry_t *e)
 	if (!parent) {
 		return 0;
 	}
-	for (uint32_t g = 0; g < SDS_GRAINS_PER_EXT; g++) {
+	for (uint32_t g = 0; g < NVX_GRAINS_PER_EXT; g++) {
 		int copied;
 
 		if ((e->owned_grains | e->zeroed_grains) & (1ull << g)) {
@@ -2491,7 +2491,7 @@ flatten(struct sds_pool *p, sds_ett_entry_t *e)
  * reference becomes one child reference).
  */
 static int
-cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_ett_entry_t **out)
+cow(struct nvx_pool *p, struct vol *v, uint32_t lext, nvx_ett_entry_t *e, nvx_ett_entry_t **out)
 {
 	uint64_t parent = e->extent_id, child;
 	int rc, disk, depth = chain_depth(p, e);
@@ -2501,7 +2501,7 @@ cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_et
 		return -EUCLEAN;
 	}
 	/* The child would be depth + 1 hops from its oldest data: flatten e first. */
-	if ((uint32_t)depth + 1 > SDS_COW_MAX_DEPTH) {
+	if ((uint32_t)depth + 1 > NVX_COW_MAX_DEPTH) {
 		rc = flatten(p, e);
 		if (rc) {
 			return rc;
@@ -2511,15 +2511,15 @@ cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_et
 	if (disk < 0) {
 		return disk;
 	}
-	rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &child);
+	rc = nvx_ett_alloc(&p->ett, (uint32_t)disk, &child);
 	if (rc) {
 		return rc;
 	}
-	sds_ett_get(&p->ett, child)->parent_extent_id = parent;
-	rc = sds_bpt_insert(&v->map, lext, child);
+	nvx_ett_get(&p->ett, child)->parent_extent_id = parent;
+	rc = nvx_bpt_insert(&v->map, lext, child);
 	if (rc) {
-		sds_ett_get(&p->ett, child)->parent_extent_id = 0;
-		sds_ett_free(&p->ett, child);
+		nvx_ett_get(&p->ett, child)->parent_extent_id = 0;
+		nvx_ett_free(&p->ett, child);
 		return rc;
 	}
 	rc = jappend(p, J_COW, v->id, lext, 0, child, parent);
@@ -2527,7 +2527,7 @@ cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_et
 		return rc;
 	}
 	p->st.cow_extents++;
-	*out = sds_ett_get(&p->ett, child);
+	*out = nvx_ett_get(&p->ett, child);
 	return 0;
 }
 
@@ -2536,13 +2536,13 @@ cow(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t *e, sds_et
  * copies on write if it is shared.
  */
 static int
-map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **out)
+map_extent(struct nvx_pool *p, struct vol *v, uint32_t lext, nvx_ett_entry_t **out)
 {
 	uint64_t extent_id;
 	int rc, disk;
 
-	if (sds_bpt_lookup(&v->map, lext, &extent_id) == 0) {
-		sds_ett_entry_t *e = sds_ett_get(&p->ett, extent_id);
+	if (nvx_bpt_lookup(&v->map, lext, &extent_id) == 0) {
+		nvx_ett_entry_t *e = nvx_ett_get(&p->ett, extent_id);
 
 		if (!e) {
 			p->failed = 1;
@@ -2558,20 +2558,20 @@ map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **o
 	if (disk < 0) {
 		return disk;
 	}
-	rc = sds_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
+	rc = nvx_ett_alloc(&p->ett, (uint32_t)disk, &extent_id);
 	if (rc) {
 		return rc;
 	}
-	rc = sds_bpt_insert(&v->map, lext, extent_id);
+	rc = nvx_bpt_insert(&v->map, lext, extent_id);
 	if (rc) {
-		sds_ett_free(&p->ett, extent_id);
+		nvx_ett_free(&p->ett, extent_id);
 		return rc;
 	}
 	rc = jappend(p, J_MAP_NEW, v->id, lext, 0, extent_id, 0);
 	if (rc) {
 		return rc;
 	}
-	*out = sds_ett_get(&p->ett, extent_id);
+	*out = nvx_ett_get(&p->ett, extent_id);
 	return 0;
 }
 
@@ -2583,7 +2583,7 @@ map_extent(struct sds_pool *p, struct vol *v, uint32_t lext, sds_ett_entry_t **o
  * grains of a marked extent, so the budget bounds that rescan.
  */
 static int
-mark_dirty(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g)
+mark_dirty(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g)
 {
 	uint64_t bit = 1ull << g;
 	int ext, rc;
@@ -2611,9 +2611,9 @@ mark_dirty(struct sds_pool *p, sds_ett_entry_t *e, uint32_t g)
 
 /* Journal blocks to every metadata member, then flush them. */
 static int
-sync_journal(struct sds_pool *p)
+sync_journal(struct nvx_pool *p)
 {
-	int rc = sds_journal_commit(&p->j);
+	int rc = nvx_journal_commit(&p->j);
 
 	if (!rc) {
 		rc = meta_flush(p);
@@ -2634,7 +2634,7 @@ sync_journal(struct sds_pool *p)
  * in between.
  */
 static int
-finalize_owned(struct sds_pool *p)
+finalize_owned(struct nvx_pool *p)
 {
 	int rc;
 
@@ -2657,7 +2657,7 @@ finalize_owned(struct sds_pool *p)
 }
 
 static int
-pend_owned(struct sds_pool *p, uint64_t extent_id, uint16_t g)
+pend_owned(struct nvx_pool *p, uint64_t extent_id, uint16_t g)
 {
 	if (p->npend == p->cappend) {
 		uint32_t cap = p->cappend ? p->cappend * 2 : 256;
@@ -2676,13 +2676,13 @@ pend_owned(struct sds_pool *p, uint64_t extent_id, uint16_t g)
 }
 
 void
-sds_pool_batch_begin(struct sds_pool *p)
+nvx_pool_batch_begin(struct nvx_pool *p)
 {
 	p->batch = 1;
 }
 
 int
-sds_pool_batch_end(struct sds_pool *p)
+nvx_pool_batch_end(struct nvx_pool *p)
 {
 	p->batch = 0;
 	if (p->failed) {
@@ -2693,22 +2693,22 @@ sds_pool_batch_end(struct sds_pool *p)
 
 /* Pass 1 of a write: allocate extents, journal DIRTY marks (not yet synced). */
 static int
-prepare(struct sds_pool *p, struct vol *v, uint64_t lba, uint64_t n)
+prepare(struct nvx_pool *p, struct vol *v, uint64_t lba, uint64_t n)
 {
 	while (n) {
-		uint64_t off = lba % SDS_EXTENT_BLOCKS;
-		uint32_t cnt = SDS_GRAIN_BLOCKS - (uint32_t)(off % SDS_GRAIN_BLOCKS);
-		sds_ett_entry_t *e;
+		uint64_t off = lba % NVX_EXTENT_BLOCKS;
+		uint32_t cnt = NVX_GRAIN_BLOCKS - (uint32_t)(off % NVX_GRAIN_BLOCKS);
+		nvx_ett_entry_t *e;
 		int rc;
 
 		if (cnt > n) {
 			cnt = (uint32_t)n;
 		}
-		rc = map_extent(p, v, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &e);
+		rc = map_extent(p, v, (uint32_t)(lba / NVX_EXTENT_BLOCKS), &e);
 		if (rc) {
 			return rc;
 		}
-		rc = mark_dirty(p, e, (uint32_t)(off / SDS_GRAIN_BLOCKS));
+		rc = mark_dirty(p, e, (uint32_t)(off / NVX_GRAIN_BLOCKS));
 		if (rc < 0) {
 			return rc;
 		}
@@ -2720,7 +2720,7 @@ prepare(struct sds_pool *p, struct vol *v, uint64_t lba, uint64_t n)
 }
 
 int
-sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n)
+nvx_vol_prepare_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n)
 {
 	struct vol *v;
 	int rc = check_io(p, vol_id, lba, n, &v);
@@ -2731,8 +2731,8 @@ sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_
 	if (v->snap) {
 		return -EROFS;
 	}
-	if (sds_journal_used(&p->j) >= p->ckpt_thresh) {
-		rc = sds_pool_checkpoint(p);
+	if (nvx_journal_used(&p->j) >= p->ckpt_thresh) {
+		rc = nvx_pool_checkpoint(p);
 		if (rc) {
 			return rc;
 		}
@@ -2741,7 +2741,7 @@ sds_vol_prepare_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba, uint32_
 }
 
 int
-sds_pool_sync_marks(struct sds_pool *p)
+nvx_pool_sync_marks(struct nvx_pool *p)
 {
 	if (p->failed) {
 		return -EIO;
@@ -2750,7 +2750,7 @@ sds_pool_sync_marks(struct sds_pool *p)
 }
 
 int
-sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, const void *buf, unsigned flags)
+nvx_vol_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, const void *buf, unsigned flags)
 {
 	const uint8_t *in = buf;
 	struct vol *v;
@@ -2763,8 +2763,8 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 		return -EROFS;
 	}
 	p->st.writes++;
-	if (sds_journal_used(&p->j) >= p->ckpt_thresh) {
-		rc = sds_pool_checkpoint(p);
+	if (nvx_journal_used(&p->j) >= p->ckpt_thresh) {
+		rc = nvx_pool_checkpoint(p);
 		if (rc) {
 			return rc;
 		}
@@ -2773,7 +2773,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 	/* Pass 1: allocate extents and mark owned grains dirty; one journal flush for all marks. */
 	rc = prepare(p, v, lba0, n0);
 	if (!rc) {
-		rc = sds_pool_sync_marks(p);
+		rc = nvx_pool_sync_marks(p);
 	}
 	if (rc) {
 		return rc;
@@ -2781,12 +2781,12 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 
 	/* Pass 2: data. */
 	for (uint64_t lba = lba0, n = n0; n;) {
-		uint64_t off = lba % SDS_EXTENT_BLOCKS, extent_id;
-		uint32_t g = (uint32_t)(off / SDS_GRAIN_BLOCKS), boff = (uint32_t)(off % SDS_GRAIN_BLOCKS);
-		sds_ett_entry_t *src;
-		uint32_t cnt = SDS_GRAIN_BLOCKS - boff;
+		uint64_t off = lba % NVX_EXTENT_BLOCKS, extent_id;
+		uint32_t g = (uint32_t)(off / NVX_GRAIN_BLOCKS), boff = (uint32_t)(off % NVX_GRAIN_BLOCKS);
+		nvx_ett_entry_t *src;
+		uint32_t cnt = NVX_GRAIN_BLOCKS - boff;
 		uint64_t bit = 1ull << g;
-		sds_ett_entry_t *e;
+		nvx_ett_entry_t *e;
 		struct pdisk *d;
 
 		if (cnt > n) {
@@ -2796,7 +2796,7 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 		 * Normally pass 1 already mapped it. Again here because a snapshot taken between
 		 * a batch's prepare and this write may have made the extent shared.
 		 */
-		rc = map_extent(p, v, (uint32_t)(lba / SDS_EXTENT_BLOCKS), &e);
+		rc = map_extent(p, v, (uint32_t)(lba / NVX_EXTENT_BLOCKS), &e);
 		if (rc) {
 			return rc;
 		}
@@ -2807,16 +2807,16 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			 * First write: the whole grain, filled around the data with what it reads as
 			 * now (zeroes, or the parent's grain after a copy-on-write); OWN after the flush.
 			 */
-			uint64_t glba = e->phys_ref + (uint64_t)g * SDS_GRAIN_BLOCKS;
+			uint64_t glba = e->phys_ref + (uint64_t)g * NVX_GRAIN_BLOCKS;
 			const uint8_t *data = in;
 			int fresh = 0;
 
-			if (cnt != SDS_GRAIN_BLOCKS) {
+			if (cnt != NVX_GRAIN_BLOCKS) {
 				rc = grain_src(p, e, g, &src);
 				if (!rc && src) {
-					rc = read_checked(p, src, (uint64_t)g * SDS_GRAIN_BLOCKS, SDS_GRAIN_BLOCKS, p->grain);
+					rc = read_checked(p, src, (uint64_t)g * NVX_GRAIN_BLOCKS, NVX_GRAIN_BLOCKS, p->grain);
 					p->st.cow_grain_copies++;
-					memcpy(p->grain + (size_t)boff * SDS_BLOCK_SIZE, in, (size_t)cnt * SDS_BLOCK_SIZE);
+					memcpy(p->grain + (size_t)boff * NVX_BLOCK_SIZE, in, (size_t)cnt * NVX_BLOCK_SIZE);
 					data = p->grain;
 				} else if (!rc) {
 					fresh = 1; /* reads as zeroes: write the data, zero the rest */
@@ -2831,11 +2831,11 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 					rc = data_zero(d, glba, boff);
 				}
 				if (!rc) {
-					rc = data_zero(d, glba + boff + cnt, SDS_GRAIN_BLOCKS - boff - cnt);
+					rc = data_zero(d, glba + boff + cnt, NVX_GRAIN_BLOCKS - boff - cnt);
 				}
 				p->st.grain_zero_fills++;
 			} else {
-				rc = data_write(d, glba, SDS_GRAIN_BLOCKS, data);
+				rc = data_write(d, glba, NVX_GRAIN_BLOCKS, data);
 			}
 			if (!rc) {
 				rc = pend_owned(p, extent_id, (uint16_t)g);
@@ -2844,12 +2844,12 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 				p->failed = 1;
 				return rc;
 			}
-			for (uint32_t b = 0; b < SDS_GRAIN_BLOCKS; b++) {
+			for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
 				bir_set(d, glba + b, fresh && (b < boff || b >= boff + cnt)
 						     ? p->crc_zero
-						     : sds_crc32c(fresh ? in + (size_t)(b - boff) * SDS_BLOCK_SIZE
-									: data + (size_t)b * SDS_BLOCK_SIZE,
-								  SDS_BLOCK_SIZE));
+						     : nvx_crc32c(fresh ? in + (size_t)(b - boff) * NVX_BLOCK_SIZE
+									: data + (size_t)b * NVX_BLOCK_SIZE,
+								  NVX_BLOCK_SIZE));
 			}
 			e->owned_grains |= bit;
 			e->zeroed_grains &= ~bit;
@@ -2879,21 +2879,21 @@ sds_vol_write(struct sds_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			}
 			p->touched[extent_id - 1] |= bit;
 			for (uint32_t b = 0; b < cnt; b++) {
-				bir_set(d, phys + b, sds_crc32c(in + (size_t)b * SDS_BLOCK_SIZE, SDS_BLOCK_SIZE));
+				bir_set(d, phys + b, nvx_crc32c(in + (size_t)b * NVX_BLOCK_SIZE, NVX_BLOCK_SIZE));
 			}
 		}
-		in += (size_t)cnt * SDS_BLOCK_SIZE;
+		in += (size_t)cnt * NVX_BLOCK_SIZE;
 		lba += cnt;
 		n -= cnt;
 	}
-	if (flags & SDS_IO_FUA) {
-		return sds_vol_flush(p);
+	if (flags & NVX_IO_FUA) {
+		return nvx_vol_flush(p);
 	}
 	return p->batch || p->npend < PEND_MAX ? 0 : finalize_owned(p);
 }
 
 int
-sds_vol_flush(struct sds_pool *p)
+nvx_vol_flush(struct nvx_pool *p)
 {
 	int rc;
 
@@ -2911,14 +2911,14 @@ sds_vol_flush(struct sds_pool *p)
 
 /* ---------------------------------------------------------------- self-check */
 int
-sds_pool_check(struct sds_pool *p)
+nvx_pool_check(struct nvx_pool *p)
 {
 	uint32_t nvalid = 0;
 	int rc = 0;
 
-	for (uint32_t i = 0; i < SDS_MAX_VOLUMES && rc == 0; i++) {
+	for (uint32_t i = 0; i < NVX_MAX_VOLUMES && rc == 0; i++) {
 		if (p->vols[i].used) {
-			rc = sds_bpt_check(&p->vols[i].map);
+			rc = nvx_bpt_check(&p->vols[i].map);
 		}
 	}
 	if (rc == 0) {

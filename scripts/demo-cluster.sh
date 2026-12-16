@@ -3,12 +3,12 @@
 #   scripts/demo-cluster.sh start [DIR]   start etcd on 127.0.0.1:23790 and 6 agents in 3 racks
 #   scripts/demo-cluster.sh stop  [DIR]   stop everything started by "start"
 #   scripts/demo-cluster.sh kill  NODE [DIR]  hard-kill one agent (simulate a crash)
-# Then: SDS_ETCD=127.0.0.1:23790 build/sds-ctl node list
+# Then: NVX_ETCD=127.0.0.1:23790 build/nuvctl node list
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cmd="${1:-}"; shift || true
 node=""; [[ "$cmd" == kill ]] && { node="$1"; shift; }
-DIR="${1:-${TMPDIR:-/tmp}/sds-demo}"
+DIR="${1:-${TMPDIR:-/tmp}/nuvex-demo}"
 EP=127.0.0.1:23790
 
 case "$cmd" in
@@ -23,7 +23,7 @@ start)
   i=0
   while read -r id rack tb; do
     i=$((i + 1))
-    "$ROOT/build/sds-agent" --etcd "$EP" --id "$id" --rack "$rack" --weight-tb "$tb" \
+    "$ROOT/build/nuvex-agent" --etcd "$EP" --id "$id" --rack "$rack" --weight-tb "$tb" \
       --addr "10.0.0.$i:4420" --ttl 3s >"$DIR/$id.log" 2>&1 &
     echo $! >"$DIR/$id.pid"
   done <<'NODES'
@@ -35,7 +35,7 @@ node-e rack3 20
 node-f rack3 40
 NODES
   sleep 1
-  echo "started in $DIR; try: SDS_ETCD=$EP $ROOT/build/sds-ctl node list"
+  echo "started in $DIR; try: NVX_ETCD=$EP $ROOT/build/nuvctl node list"
   ;;
 stop)
   for f in "$DIR"/*.pid; do [[ -e "$f" ]] && kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; done
