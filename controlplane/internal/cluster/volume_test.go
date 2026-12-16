@@ -237,6 +237,9 @@ func TestVolumeDelete(t *testing.T) {
 	if _, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode); err == nil {
 		t.Fatal("claim of a deleting volume accepted")
 	}
+	if err := c.CommitInSync(ctx, v.UUID, v.Generation, 0, []uint32{1}); !errors.Is(err, ErrStale) {
+		t.Fatalf("in-sync commit on a deleting volume: %v, want ErrStale", err)
+	}
 	for i, m := range v.Members {
 		if err := c.RemoveShard(ctx, v.UUID, m.Node); err != nil {
 			t.Fatal(err)

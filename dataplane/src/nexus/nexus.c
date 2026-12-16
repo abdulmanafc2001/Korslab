@@ -1067,6 +1067,10 @@ commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	uint32_t ids[NVX_NEXUS_MAX_MEMBERS];
 	uint32_t cnt = 0;
 
+	/* Once fenced, a newer owner may hold the members: write nothing, commit nothing. */
+	if (n->fenced) {
+		return -ESTALE;
+	}
 	if (n->persist && n->started && drop) {
 		uint32_t skip = 0;
 
@@ -1100,6 +1104,9 @@ commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	}
 	if (cnt == 0) {
 		return n->persist ? -EIO : -EINVAL;
+	}
+	if (n->fenced) {	/* fenced while the header write above yielded */
+		return -ESTALE;
 	}
 	n->st.commits++;
 	if (n->commit && n->commit(n->commit_ctx, pg, ids, cnt) != 0) {

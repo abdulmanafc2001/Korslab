@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"text/tabwriter"
+
+	"nuvex/controlplane/internal/cluster"
+	"nuvex/controlplane/internal/schema"
+)
+
+// Replicated volumes: records in etcd, built by the agents (internal/agent).
+
+func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	fs := flag.NewFlagSet("rvol create", flag.ContinueOnError)
+	name := fs.String("name", "", "volume name")
+	size := fs.String("size", "", "size, e.g. 100GiB")
+	replicas := fs.Int("replicas", 3, "copies")
+	nexus := fs.String("nexus", "", "node that runs the Nexus (default: the first placed member)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" || *size == "" {
+		return fmt.Errorf("rvol create needs --name and --size")
+	}
+	bytes, err := parseSize(*size)
+	if err != nil {
+		return err
+	}
+	v, err := c.CreateVolume(ctx, cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
+		NexusNode: *nexus})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(v)
+	}
+	fmt.Printf("volume %s (%s): %d MiB, %d PG(s), nexus on %s\n", v.Name, v.UUID, v.SizeBytes>>20, v.PGCount,
+		v.NexusNode)
+	for _, m := range v.Members {
+		fmt.Printf("  member %d on %s\n", m.ID, m.Node)
+	}
+	if v.Degraded {
+		fmt.Println("  PLACEMENT_DEGRADED: fewer racks than replicas")
+	}
+	return nil
+}
+
+func rvolList(ctx context.Context, c *cluster.Client, asJSON bool) error {
+	vols, err := c.ListVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(vols)
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tSIZE_MB\tREPLICAS\tSTATE\tGEN\tNEXUS\tIN_SYNC\tUUID")
+	for _, v := range vols {
+		s, err := c.GetVolume(ctx, v.UUID)
+		inSync := "-"
+		if err == nil {
+			inSync = inSyncSummary(s)
+		}
+		fmt.Fprintf(w, "%s\t%d\t%d\t%s\t%d\t%s\t%s\t%s\n", v.Name, v.SizeBytes>>20, v.Replicas, v.State,
+			v.Generation, v.NexusNode, inSync, v.UUID)
+	}
+	return w.Flush()
+}
+
+// inSyncSummary is "3/3" when every PG has every member in sync, else the smallest
+// count over the PGs ("2/3").
+func inSyncSummary(s cluster.VolumeState) string {
+	low := len(s.Members)
+	for _, p := range s.PGs {
+		low = min(low, len(p.InSync))
+	}
+	return fmt.Sprintf("%d/%d", low, len(s.Members))
+}
+
+func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("rvol info needs a name or uuid")
+	}
+	s, err := c.GetVolume(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(s)
+	}
+	fmt.Printf("volume %s (%s)\n  size %d MiB, %d PG(s), %d replicas, state %s, generation %d, nexus on %s\n",
+		s.Name, s.UUID, s.SizeBytes>>20, s.PGCount, s.Replicas, s.State, s.Generation, s.NexusNode)
+	shard := map[uint32]schema.Shard{}
+	for _, sh := range s.Shards {
+		shard[sh.ID] = sh
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "\nMEMBER\tNODE\tSHARD\tIN_SYNC_PGS\tTRID")
+	for _, m := range s.Members {
+		n := 0
+		for _, p := range s.PGs {
+			if slices.Contains(p.InSync, m.ID) {
+				n++
+			}
+		}
+		sh, ok := shard[m.ID]
+		state := "missing"
+		if ok && sh.Ready {
+			state = "ready"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%d/%d\t%s\n", m.ID, m.Node, state, n, len(s.PGs), dash(sh.Trid))
+	}
+	w.Flush()
+	fmt.Println("\nPG  IN_SYNC  EPOCH")
+	for pg, p := range s.PGs {
+		ids := make([]string, len(p.InSync))
+		for i, id := range p.InSync {
+			ids[i] = fmt.Sprint(id)
+		}
+		fmt.Printf("%-3d {%s}  %d\n", pg, strings.Join(ids, ","), p.Epoch)
+	}
+	return nil
+}
+
+func rvolDelete(ctx context.Context, c *cluster.Client, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("rvol delete needs a name or uuid")
+	}
+	v, err := c.DeleteVolume(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("volume %s: deleting (the agents remove its shards and Nexus)\n", v.Name)
+	return nil
+}

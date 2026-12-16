@@ -3,6 +3,7 @@
 //	nuvctl node list
 //	nuvctl node drain|undrain|remove <id>
 //	nuvctl placement show --size 1TiB [--replicas 3] [--volume <uuid>]
+//	nuvctl rvol create --name vol1 --size 100GiB [--replicas 3]
 //	nuvctl --rpc /path/sock volume create --name vol1 --size 100GiB
 //	nuvctl --rpc /path/sock volume list
 package main
@@ -37,6 +38,13 @@ commands:
   node remove <id>             delete a stopped node's record
   placement show --size SIZE   show how a volume would be spread (dry run)
            [--replicas N] [--volume UUID]
+
+  rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE]
+                               create a replicated volume in etcd: members placed with HRW
+                               (one per rack), the agents build shards and start the Nexus
+  rvol list                    replicated volumes: state, generation, nexus node, in sync
+  rvol info NAME|UUID          members, shards and per-PG in-sync sets
+  rvol delete NAME|UUID        delete (the agents tear the volume down)
 
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
@@ -111,6 +119,14 @@ func main() {
 		}
 	case "placement show":
 		err = placementShow(ctx, c, args[2:])
+	case "rvol create":
+		err = rvolCreate(ctx, c, *jsonOut, args[2:])
+	case "rvol list":
+		err = rvolList(ctx, c, *jsonOut)
+	case "rvol info":
+		err = rvolInfo(ctx, c, *jsonOut, args[2:])
+	case "rvol delete":
+		err = rvolDelete(ctx, c, args[2:])
 	default:
 		flag.Usage()
 		os.Exit(2)

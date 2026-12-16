@@ -1,0 +1,509 @@
+// Package agent is the node agent's volume logic (Phase 2 M4): it turns the volume
+// records in etcd into data-plane objects on this node, and applies the Nexus's in-sync
+// commits to etcd.
+//
+// Reconcile (on every etcd change and every few seconds):
+//   - a member node keeps a local shard volume "s-<uuid>" (volume size + Nexus metadata),
+//     exports it over NVMe/TCP and publishes its shard record;
+//   - the Nexus node, once every shard is ready (first start) or right away (restart),
+//     claims the volume (new generation), creates the replicated volume (nvx_rvol_create
+//     with commit_socket and generation, in_sync from etcd after the first start) and
+//     exports it to clients;
+//   - a running Nexus that is fenced, or was started for another generation, is torn
+//     down and started again;
+//   - a deleting volume is torn down and its shard record removed.
+//
+// Commit server: the data plane sends each in-sync change on a Unix socket (one JSON
+// line); the agent applies it with cluster.CommitInSync and answers. The answer comes
+// only from etcd, so a Nexus never acknowledges a write after a change etcd refused.
+package agent
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"nuvex/controlplane/internal/cluster"
+	"nuvex/controlplane/internal/dataplane"
+	"nuvex/controlplane/internal/schema"
+)
+
+// MetaMB is the Nexus metadata in front of every shard (NVX_NEXUS_META_BLOCKS x 4 KiB).
+const MetaMB = 4356
+
+// DefaultNQN is the NQN prefix of every subsystem the agent exports.
+const DefaultNQN = "nqn.2026-12.io.nuvex"
+
+// Agent reconciles one node.
+type Agent struct {
+	Node       schema.Node     // this node (Addr: NVMe/TCP listen address host:port)
+	C          *cluster.Client // etcd
+	RPC        string          // data-plane JSON-RPC socket
+	CommitSock string          // where the data plane sends in-sync commits
+	NQN        string          // subsystem NQN prefix
+	Log        *slog.Logger
+	Resync     time.Duration // reconcile at least this often (default 5 s)
+}
+
+// ShardName is the local volume holding node's copy of a volume.
+func ShardName(uuid string) string { return "s-" + uuid }
+
+// ShardNQN and VolumeNQN are the exported subsystems.
+func (a *Agent) ShardNQN(uuid string) string  { return a.nqn() + ":shard-" + uuid }
+func (a *Agent) VolumeNQN(name string) string { return a.nqn() + ":vol-" + name }
+func (a *Agent) nqn() string {
+	if a.NQN == "" {
+		return DefaultNQN
+	}
+	return a.NQN
+}
+
+// Trid is the SPDK transport id of subsystem nqn at addr (host:port).
+func Trid(addr, nqn string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("node address %q: %w", addr, err)
+	}
+	return fmt.Sprintf("trtype:TCP adrfam:IPv4 traddr:%s trsvcid:%s subnqn:%s", host, port, nqn), nil
+}
+
+// ---------------------------------------------------------------- commit server
+
+type commitReq struct {
+	Op         string   `json:"op"`
+	UUID       string   `json:"uuid"`
+	Generation uint64   `json:"generation"`
+	PG         uint32   `json:"pg"`
+	InSync     []uint32 `json:"in_sync"`
+}
+
+type commitResp struct {
+	OK    bool   `json:"ok"`
+	Stale bool   `json:"stale,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// ServeCommits answers the data plane's in-sync commits until ctx ends.
+func (a *Agent) ServeCommits(ctx context.Context) error {
+	_ = os.Remove(a.CommitSock) // a socket left by an earlier agent
+	l, err := net.Listen("unix", a.CommitSock)
+	if err != nil {
+		return err
+	}
+	go func() { <-ctx.Done(); l.Close() }()
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go a.serveCommit(ctx, conn)
+	}
+}
+
+func (a *Agent) serveCommit(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var req commitReq
+	resp := commitResp{}
+	if err := json.Unmarshal(line, &req); err != nil || req.Op != "commit" {
+		resp.Error = "bad request"
+	} else {
+		// The data plane gives up after 15 s; answer before that.
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = a.C.CommitInSync(cctx, req.UUID, req.Generation, req.PG, req.InSync)
+		cancel()
+		switch {
+		case err == nil:
+			resp.OK = true
+			a.Log.Info("in-sync commit", "volume", req.UUID, "generation", req.Generation, "pg", req.PG,
+				"in_sync", req.InSync)
+		case errors.Is(err, cluster.ErrStale):
+			resp.Stale, resp.Error = true, err.Error()
+			a.Log.Warn("in-sync commit refused: stale generation", "volume", req.UUID,
+				"generation", req.Generation)
+		default:
+			resp.Error = err.Error()
+			a.Log.Error("in-sync commit failed", "volume", req.UUID, "err", err)
+		}
+	}
+	b, _ := json.Marshal(resp)
+	_, _ = conn.Write(append(b, '\n'))
+}
+
+// ---------------------------------------------------------------- reconcile
+
+// Run reconciles on every etcd change and every Resync until ctx ends or the etcd watch
+// fails (the caller reconnects).
+func (a *Agent) Run(ctx context.Context) error {
+	kick := make(chan struct{}, 1)
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	werr := make(chan error, 1)
+	go func() {
+		werr <- a.C.WatchVolumes(wctx, func() {
+			select {
+			case kick <- struct{}{}:
+			default:
+			}
+		})
+	}()
+	every := a.Resync
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-werr:
+			return fmt.Errorf("etcd watch: %w", err)
+		case <-kick:
+		case <-t.C:
+		}
+		if err := a.Reconcile(ctx); err != nil {
+			a.Log.Warn("reconcile", "err", err)
+		}
+	}
+}
+
+// local is the data plane's state, read once per pass.
+type local struct {
+	dp    *dataplane.Client
+	vols  map[string]bool // nvx_vol names
+	subs  map[string]bool // exported NQNs
+	tcpOK bool
+}
+
+// Reconcile runs one pass over every volume this node takes part in.
+func (a *Agent) Reconcile(ctx context.Context) error {
+	vols, err := a.C.ListVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	var mine []schema.Volume
+	for _, v := range vols {
+		if v.NexusNode == a.Node.ID || memberID(&v, a.Node.ID) != 0 {
+			mine = append(mine, v)
+		}
+	}
+	if len(mine) == 0 {
+		return nil
+	}
+	dp, err := dataplane.Dial(a.RPC, time.Minute)
+	if err != nil {
+		return fmt.Errorf("data plane: %w", err)
+	}
+	defer dp.Close()
+	l, err := a.readLocal(dp)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, v := range mine {
+		if err := a.reconcileVolume(ctx, l, v); err != nil {
+			errs = append(errs, fmt.Errorf("volume %s: %w", v.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func memberID(v *schema.Volume, node string) uint32 {
+	for _, m := range v.Members {
+		if m.Node == node {
+			return m.ID
+		}
+	}
+	return 0
+}
+
+func (a *Agent) readLocal(dp *dataplane.Client) (*local, error) {
+	l := &local{dp: dp, vols: map[string]bool{}, subs: map[string]bool{}}
+	var vols []dataplane.Volume
+	if err := dp.Call("nvx_vol_list", nil, &vols); err != nil {
+		return nil, fmt.Errorf("nvx_vol_list (is the pool open?): %w", err)
+	}
+	for _, v := range vols {
+		l.vols[v.Name] = true
+	}
+	var subs []struct {
+		NQN string `json:"nqn"`
+	}
+	if err := dp.Call("nvmf_get_subsystems", nil, &subs); err != nil {
+		return nil, err
+	}
+	for _, s := range subs {
+		l.subs[s.NQN] = true
+	}
+	var tr []struct {
+		Trtype string `json:"trtype"`
+	}
+	if err := dp.Call("nvmf_get_transports", nil, &tr); err != nil {
+		return nil, err
+	}
+	for _, t := range tr {
+		l.tcpOK = l.tcpOK || strings.EqualFold(t.Trtype, "TCP")
+	}
+	return l, nil
+}
+
+func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) error {
+	id := memberID(&v, a.Node.ID)
+	if v.State == schema.VolDeleting {
+		var errs []error
+		if v.NexusNode == a.Node.ID {
+			errs = append(errs, a.stopNexus(l, v))
+		}
+		if id != 0 {
+			errs = append(errs, a.dropShard(ctx, l, v))
+		}
+		return errors.Join(errs...)
+	}
+	if id != 0 {
+		if err := a.ensureShard(ctx, l, v, id); err != nil {
+			return fmt.Errorf("shard: %w", err)
+		}
+	}
+	if v.NexusNode == a.Node.ID {
+		if err := a.ensureNexus(ctx, l, v); err != nil {
+			return fmt.Errorf("nexus: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *Agent) ensureTCP(l *local) error {
+	if l.tcpOK {
+		return nil
+	}
+	if err := l.dp.Call("nvmf_create_transport", map[string]any{"trtype": "TCP"}, nil); err != nil {
+		return fmt.Errorf("nvmf_create_transport: %w", err)
+	}
+	l.tcpOK = true
+	return nil
+}
+
+// export makes bdev available as subsystem nqn on this node's address.
+func (a *Agent) export(l *local, nqn, bdev string) error {
+	if l.subs[nqn] {
+		return nil
+	}
+	if err := a.ensureTCP(l); err != nil {
+		return err
+	}
+	host, port, err := net.SplitHostPort(a.Node.Addr)
+	if err != nil {
+		return fmt.Errorf("node address %q: %w", a.Node.Addr, err)
+	}
+	serial := fmt.Sprintf("NVX%013d", time.Now().UnixNano()%1e13)
+	if err := l.dp.Call("nvmf_create_subsystem", map[string]any{"nqn": nqn, "allow_any_host": true,
+		"serial_number": serial, "model_number": "Nuvex"}, nil); err != nil {
+		return fmt.Errorf("nvmf_create_subsystem: %w", err)
+	}
+	if err := l.dp.Call("nvmf_subsystem_add_ns", map[string]any{"nqn": nqn,
+		"namespace": map[string]any{"bdev_name": bdev}}, nil); err != nil {
+		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
+		return fmt.Errorf("nvmf_subsystem_add_ns: %w", err)
+	}
+	if err := l.dp.Call("nvmf_subsystem_add_listener", map[string]any{"nqn": nqn,
+		"listen_address": map[string]any{"trtype": "tcp", "adrfam": "ipv4", "traddr": host, "trsvcid": port}},
+		nil); err != nil {
+		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
+		return fmt.Errorf("nvmf_subsystem_add_listener: %w", err)
+	}
+	l.subs[nqn] = true
+	return nil
+}
+
+func (a *Agent) unexport(l *local, nqn string) error {
+	if !l.subs[nqn] {
+		return nil
+	}
+	if err := l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil); err != nil {
+		return fmt.Errorf("nvmf_delete_subsystem: %w", err)
+	}
+	delete(l.subs, nqn)
+	return nil
+}
+
+func (a *Agent) ensureShard(ctx context.Context, l *local, v schema.Volume, id uint32) error {
+	name := ShardName(v.UUID)
+	if !l.vols[name] {
+		if err := l.dp.Call("nvx_vol_create", map[string]any{"name": name,
+			"size_mb": v.SizeBytes>>20 + MetaMB}, nil); err != nil {
+			return fmt.Errorf("nvx_vol_create %s: %w", name, err)
+		}
+		l.vols[name] = true
+		a.Log.Info("shard created", "volume", v.Name, "shard", name, "member", id)
+	}
+	nqn := a.ShardNQN(v.UUID)
+	if err := a.export(l, nqn, name); err != nil {
+		return err
+	}
+	trid, err := Trid(a.Node.Addr, nqn)
+	if err != nil {
+		return err
+	}
+	want := schema.Shard{Node: a.Node.ID, ID: id, Trid: trid, Ready: true}
+	s, err := a.C.GetVolume(ctx, v.UUID)
+	if err != nil {
+		return err
+	}
+	for _, have := range s.Shards {
+		if have == want {
+			return nil
+		}
+	}
+	return a.C.PutShard(ctx, v.UUID, want)
+}
+
+func (a *Agent) dropShard(ctx context.Context, l *local, v schema.Volume) error {
+	name := ShardName(v.UUID)
+	if err := a.unexport(l, a.ShardNQN(v.UUID)); err != nil {
+		return err
+	}
+	if l.vols[name] {
+		if err := l.dp.Call("nvx_vol_delete", map[string]any{"name": name}, nil); err != nil {
+			return fmt.Errorf("nvx_vol_delete %s: %w", name, err)
+		}
+		delete(l.vols, name)
+		a.Log.Info("shard deleted", "volume", v.Name, "shard", name)
+	}
+	return a.C.RemoveShard(ctx, v.UUID, a.Node.ID)
+}
+
+// rvolInfo is the part of nvx_rvol_info the agent uses.
+type rvolInfo struct {
+	Fenced     bool   `json:"fenced"`
+	Generation uint64 `json:"generation"`
+	Etcd       bool   `json:"etcd"`
+}
+
+func (a *Agent) rvol(l *local, name string) (*rvolInfo, error) {
+	var ri rvolInfo
+	err := l.dp.Call("nvx_rvol_info", map[string]any{"name": name}, &ri)
+	var re *dataplane.RPCError
+	if errors.As(err, &re) && re.Code == -2 { // -ENOENT: no such replicated volume
+		return nil, nil
+	}
+	if err != nil {
+		// Never read another error as "not running": a claim would fence a live Nexus.
+		return nil, fmt.Errorf("nvx_rvol_info: %w", err)
+	}
+	return &ri, nil
+}
+
+func (a *Agent) stopNexus(l *local, v schema.Volume) error {
+	if err := a.unexport(l, a.VolumeNQN(v.Name)); err != nil {
+		return err
+	}
+	ri, err := a.rvol(l, v.Name)
+	if err != nil || ri == nil {
+		return err
+	}
+	if err := l.dp.Call("nvx_rvol_delete", map[string]any{"name": v.Name}, nil); err != nil {
+		return fmt.Errorf("nvx_rvol_delete: %w", err)
+	}
+	a.Log.Info("nexus stopped", "volume", v.Name, "generation", ri.Generation)
+	return nil
+}
+
+func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) error {
+	ri, err := a.rvol(l, v.Name)
+	if err != nil {
+		return err
+	}
+	if ri != nil {
+		if !ri.Fenced && ri.Etcd && ri.Generation == v.Generation {
+			// Started, but the first-start mark may have failed: record it before clients
+			// can write, or a restart would write fresh metadata over the volume.
+			if !v.Initialized {
+				if err := a.C.MarkInitialized(ctx, v.UUID, v.Generation); err != nil {
+					return fmt.Errorf("mark initialized: %w", err)
+				}
+			}
+			return a.export(l, a.VolumeNQN(v.Name), v.Name)
+		}
+		// Fenced (etcd refused or unreachable), or an instance of another generation:
+		// the next claim fences that one for good; start again.
+		a.Log.Warn("nexus restart", "volume", v.Name, "fenced", ri.Fenced, "running_generation", ri.Generation,
+			"etcd_generation", v.Generation)
+		if err := a.stopNexus(l, v); err != nil {
+			return err
+		}
+	}
+	s, err := a.C.GetVolume(ctx, v.UUID)
+	if err != nil {
+		return err
+	}
+	nodes, err := a.C.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	addr := map[string]string{}
+	for _, n := range nodes {
+		addr[n.ID] = n.Addr
+	}
+	ready := map[uint32]bool{}
+	for _, sh := range s.Shards {
+		ready[sh.ID] = sh.Ready
+	}
+	var members []map[string]any
+	for _, m := range s.Members {
+		if !s.Initialized && !ready[m.ID] {
+			return nil // a new volume starts with every shard: wait
+		}
+		if m.Node == a.Node.ID {
+			if !l.vols[ShardName(v.UUID)] {
+				return nil
+			}
+			members = append(members, map[string]any{"id": m.ID, "shard": ShardName(v.UUID)})
+			continue
+		}
+		trid, err := Trid(addr[m.Node], a.ShardNQN(v.UUID))
+		if err != nil {
+			return fmt.Errorf("member %d on %s: %w", m.ID, m.Node, err)
+		}
+		members = append(members, map[string]any{"id": m.ID, "trid": trid})
+	}
+	cv, err := a.C.ClaimNexus(ctx, v.UUID, a.Node.ID)
+	if err != nil {
+		return fmt.Errorf("claim: %w", err)
+	}
+	params := map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20, "uuid": v.UUID, "members": members,
+		"commit_socket": a.CommitSock, "generation": cv.Generation}
+	if cv.Initialized {
+		sets := make([][]uint32, len(s.PGs))
+		for pg, p := range s.PGs {
+			sets[pg] = slices.Clone(p.InSync)
+		}
+		params["in_sync"] = sets
+	}
+	if err := l.dp.Call("nvx_rvol_create", params, nil); err != nil {
+		return fmt.Errorf("nvx_rvol_create (generation %d): %w", cv.Generation, err)
+	}
+	a.Log.Info("nexus started", "volume", v.Name, "generation", cv.Generation, "members", len(members),
+		"restart", cv.Initialized)
+	if !cv.Initialized {
+		if err := a.C.MarkInitialized(ctx, v.UUID, cv.Generation); err != nil {
+			return fmt.Errorf("mark initialized: %w", err)
+		}
+	}
+	return a.export(l, a.VolumeNQN(v.Name), v.Name)
+}

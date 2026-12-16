@@ -15,12 +15,19 @@
  * bits), reconnects lost remote members every 5 s and lets them rejoin, and copies
  * degraded grains to rebuilding members a few at a time.
  *
- * Until the control plane owns membership (M4), the in-sync sets are committed in memory
- * and reported by nvx_rvol_info; pass them back as in_sync to reopen the volume.
+ * Membership commits (spec 5.5): with commit_socket set, every in-sync change is sent to
+ * the node agent (a Unix socket, one JSON line each way), which applies it to etcd as a
+ * compare-and-swap on the volume generation. The Nexus waits for the answer (its ULT
+ * yields, other I/O continues); a refusal (stale generation: another Nexus owns the
+ * volume) or no answer within RV_COMMIT_TIMEOUT_MS fences the volume, so a write is never
+ * acknowledged after a membership change etcd did not record. Without commit_socket the
+ * sets are committed in memory (tests) and reported by nvx_rvol_info.
+ *   request:  {"op":"commit","uuid":"...","generation":N,"pg":P,"in_sync":[ids]}
+ *   reply:    {"ok":true} | {"ok":false,"stale":true|false,"error":"..."}
  *
  * JSON-RPC (all runtime):
  *   nvx_rvol_create {name, size_mb, uuid?, members: [{id, shard? | trid?}], in_sync?: [[id...] per PG],
- *                    io_timeout_ms?, no_digest?, intent_chunk_kib?}
+ *                    io_timeout_ms?, no_digest?, intent_chunk_kib?, commit_socket?, generation?}
  *       intent_chunk_kib: area one write-intent bit update covers (default 4096 = 4 MiB,
  *       64 = one grain, a power of two up to 65536); larger means fewer durable intent
  *       updates on the write path and a larger re-sync after a Nexus crash
@@ -45,7 +52,10 @@
 #include "spdk/uuid.h"
 
 #include <abt.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #define RV_TICK_MS        1000u
 #define RV_RECONNECT_MS   5000u
@@ -54,6 +64,7 @@
 #define RV_LOCAL_OPS      512u    /* local shard commands in flight: a whole write batch */
 #define RV_BATCH_MAX      128u    /* client writes per nvx_nexus_write_batch */
 #define RV_INTENT_CHUNK_KIB 4096u /* default write-intent chunk: 4 MiB */
+#define RV_COMMIT_TIMEOUT_MS 15000u /* agent unreachable this long: fence */
 /* ULT stack: Argobots defaults to 16 KiB with no guard page, too little for Nexus start
  * (restore_tracks + start: ~10 KiB) plus SPDK logging and NVMe/TCP submission. */
 #define RV_ULT_STACK      (256u << 10)
@@ -105,6 +116,8 @@ struct rv_vol {
 	uint32_t intent_chunk_grains;
 	struct nvx_nexus_recovery rec;
 	uint64_t commits;
+	char *commit_sock;                      /* agent socket, NULL: commit in memory */
+	uint64_t generation;                    /* etcd generation this Nexus claimed */
 	struct spdk_jsonrpc_request *req;
 	TAILQ_ENTRY(rv_vol) app_link;           /* app thread: lookup by name */
 	TAILQ_ENTRY(rv_vol) nx_link;            /* Nexus thread: housekeeping */
@@ -884,6 +897,7 @@ rv_free(struct rv_vol *v)
 	}
 	free(v->committed);
 	free(v->in_sync);
+	free(v->commit_sock);
 	free(v->name);
 	free(v);
 }
@@ -905,6 +919,128 @@ rv_teardown(struct rv_vol *v)
 	}
 }
 
+/* Yield to other ULTs for about ms milliseconds. */
+static void
+rv_pause(uint32_t ms)
+{
+	uint64_t end = now_ms() + ms;
+
+	while (now_ms() < end) {
+		nvx_remote_poll_all();
+		ABT_thread_yield();
+	}
+}
+
+/*
+ * One request/reply exchange with the agent. 0 and the reply line in buf, or -errno for
+ * a transport failure (worth retrying). The socket is non-blocking: waits yield.
+ */
+static int
+rv_agent_call(const char *path, const char *msg, char *buf, size_t cap, uint64_t end)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	size_t len = strlen(msg), off = 0, got = 0;
+	int fd, rc = 0;
+
+	if (strlen(path) >= sizeof(a.sun_path)) {
+		return -ENAMETOOLONG;
+	}
+	memcpy(a.sun_path, path, strlen(path) + 1);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		return -errno;
+	}
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) && errno != EINPROGRESS && errno != EAGAIN) {
+		rc = -errno;
+		goto out;
+	}
+	while (off < len) {
+		ssize_t n = send(fd, msg + off, len - off, MSG_NOSIGNAL);
+
+		if (n > 0) {
+			off += (size_t)n;
+		} else if (n < 0 && errno != EAGAIN && errno != EINTR && errno != ENOTCONN) {
+			rc = -errno;
+			goto out;
+		} else if (now_ms() >= end) {
+			rc = -ETIMEDOUT;
+			goto out;
+		} else {
+			ABT_thread_yield();
+		}
+	}
+	for (;;) {
+		ssize_t n = recv(fd, buf + got, cap - 1 - got, 0);
+
+		if (n > 0) {
+			got += (size_t)n;
+			buf[got] = '\0';
+			if (memchr(buf, '\n', got)) {
+				break;
+			}
+			if (got == cap - 1) {
+				rc = -EMSGSIZE;
+				goto out;
+			}
+		} else if (n == 0) {
+			rc = -ECONNRESET;
+			goto out;
+		} else if (errno != EAGAIN && errno != EINTR) {
+			rc = -errno;
+			goto out;
+		} else if (now_ms() >= end) {
+			rc = -ETIMEDOUT;
+			goto out;
+		} else {
+			nvx_remote_poll_all();
+			ABT_thread_yield();
+		}
+	}
+out:
+	close(fd);
+	return rc;
+}
+
+/*
+ * The etcd commit through the agent: 0 when etcd recorded the set, nonzero (fence) when
+ * it was refused or the agent did not answer in time.
+ */
+static int
+rv_commit_agent(struct rv_vol *v, uint32_t pg, const uint32_t *ids, uint32_t count)
+{
+	char msg[512], reply[512], u[SPDK_UUID_STRING_LEN];
+	uint64_t end = now_ms() + RV_COMMIT_TIMEOUT_MS;
+	size_t o;
+	int rc;
+
+	spdk_uuid_fmt_lower(u, sizeof(u), (const struct spdk_uuid *)v->uuid);
+	o = (size_t)snprintf(msg, sizeof(msg), "{\"op\":\"commit\",\"uuid\":\"%s\",\"generation\":%" PRIu64
+			     ",\"pg\":%u,\"in_sync\":[", u, v->generation, pg);
+	for (uint32_t i = 0; i < count; i++) {
+		o += (size_t)snprintf(msg + o, sizeof(msg) - o, "%s%u", i ? "," : "", ids[i]);
+	}
+	snprintf(msg + o, sizeof(msg) - o, "]}\n");
+	for (;;) {
+		rc = rv_agent_call(v->commit_sock, msg, reply, sizeof(reply), end);
+		if (rc == 0) {
+			break;
+		}
+		if (now_ms() >= end) {
+			SPDK_ERRLOG("nvx_rvol %s: agent at %s unreachable for %u ms (%s): fencing\n", v->name,
+				    v->commit_sock, RV_COMMIT_TIMEOUT_MS, spdk_strerror(-rc));
+			return -ETIMEDOUT;
+		}
+		rv_pause(200);
+	}
+	if (strstr(reply, "\"ok\":true")) {
+		return 0;
+	}
+	reply[strcspn(reply, "\n")] = '\0';
+	SPDK_ERRLOG("nvx_rvol %s: PG %u in-sync commit refused (generation %" PRIu64 "): %s\n", v->name, pg,
+		    v->generation, reply);
+	return strstr(reply, "\"stale\":true") ? -ESTALE : -EIO;
+}
+
 static int
 rv_commit(void *ctx, uint32_t pg, const uint32_t *ids, uint32_t count)
 {
@@ -912,6 +1048,13 @@ rv_commit(void *ctx, uint32_t pg, const uint32_t *ids, uint32_t count)
 	char s[64] = "";
 	size_t o = 0;
 
+	if (v->commit_sock) {
+		int rc = rv_commit_agent(v, pg, ids, count);
+
+		if (rc) {
+			return rc;
+		}
+	}
 	v->committed[pg].count = count;
 	memcpy(v->committed[pg].ids, ids, count * sizeof(*ids));
 	v->commits++;
@@ -1188,6 +1331,8 @@ struct rpc_create {
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_kib;
+	char *commit_socket;
+	uint64_t generation;
 };
 
 static int
@@ -1218,6 +1363,8 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"io_timeout_ms", offsetof(struct rpc_create, io_timeout_ms), spdk_json_decode_uint32, true},
 	{"no_digest", offsetof(struct rpc_create, no_digest), spdk_json_decode_bool, true},
 	{"intent_chunk_kib", offsetof(struct rpc_create, intent_chunk_kib), spdk_json_decode_uint32, true},
+	{"commit_socket", offsetof(struct rpc_create, commit_socket), spdk_json_decode_string, true},
+	{"generation", offsetof(struct rpc_create, generation), spdk_json_decode_uint64, true},
 };
 
 static void
@@ -1225,6 +1372,7 @@ rpc_create_free(struct rpc_create *c)
 {
 	free(c->name);
 	free(c->uuid);
+	free(c->commit_socket);
 	for (size_t i = 0; i < c->nmem; i++) {
 		free(c->mem[i].shard);
 		free(c->mem[i].trid);
@@ -1306,6 +1454,16 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	}
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
+	v->generation = c->generation;
+	if (c->commit_socket) {
+		if (!c->generation) {
+			goto err;       /* an etcd-backed volume needs the generation it claimed */
+		}
+		if (!(v->commit_sock = strdup(c->commit_socket))) {
+			rc = -ENOMEM;
+			goto err;
+		}
+	}
 	{
 		uint32_t kib = c->intent_chunk_kib ? c->intent_chunk_kib : RV_INTENT_CHUNK_KIB;
 		uint32_t grain_kib = NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE / 1024;
@@ -1432,6 +1590,8 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint32(w, "pg_count", v->pg_count);
 	spdk_json_write_named_bool(w, "fenced", nvx_nexus_is_fenced(v->nexus));
 	spdk_json_write_named_uint64(w, "commits", v->commits);
+	spdk_json_write_named_uint64(w, "generation", v->generation);
+	spdk_json_write_named_bool(w, "etcd", v->commit_sock != NULL);
 	spdk_json_write_named_array_begin(w, "members");
 	for (uint32_t i = 0; i < v->nmem; i++) {
 		struct rv_member *m = &v->mem[i];

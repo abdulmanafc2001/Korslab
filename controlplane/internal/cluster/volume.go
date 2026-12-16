@@ -278,7 +278,9 @@ func (c *Client) CommitInSync(ctx context.Context, uuid string, gen uint64, pg u
 		if err := json.Unmarshal(vr.Kvs[0].Value, &v); err != nil {
 			return err
 		}
-		if v.Generation != gen {
+		// A volume being deleted loses its shards one by one: fence the Nexus rather
+		// than record the ejections that causes.
+		if v.Generation != gen || v.State == schema.VolDeleting {
 			return ErrStale
 		}
 		if pg >= v.PGCount {
