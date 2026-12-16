@@ -10,9 +10,11 @@
  * allocation) and receive completions by spdk_thread_send_msg. Reactors never block.
  *
  * JSON-RPC (all runtime):
- *   nvx_pool_open   {path, data_paths?, create?, checkpoint_interval_ms?}
+ *   nvx_pool_open   {path, data_paths?, create?, checkpoint_interval_ms?, allow_missing?}
  *                                       open (recover) the pool: path = Tier 0 disk, data_paths =
- *                                       the other members (any order); registers one bdev per volume
+ *                                       the other members (any order); registers one bdev per volume;
+ *                                       allow_missing: a data disk that is missing (or cannot be
+ *                                       opened) is not an error, the pool opens degraded
  *   nvx_pool_add_disk {path, tier: nvme|ssd|hdd, label?, metadata_mirror?}
  *                                       format path as a data disk and add it to the pool;
  *                                       metadata_mirror: it also keeps a second copy of the
@@ -45,7 +47,7 @@ struct spdk_jsonrpc_request;
 typedef void (*bdev_nvxvol_cb)(void *arg, int rc);
 
 int bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, bool create,
-			  uint32_t ckpt_interval_ms, struct spdk_jsonrpc_request *req);
+			  uint32_t ckpt_interval_ms, bool allow_missing, struct spdk_jsonrpc_request *req);
 /* require_empty: re-check, on the exclusively opened disk, that its first and last MiB
  * are zero before formatting it (-ENOTEMPTY otherwise): the agent's hot attach. */
 void bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, bool mirror,

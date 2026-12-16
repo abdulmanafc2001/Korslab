@@ -21,6 +21,9 @@
 #  9d. grow vol1 online from 1 GiB to 1.5 GiB: a connected host sees the new size
 #      (Namespace Attribute Changed AEN), data past the old end reads back, shrink fails
 #  10. delete clone1 and snap1, then a quick bdevperf run over NVMe/TCP (4 KB random write and read, QD 32)
+#  10b. TRIM over NVMe/TCP (bdevperf unmap, 4 MiB): space goes back to the pool, reads as zeroes
+#  11. degraded open: the HDD image is gone; opening needs allow_missing; a new volume works,
+#      a volume on the HDD fails its reads cleanly; with the HDD back the pool is whole again
 #
 # No root, no kernel NVMe/TCP driver and no hugepages needed (WSL2 friendly).
 #   scripts/test-nvmf-volume.sh [workdir]        default workdir: build/nvmf-test
@@ -129,7 +132,8 @@ PY
 
 mkdir -p "$WORK"
 cd "$WORK"
-rm -f -- pool.img hdd.img nvme2.img fs.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
+rm -f -- pool.img hdd.img hdd.away nvme2.img fs.img cold.img cold-readback.img deg.img deg-readback.img zero64.img \
+  trim-readback.img readback.img snap-readback.img clone-readback.img junk.img junk2.img \
   xseg.img xseg-readback.img grow.img grow-readback.img target.log "$SOCK" "$WORK/host.sock"
 rm -rf -- files out
 # enable_flush: SPDK's initiator completes FLUSH locally unless told otherwise (default off);
@@ -409,6 +413,86 @@ PY
 done
 "${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; d=json.load(sys.stdin); print("pool:", ", ".join(f"{k}={d[k]}" for k in ("ndisks","extents_used","checkpoints","journal_records","dirty_marks","grain_first_writes","crc_errors")))'
 disks
+
+vol1_mb() {
+  "${RPC[@]}" nvx_vol_list | python3 -c 'import json,sys; print([v for v in json.load(sys.stdin) if v["name"]=="vol1"][0]["allocated_mb"])'
+}
+
+step "10b. TRIM over NVMe/TCP (spec 4.5): 4 MiB unmaps give vol1's space back; it reads as zeroes"
+before=$(vol1_mb)
+"$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m 0x2 --json initiator.json -q 8 -o 4194304 -w unmap -t 3 \
+  >perf-unmap.log 2>&1 || { tail -20 perf-unmap.log; exit 1; }
+flush_nvmf
+after=$(vol1_mb)
+echo "vol1 allocated: $before MiB -> $after MiB after TRIM"
+"${RPC[@]}" nvx_pool_info | python3 -c "$(cat <<'PY'
+import json, sys
+d = json.load(sys.stdin)
+assert d["unmaps"] > 0 and d["unmap_extents"] > 0, d
+print(f"  pool: {d['unmaps']} TRIMs, {d['unmap_extents']} extents and {d['unmap_grains']} grains given back")
+PY
+)"
+[[ "$after" -lt "$before" ]] || { echo "TRIM freed nothing: WRONG"; exit 1; }
+head -c $((64 << 20)) /dev/zero >zero64.img
+dd_nvmf dd-trim.log --ib Nvme0n1 --of trim-readback.img --count 64 || { tail -20 dd-trim.log; exit 1; }
+cmp -s zero64.img trim-readback.img && echo "vol1: first 64 MiB read back as zeroes after TRIM" \
+  || { echo "vol1 after TRIM: NOT ZERO"; exit 1; }
+
+step "11a. a volume on the HDD (cold1), then clean shutdown"
+"${RPC[@]}" nvx_vol_create '{"name":"cold1","size_mb":16,"tier":"hdd"}' >/dev/null
+add_ns cold1
+head -c $((16 << 20)) /dev/urandom >cold.img
+dd_nvmf dd-cold.log --if cold.img --ob Nvme0n2 || { tail -20 dd-cold.log; exit 1; }
+flush_nvmf
+HDD_ID=$("${RPC[@]}" nvx_pool_info | python3 -c 'import json,sys; print([d["disk_id"] for d in json.load(sys.stdin)["disks"] if d["tier"]=="hdd"][0])')
+echo "cold1: 16 MiB written on the HDD (disk $HDD_ID)"
+kill -INT "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
+rm -f -- "$SOCK"
+
+step "11b. degraded open: the HDD is gone; volumes elsewhere keep working"
+mv hdd.img hdd.away
+start_target
+if "${RPC[@]}" nvx_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":[\"$WORK/nvme2.img\",\"$WORK/hdd.img\"]}" >open-missing2.log 2>&1; then
+  echo "opening without the HDD succeeded without allow_missing: WRONG"; exit 1
+fi
+"$NVX_CTL" --rpc "$SOCK" pool open --path "$WORK/pool.img" --data "$WORK/nvme2.img" --data "$WORK/hdd.img" --allow-missing \
+  | tee open-degraded.log
+grep -c "DEGRADED: 1 disk" open-degraded.log >/dev/null || { echo "degraded open not reported"; exit 1; }
+"${RPC[@]}" nvx_pool_info | python3 -c "$(cat <<'PY'
+import json, sys
+d = json.load(sys.stdin)
+m = [k for k in d["disks"] if k["state"] == "missing"]
+assert d["disks_missing"] == 1 and len(m) == 1 and m[0]["tier"] == "hdd" and m[0]["path"] == "", d
+print(f"  pool info: disk {m[0]['disk_id']} (hdd) missing, {m[0]['data_extents']} extents of data on it")
+PY
+)"
+"${RPC[@]}" nvx_vol_create '{"name":"deg1","size_mb":64}' >/dev/null
+export_volume deg1 cold1
+head -c $((32 << 20)) /dev/urandom >deg.img
+dd_nvmf dd-deg.log --if deg.img --ob Nvme0n1 || { tail -20 dd-deg.log; exit 1; }
+flush_nvmf
+dd_nvmf dd-deg-read.log --ib Nvme0n1 --of deg-readback.img --count 32 || { tail -20 dd-deg-read.log; exit 1; }
+cmp -s deg.img deg-readback.img && echo "deg1: 32 MiB written and read back while degraded" || { echo "deg1: DIFFERENT"; exit 1; }
+dd_nvmf dd-cold-read.log --ib Nvme0n2 --of cold-readback.img --count 16 || true
+if grep -q "nvx_vol cold1: .* Input/output error" target.log; then
+  echo "cold1: reads fail cleanly (its data is on the missing HDD)"
+else
+  echo "cold1 read did not fail: WRONG"; exit 1
+fi
+kill -INT "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""
+rm -f -- "$SOCK"
+
+step "11c. the HDD is back: the pool is whole again"
+mv hdd.away hdd.img
+start_target
+"${RPC[@]}" nvx_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":[\"$WORK/nvme2.img\",\"$WORK/hdd.img\"]}" >open-whole.json
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["disks_missing"]==0 and r["disks"]==3, r; print("  opened with all 3 disks")' open-whole.json
+export_volume cold1 deg1
+dd_nvmf dd-cold-read.log --ib Nvme0n1 --of cold-readback.img --count 16 || { tail -20 dd-cold-read.log; exit 1; }
+cmp -s cold.img cold-readback.img && echo "cold1: identical to what was written before the HDD went away" \
+  || { echo "cold1: DIFFERENT"; exit 1; }
+dd_nvmf dd-deg-read.log --ib Nvme0n2 --of deg-readback.img --count 32 || { tail -20 dd-deg-read.log; exit 1; }
+cmp -s deg.img deg-readback.img && echo "deg1: still identical" || { echo "deg1: DIFFERENT"; exit 1; }
 
 step "clean shutdown"
 kill -INT "$TGT_PID"; wait "$TGT_PID" 2>/dev/null || true; TGT_PID=""

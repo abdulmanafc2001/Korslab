@@ -11,8 +11,17 @@
  * 4 MB extent slots. The checkpoint header carries the member table (disk uuid, id,
  * tier, slot range), so adding a disk is one checkpoint: a crash before it leaves the
  * old table and the half-added disk is ignored. Open takes the members in any order and
- * fails with -ENODEV if one is missing (no degraded mode on a single node: Phase 2
- * replication repairs from peers).
+ * fails with -ENODEV if one is missing, unless nvx_pool_opts.allow_missing asks for a
+ * degraded open (below).
+ *
+ * Degraded open: a missing data disk (never the Tier 0 disk or the metadata mirror)
+ * stays in the member table without a device. Volumes whose data is elsewhere work as
+ * usual. Reads of an extent whose data (or whose parent's data) is on the missing disk
+ * fail with -EIO, and so do writes and TRIMs that touch one, before anything changes.
+ * New extents never go there. Grains on it that recovery should have rescanned are
+ * carried by every checkpoint, so the open that finds the disk again rescans them;
+ * opened again with every member, the pool is whole. Draining a missing disk fails with
+ * -ENODEV (replacing a dead disk is Phase 2 M4.5d).
  *
  * Metadata mirror (spec 3.4): nvx_pool_add_mirror makes a second Tier 0 disk hold a
  * copy of the journal ring and of both checkpoint slots. Writes go to both and are
@@ -72,7 +81,18 @@
  * NVX_COW_MAX_DEPTH hops from data, and when a child owns 75% of its grains, the
  * remaining grains are copied into the extent (first-write rule: data, flush, OWN
  * records) and then an UNPARENT record drops the parent reference. Both run inline on
- * the write path (bounded: at most 63 grains, once per extent).
+ * the write path (bounded: at most 63 grains, once per extent). nvx_pool_flatten_step
+ * does the same in the background for children whose parent no one else uses any more
+ * (its snapshot was deleted): flattening frees the parent's space.
+ *
+ * TRIM / UNMAP (spec 4.5): nvx_vol_unmap makes a range read as zeroes. A whole extent of
+ * a thin volume is unmapped (UNMAP record; its space returns to the pool at the next
+ * checkpoint, or is kept by the snapshots that share it). Whole grains stop being owned
+ * (ZERO record; with a parent they are marked zeroed so reads stop there), and a thin
+ * extent left with nothing is unmapped too. Partial grains at the ends are written as
+ * zeroes. Shared extents are copied on write first, so snapshots keep their data. The
+ * records are made durable before it returns: the next write to a zeroed grain rewrites
+ * its blocks in place.
  */
 #ifndef NVX_POOL_H
 #define NVX_POOL_H
@@ -108,6 +128,11 @@ struct nvx_pool_opts {
 	 * Past it, each grain needs its own DIRTY record.
 	 */
 	uint32_t dirty_extent_max;
+	/*
+	 * Degraded open: a missing data disk is not an error (see above). The Tier 0 disk and
+	 * the metadata mirror must still be present (-ENODEV).
+	 */
+	uint8_t allow_missing;
 };
 #define NVX_DIRTY_EXTENT_NONE 0xffffffffu
 
@@ -119,7 +144,9 @@ struct nvx_recovery_stats {
 	uint64_t ms;
 	uint32_t disks;            /* members opened */
 	uint32_t disks_ignored;    /* devices passed in that are not members (e.g. an add that crashed) */
-	uint16_t missing_disk_id;  /* with -ENODEV: the member that was not passed in */
+	uint16_t missing_disk_id;  /* with -ENODEV (or a degraded open): the (first) member not passed in */
+	uint32_t disks_missing;    /* degraded open: members opened without a device */
+	uint64_t grains_stale;     /* degraded open: grains to rescan once the missing member is back */
 	uint32_t meta_copies;      /* metadata members: 1, or 2 with a mirror */
 	uint16_t checkpoint_disk_id; /* member whose checkpoint image was loaded */
 	uint16_t journal_disk_id;  /* member whose journal ring was replayed */
@@ -145,6 +172,13 @@ struct nvx_pool_stats {
 	uint64_t restores;             /* nvx_vol_restore calls that succeeded */
 	uint64_t extents_moved;        /* extents moved to another disk (drain) */
 	uint64_t grows;                /* nvx_vol_grow calls that succeeded */
+	uint64_t unmaps;               /* nvx_vol_unmap calls */
+	uint64_t unmap_grains;         /* owned grains given up by TRIM */
+	uint64_t unmap_extents;        /* extents a volume stopped mapping (TRIM) */
+	uint64_t unmap_partial;        /* partial grains TRIM wrote as zeroes */
+	uint64_t bg_flattens;          /* flattens done by nvx_pool_flatten_step */
+	uint32_t flatten_pending;      /* extents the background flattener would flatten */
+	uint32_t disks_missing;        /* degraded open: members without a device */
 };
 
 struct nvx_disk_info {
@@ -160,6 +194,7 @@ struct nvx_disk_info {
 	const struct nvx_blkdev *dev;   /* the device given to open / add_disk for this member; NULL once removed */
 	uint8_t draining;          /* nvx_pool_drain_disk: no new extents, data being moved off */
 	uint8_t removed;           /* nvx_pool_remove_disk: no device; its ids live on elsewhere */
+	uint8_t missing;           /* degraded open: not passed in; its data cannot be read */
 	uint32_t data_extents;     /* extents whose data is on this disk (0: drained) */
 };
 
@@ -184,7 +219,8 @@ int nvx_pool_create(struct nvx_blkdev *dev);
  * generation the primary's copy first), match its member table to the devices (any
  * order), replay the longest valid copy of the journal, write a fresh checkpoint (which
  * rewrites both metadata copies, repairing a damaged one).
- * Errors: -ENOENT no pool, -ENODEV a member is missing (rs->missing_disk_id), -EINVAL
+ * Errors: -ENOENT no pool, -ENODEV a member is missing (rs->missing_disk_id; see
+ * allow_missing), -EINVAL
  * devices from different pools, -EMEDIUMTYPE no Tier 0 disk, -EUCLEAN corrupt metadata
  * (every copy).
  */
@@ -246,6 +282,16 @@ uint32_t nvx_pool_drain_pending(const struct nvx_pool *p);
 int nvx_pool_drain_step(struct nvx_pool *p, uint32_t max, uint32_t *moved);
 int nvx_pool_remove_disk(struct nvx_pool *p, uint16_t disk_id);
 
+/*
+ * Background flattening: flattens up to max extents (*done), between I/O batches on the
+ * owner thread (not inside a batch: -EINVAL). Each one copies the grains it still reads
+ * from its parent chain (first-write rule), then drops the parent. -EIO a parent block
+ * failed its CRC (the scan goes on past it next time).
+ */
+int nvx_pool_flatten_step(struct nvx_pool *p, uint32_t max, uint32_t *done);
+/* Extents the background flattener would flatten now (a scan of the extent table). */
+uint32_t nvx_pool_flatten_pending(const struct nvx_pool *p);
+
 /* Checkpoint (unless failed) and free. The device is not closed. */
 int nvx_pool_close(struct nvx_pool *p);
 
@@ -304,6 +350,11 @@ int nvx_vol_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nb
 		  unsigned flags);
 /* Everything acknowledged before this call is durable when it returns 0. */
 int nvx_vol_flush(struct nvx_pool *p);
+/*
+ * TRIM (spec 4.5, see above): [lba, lba + nblocks) reads as zeroes afterwards; whole
+ * unused extents of a thin volume go back to the pool. -EROFS on a snapshot.
+ */
+int nvx_vol_unmap(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t nblocks);
 
 /*
  * Parallel reads. nvx_vol_read_plan resolves a read on the owner thread into disk

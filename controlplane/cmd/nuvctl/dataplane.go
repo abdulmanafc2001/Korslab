@@ -373,6 +373,8 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 	fs.Var(&data, "data", "additional pool disk (repeatable)")
 	create := fs.Bool("create", false, "initialize a new pool on an already formatted Tier 0 disk")
 	ckpt := fs.Uint64("checkpoint-interval-ms", 0, "checkpoint interval (0 = 5 s)")
+	allowMissing := fs.Bool("allow-missing", false,
+		"open degraded when a data disk is missing (volumes with data on it fail I/O until it is back)")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
@@ -396,6 +398,9 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 	if *ckpt != 0 {
 		params["checkpoint_interval_ms"] = *ckpt
 	}
+	if *allowMissing {
+		params["allow_missing"] = true
+	}
 	var res dataplane.OpenResult
 	if err := c.Call("nvx_pool_open", params, &res); err != nil {
 		return err
@@ -411,6 +416,10 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 	if res.Recovery.MetadataCopies > 1 {
 		fmt.Printf("metadata: mirrored on 2 disks; checkpoint from disk %d, journal from disk %d, %d damaged copies skipped\n",
 			res.Recovery.CheckpointDiskID, res.Recovery.JournalDiskID, res.Recovery.MetadataFallbacks)
+	}
+	if res.Recovery.DisksMissing > 0 {
+		fmt.Printf("DEGRADED: %d disk(s) missing (first: disk %d); data on them fails I/O until the pool is opened with them\n",
+			res.Recovery.DisksMissing, res.Recovery.MissingDiskID)
 	}
 	return nil
 }
@@ -480,6 +489,15 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fmt.Printf("dirty marks: %d; grain first writes: %d; crc errors: %d; tier fallbacks: %d\n",
 		p.DirtyMarks, p.GrainFirstWrites, p.CRCErrors, p.TierFallbacks)
 	fmt.Printf("reads: %d; writes: %d; flushes: %d\n", p.Reads, p.Writes, p.Flushes)
+	if p.Unmaps > 0 {
+		fmt.Printf("trim: %d calls, %d extents and %d grains freed\n", p.Unmaps, p.UnmapExtents, p.UnmapGrains)
+	}
+	if p.BgFlattens > 0 || p.FlattenPending > 0 {
+		fmt.Printf("flatten: %d in the background, %d pending\n", p.BgFlattens, p.FlattenPending)
+	}
+	if p.DisksMissing > 0 {
+		fmt.Printf("DEGRADED: %d disk(s) missing\n", p.DisksMissing)
+	}
 	if p.DrainPending > 0 || p.ExtentsMoved > 0 || p.DrainError != "" {
 		fmt.Printf("drain: %d extents moved, %d to go", p.ExtentsMoved, p.DrainPending)
 		if p.DrainError != "" {

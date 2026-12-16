@@ -32,6 +32,10 @@
 
 #define CKPT_INTERVAL_MS 5000 /* spec 3.5: checkpoint every 5 s */
 #define DRAIN_BUSY_GAP_MS 10  /* under client I/O, move at most one extent (4 MB) per 10 ms */
+#define FLATTEN_BUSY_GAP_MS 50   /* under client I/O, flatten at most one extent per 50 ms */
+#define FLATTEN_IDLE_SCAN_MS 1000 /* idle: look for extents to flatten once a second */
+#define FLATTEN_ERR_BACKOFF_MS 10000
+#define UNMAP_MAX_BLOCKS (1u << 18) /* 1 GiB per UNMAP child I/O: bounds one worker call */
 
 struct sv_vol {
 	struct spdk_bdev bdev;
@@ -61,6 +65,10 @@ static struct {
 	uint32_t ckpt_interval_ms;
 	int drain_err;                 /* worker: the drain stopped (until the next drain request) */
 	uint64_t drain_last_ms;        /* worker */
+	uint64_t flatten_next_ms;      /* worker: earliest next background flatten (or scan) */
+	bool allow_missing;            /* opened degraded: kept in the saved config */
+	char *skipped[NVX_POOL_MAX_DISKS]; /* data paths that could not be opened (degraded open) */
+	uint32_t nskipped;
 } g = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
 	.cv = PTHREAD_COND_INITIALIZER,
@@ -228,6 +236,38 @@ drain_tick(bool idle)
 	return moved > 0;
 }
 
+/*
+ * Background flattener (spec 4.2, nuvex/pool.h): one extent per call, between batches.
+ * Idle, back to back while there is work (a scan at most once a second when there is
+ * none); under client I/O, at most one per FLATTEN_BUSY_GAP_MS. Worker only.
+ */
+static bool
+flatten_tick(bool idle)
+{
+	uint64_t now = now_ms();
+	uint32_t done = 0;
+	int rc;
+
+	if (now < g.flatten_next_ms) {
+		return false;
+	}
+	rc = nvx_pool_flatten_step(g.pool, 1, &done);
+	g.flatten_next_ms = now + (idle ? 0 : FLATTEN_BUSY_GAP_MS);
+	if (rc) {
+		g.flatten_next_ms = now + FLATTEN_ERR_BACKOFF_MS;
+		SPDK_ERRLOG("nvx_vol: background flatten failed: %s (retrying in %u s)\n", spdk_strerror(-rc),
+			    FLATTEN_ERR_BACKOFF_MS / 1000);
+		return false;
+	}
+	if (!done) {
+		/* Nothing to do: the next scan in a second, not at once. */
+		g.flatten_next_ms = now + FLATTEN_IDLE_SCAN_MS;
+		return false;
+	}
+	g.writes_since_ckpt++;
+	return true;
+}
+
 static void *
 worker(void *arg)
 {
@@ -246,6 +286,7 @@ worker(void *arg)
 
 			pthread_mutex_unlock(&g.mu);
 			moved = drain_tick(true);
+			moved = flatten_tick(true) || moved;
 			if (moved) {
 				periodic_checkpoint(&last_ckpt);
 			}
@@ -277,6 +318,7 @@ worker(void *arg)
 			}
 		}
 		drain_tick(false);
+		flatten_tick(false);
 		/* Under constant load too: the timer bounds recovery work (journal, dirty grains). */
 		periodic_checkpoint(&last_ckpt);
 		pthread_mutex_lock(&g.mu);
@@ -357,6 +399,32 @@ nexus_flush(void *ctx)
 }
 
 static int
+nexus_unmap(void *ctx, uint64_t lba, uint32_t nblocks)
+{
+	struct sv_vol *v = ctx;
+
+	return nvx_vol_unmap(g.pool, v->vol_id, lba, nblocks);
+}
+
+/* UNMAP and WRITE_ZEROES: both leave the range reading as zeroes (spec 4.5). */
+static int
+io_unmap(struct sv_vol *v, struct spdk_bdev_io *io)
+{
+	uint64_t lba = io->u.bdev.offset_blocks, left = io->u.bdev.num_blocks;
+	int rc = 0;
+
+	while (left && !rc) {
+		uint32_t cnt = left < UNMAP_MAX_BLOCKS ? (uint32_t)left : UNMAP_MAX_BLOCKS;
+
+		rc = nvx_nexus_unmap(v->nexus, lba, cnt);
+		lba += cnt;
+		left -= cnt;
+	}
+	g.writes_since_ckpt++;
+	return rc;
+}
+
+static int
 io_rw(struct sv_vol *v, struct spdk_bdev_io *io)
 {
 	uint64_t lba = io->u.bdev.offset_blocks;
@@ -402,6 +470,10 @@ io_run(struct sv_work *w)
 	case SPDK_BDEV_IO_TYPE_FLUSH:
 		w->rc = nvx_nexus_flush(v->nexus);
 		break;
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+		w->rc = io_unmap(v, io);
+		break;
 	default:
 		w->rc = -ENOTSUP;
 	}
@@ -444,6 +516,8 @@ sv_submit(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
 		return;
 	case SPDK_BDEV_IO_TYPE_WRITE:
 	case SPDK_BDEV_IO_TYPE_FLUSH:
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 		submit((struct sv_work *)io->driver_ctx, io_run, io_done, io);
 		return;
 	case SPDK_BDEV_IO_TYPE_RESET:
@@ -459,8 +533,8 @@ sv_io_type_supported(void *ctx, enum spdk_bdev_io_type t)
 {
 	struct sv_vol *v = ctx;
 
-	/* WRITE_ZEROES is emulated by the bdev layer with writes; UNMAP comes with TRIM (spec 4.5). */
-	if (t == SPDK_BDEV_IO_TYPE_WRITE) {
+	/* TRIM (spec 4.5): UNMAP and WRITE_ZEROES give space back instead of writing zeroes. */
+	if (t == SPDK_BDEV_IO_TYPE_WRITE || t == SPDK_BDEV_IO_TYPE_UNMAP || t == SPDK_BDEV_IO_TYPE_WRITE_ZEROES) {
 		return !v->snap;
 	}
 	return t == SPDK_BDEV_IO_TYPE_READ || t == SPDK_BDEV_IO_TYPE_FLUSH || t == SPDK_BDEV_IO_TYPE_RESET;
@@ -533,6 +607,7 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap, bool
 		.write = nexus_write,
 		.prepare_write = nexus_prepare_write,
 		.flush = nexus_flush,
+		.unmap = nexus_unmap,
 	};
 	struct nvx_nexus_opts nopts = {
 		.size_blocks = blocks,
@@ -556,6 +631,9 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap, bool
 	v->bdev.blocklen = NVX_BLOCK_SIZE;
 	v->bdev.blockcnt = blocks;
 	v->bdev.write_cache = 1;   /* acknowledged writes are durable after FLUSH */
+	v->bdev.max_unmap = UNMAP_MAX_BLOCKS;
+	v->bdev.max_unmap_segments = 1;
+	v->bdev.max_write_zeroes = UNMAP_MAX_BLOCKS;
 	v->bdev.ctxt = v;
 	v->bdev.fn_table = &sv_fn_table;
 	/*
@@ -595,6 +673,11 @@ close_devs(void)
 		g.paths[i] = NULL;
 	}
 	g.ndevs = 0;
+	for (uint32_t i = 0; i < g.nskipped; i++) {
+		free(g.skipped[i]);
+		g.skipped[i] = NULL;
+	}
+	g.nskipped = 0;
 }
 
 static int
@@ -632,14 +715,20 @@ sv_config_json(struct spdk_json_write_ctx *w)
 		spdk_json_write_named_string(w, "method", "nvx_pool_open");
 		spdk_json_write_named_object_begin(w, "params");
 		spdk_json_write_named_string(w, "path", g.paths[0]);
-		if (g.ndevs > 1) {
+		if (g.ndevs > 1 || g.nskipped) {
 			spdk_json_write_named_array_begin(w, "data_paths");
 			for (uint32_t i = 1; i < g.ndevs; i++) {
 				if (g.paths[i]) { /* NULL: a removed disk */
 					spdk_json_write_string(w, g.paths[i]);
 				}
 			}
+			for (uint32_t i = 0; i < g.nskipped; i++) {
+				spdk_json_write_string(w, g.skipped[i]); /* missing now; may be back next time */
+			}
 			spdk_json_write_array_end(w);
+		}
+		if (g.allow_missing) {
+			spdk_json_write_named_bool(w, "allow_missing", true);
 		}
 		spdk_json_write_named_uint32(w, "checkpoint_interval_ms", g.ckpt_interval_ms);
 		spdk_json_write_object_end(w);
@@ -657,8 +746,9 @@ send_err(struct spdk_jsonrpc_request *req, int rc)
 
 int
 bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, bool create, uint32_t ckpt_interval_ms,
-		      struct spdk_jsonrpc_request *req)
+		      bool allow_missing, struct spdk_jsonrpc_request *req)
 {
+	struct nvx_pool_opts opts = { .allow_missing = allow_missing };
 	struct nvx_blkdev *devs[NVX_POOL_MAX_DISKS];
 	struct nvx_recovery_stats rs;
 	struct nvx_pool_stats st;
@@ -674,16 +764,27 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	}
 	for (size_t i = 0; i <= ndata; i++) {
 		const char *pth = i == 0 ? path : data_paths[i - 1];
+		uint32_t k = g.ndevs;
 
-		rc = nvx_blkdev_open_file(&g.devs[i], pth, 0, 0);
+		rc = nvx_blkdev_open_file(&g.devs[k], pth, 0, 0);
+		if (rc && allow_missing && i > 0 && !create) {
+			/* Degraded open: the pool decides whether that member may be missing. */
+			SPDK_WARNLOG("nvx_vol: cannot open %s: %s; opening without it\n", pth, spdk_strerror(-rc));
+			if (!(g.skipped[g.nskipped] = strdup(pth))) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+			g.nskipped++;
+			continue;
+		}
 		if (rc) {
 			SPDK_ERRLOG("nvx_vol: cannot open %s: %s\n", pth, spdk_strerror(-rc));
 			goto fail;
 		}
-		g.paths[i] = strdup(pth);
+		g.paths[k] = strdup(pth);
 		g.ndevs++;
-		devs[i] = &g.devs[i];
-		if (!g.paths[i]) {
+		devs[k] = &g.devs[k];
+		if (!g.paths[k]) {
 			rc = -ENOMEM;
 			goto fail;
 		}
@@ -695,13 +796,20 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 		}
 	}
 	/* Recovery runs here, synchronously: an admin step at node start, before export. */
-	rc = nvx_pool_open(devs, g.ndevs, NULL, &g.pool, &rs);
+	rc = nvx_pool_open(devs, g.ndevs, &opts, &g.pool, &rs);
 	if (rc) {
 		if (rc == -ENODEV) {
-			SPDK_ERRLOG("nvx_vol: pool disk %u is missing (pass every member in data_paths)\n",
-				    rs.missing_disk_id);
+			SPDK_ERRLOG("nvx_vol: pool disk %u is missing (pass every member in data_paths%s)\n",
+				    rs.missing_disk_id, allow_missing ? "; the Tier 0 disk and the metadata mirror are always needed"
+							: ", or open degraded with allow_missing");
 		}
 		goto fail;
+	}
+	g.allow_missing = allow_missing;
+	g.flatten_next_ms = 0;
+	if (rs.disks_missing) {
+		SPDK_WARNLOG("nvx_vol: DEGRADED: %u pool disk(s) missing (first: disk %u); data on them cannot be read "
+			     "or written until the pool is opened with them again\n", rs.disks_missing, rs.missing_disk_id);
 	}
 	nvx_pool_get_uuid(g.pool, g.uuid);
 	g.stop = false;
@@ -745,6 +853,7 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_uint64(w, "generation", st.generation);
 	spdk_json_write_named_uint32(w, "disks", st.disks);
+	spdk_json_write_named_uint32(w, "disks_missing", st.disks_missing);
 	spdk_json_write_named_uint32(w, "volumes", st.volumes);
 	spdk_json_write_named_uint32(w, "extents_total", st.extents_total);
 	spdk_json_write_named_uint32(w, "extents_used", st.extents_used);
@@ -758,6 +867,9 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	spdk_json_write_named_uint32(w, "checkpoint_disk_id", rs.checkpoint_disk_id);
 	spdk_json_write_named_uint32(w, "journal_disk_id", rs.journal_disk_id);
 	spdk_json_write_named_uint32(w, "metadata_fallbacks", rs.meta_fallbacks);
+	spdk_json_write_named_uint32(w, "disks_missing", rs.disks_missing);
+	spdk_json_write_named_uint32(w, "missing_disk_id", rs.missing_disk_id);
+	spdk_json_write_named_uint64(w, "grains_stale", rs.grains_stale);
 	spdk_json_write_object_end(w);
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(req, w);
@@ -781,7 +893,7 @@ static const char *
 dev_path(const struct nvx_blkdev *dev)
 {
 	if (!dev) {
-		return ""; /* removed member */
+		return ""; /* removed or missing member */
 	}
 	for (uint32_t i = 0; i < g.ndevs; i++) {
 		if (&g.devs[i] == dev && g.paths[i]) {
@@ -849,6 +961,14 @@ info_done(struct sv_work *w)
 	spdk_json_write_named_uint64(j, "tier_fallbacks", st->tier_fallbacks);
 	spdk_json_write_named_uint64(j, "extents_moved", st->extents_moved);
 	spdk_json_write_named_uint32(j, "drain_pending", ir->drain_pending);
+	spdk_json_write_named_uint32(j, "disks_missing", st->disks_missing);
+	spdk_json_write_named_uint64(j, "unmaps", st->unmaps);
+	spdk_json_write_named_uint64(j, "unmap_grains", st->unmap_grains);
+	spdk_json_write_named_uint64(j, "unmap_extents", st->unmap_extents);
+	spdk_json_write_named_uint64(j, "unmap_partial", st->unmap_partial);
+	spdk_json_write_named_uint64(j, "flattens", st->flattens);
+	spdk_json_write_named_uint64(j, "bg_flattens", st->bg_flattens);
+	spdk_json_write_named_uint32(j, "flatten_pending", st->flatten_pending);
 	if (ir->drain_err) {
 		spdk_json_write_named_string(j, "drain_error", spdk_strerror(-ir->drain_err));
 	}
@@ -865,7 +985,8 @@ info_done(struct sv_work *w)
 		spdk_json_write_named_string(j, "label", d->label);
 		spdk_json_write_named_uint32(j, "extents_total", d->extents_total);
 		spdk_json_write_named_uint32(j, "extents_used", d->extents_used);
-		spdk_json_write_named_string(j, "state", d->removed ? "removed" : d->draining ? "draining" : "active");
+		spdk_json_write_named_string(j, "state", d->removed ? "removed" : d->missing ? "missing" :
+						    d->draining ? "draining" : "active");
 		spdk_json_write_named_uint32(j, "data_extents", d->data_extents);
 		spdk_json_write_named_uint64(j, "read_ios", d->read_ios);
 		spdk_json_write_named_uint64(j, "write_ios", d->write_ios);

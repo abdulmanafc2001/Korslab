@@ -100,6 +100,8 @@ struct nvx_nexus_target {
 			   uint64_t *tag);
 	int (*start_flush)(void *ctx, uint64_t *tag);
 	int (*wait)(void *ctx, uint64_t tag);
+	/* Optional: TRIM, the range reads as zeroes afterwards (see nvx_nexus_unmap). */
+	int (*unmap)(void *ctx, uint64_t lba, uint32_t nblocks);
 };
 
 enum nvx_nexus_member_state {
@@ -192,6 +194,8 @@ struct nvx_nexus_stats {
 	uint64_t meta_writes;         /* metadata blocks written to members */
 	uint64_t meta_failures;       /* members ejected after a metadata write failed */
 	uint64_t header_writes;
+	uint64_t unmaps;              /* nvx_nexus_unmap calls that reached a member */
+	uint64_t bytes_unmapped;
 };
 
 /* Spec 3.1: pg_count = clamp(ceil(size_bytes / 64 GiB), 1, 256). */
@@ -282,6 +286,13 @@ struct nvx_nexus_wreq {
  */
 int nvx_nexus_write_batch(struct nvx_nexus *n, struct nvx_nexus_wreq *w, uint32_t count);
 int nvx_nexus_flush(struct nvx_nexus *n);
+/*
+ * TRIM (spec 4.5): [lba, lba + nblocks) reads as zeroes afterwards. Supported when every
+ * PG it touches has a single member, in sync, whose target has unmap (an unreplicated
+ * volume); -ENOTSUP otherwise (replicas would have to agree on every grain: later),
+ * checked before anything is unmapped.
+ */
+int nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks);
 
 uint32_t nvx_nexus_get_pg_count(const struct nvx_nexus *n);
 uint64_t nvx_nexus_get_size_blocks(const struct nvx_nexus *n);

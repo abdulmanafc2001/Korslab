@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Nuvex Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-16 (after Phase 2 M4.5c, commit `924384a`).
+Last updated: 2026-12-16 (Phase 1 complete; verified on dev-22, after Phase 2 M4.5c).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -14,7 +14,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | Phase | Scope | Spec estimate | State | Progress |
 |---|---|---|---|---|
 | 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
-| 1 | Single-node block storage | 6–8 months | 🟡 | ~95% (3 leftovers) |
+| 1 | Single-node block storage | 6–8 months | ✅ | 100% |
 | 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~60% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
 | 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
@@ -22,8 +22,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 
 Weighted by the spec's estimates (midpoints, about 46 months of work in total):
 
-- **Whole project: about 27% done** (about 12.5 of 46 months of work).
-- **First product release v1.0 (Phases 0–2): about 80% done** (about 12.5 of 15 months of work).
+- **Whole project: about 28% done** (about 12.8 of 46 months of work).
+- **First product release v1.0 (Phases 0–2): about 85% done** (about 12.8 of 15 months of work).
 
 These are estimates of work, not dates.
 
@@ -31,7 +31,7 @@ These are estimates of work, not dates.
 
 | Release | Contents | State |
 |---|---|---|
-| **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export | ✅ done, except TRIM, the background flattener and opening a pool with a missing disk (steps 1.10–1.12) |
+| **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export, TRIM, background flattening, degraded open | ✅ done |
 | **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | 🟡 most of it done; dead-disk handling left |
 | **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ⬜ |
 | **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics | ⬜ |
@@ -49,7 +49,7 @@ These are estimates of work, not dates.
 | 0.3 | Crash-simulator SPDK bdev, stress test, node daemon | ✅ |
 | 0.4 | Go control-plane skeleton, placement, benchmark kit | ✅ |
 
-### Phase 1: Single-node block storage 🟡
+### Phase 1: Single-node block storage ✅
 
 | Step | What | State |
 |---|---|---|
@@ -62,12 +62,12 @@ These are estimates of work, not dates.
 | 1.7 | Thick provisioning, online volume grow | ✅ |
 | 1.8 | Tier 0 metadata mirrored on a second disk | ✅ |
 | 1.9 | Write path speed-ups: worker off the reactor cores, deferred first-write flush | ✅ |
-| 1.10 | TRIM / UNMAP (spec 4.5): space freed by the host goes back to the pool, recorded in the journal | ⬜ |
-| 1.11 | Background flattener (spec 4.2): copy a clone's borrowed data in while idle. The chain-depth limit and flattening on write already exist; only the background job is missing | ⬜ |
-| 1.12 | Degraded open: a pool with a missing or dead data disk still opens and serves the volumes whose data is elsewhere (today the open fails with -ENODEV) | ⬜ planned together with M4.5d |
+| 1.10 | TRIM / UNMAP (spec 4.5): space freed by the host goes back to the pool, recorded in the journal | ✅ |
+| 1.11 | Background flattener (spec 4.2): copy a clone's borrowed data in while idle, on the bdev worker thread | ✅ |
+| 1.12 | Degraded open: a pool with a missing data disk still opens with `allow_missing` and serves volumes whose data is elsewhere; replacing a dead disk stays M4.5d | ✅ |
 
-All nine deliverables the spec lists for Phase 1 are done; 1.10 to 1.12 come from other
-sections of the spec and were set aside so replication could start.
+All twelve steps of Phase 1 are done; 1.10 to 1.12 were completed after the replicated
+storage work and verified on dev-22.
 
 ### Phase 2: Replicated block storage and CSI 🟡
 

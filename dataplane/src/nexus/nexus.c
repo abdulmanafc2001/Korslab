@@ -1600,7 +1600,8 @@ same_target(const struct nvx_nexus_target *a, const struct nvx_nexus_target *b)
 {
 	return a->ctx == b->ctx && a->read == b->read && a->write == b->write &&
 	       a->prepare_write == b->prepare_write && a->flush == b->flush &&
-	       a->start_write == b->start_write && a->start_flush == b->start_flush && a->wait == b->wait;
+	       a->start_write == b->start_write && a->start_flush == b->start_flush && a->wait == b->wait &&
+	       a->unmap == b->unmap;
 }
 
 /* Common entry checks of the I/O calls. */
@@ -2166,6 +2167,69 @@ nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 		pos += cnt;
 		left -= cnt;
 		done += cnt;
+	}
+	write_unlock(n, &r, 1);
+	return rc;
+}
+
+/* The single in-sync member of the PG behind lba that can unmap, or NULL. */
+static struct nx_member *
+unmap_member(struct nvx_nexus *n, uint64_t lba)
+{
+	struct nx_pg *p = &n->pgs[seg_pg(n, lba / NVX_NEXUS_SEGMENT_BLOCKS)];
+
+	if (p->count != 1 || p->mem[0].state != NVX_NEXUS_IN_SYNC || !p->mem[0].m.target.unmap) {
+		return NULL;
+	}
+	return &p->mem[0];
+}
+
+int
+nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
+{
+	struct nx_range r = { .lba = lba, .end = lba + nblocks };
+	uint64_t pos;
+	uint32_t left;
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	if ((rc = io_check(n))) {
+		return rc;
+	}
+	if (nblocks == 0) {
+		return 0;
+	}
+	if (!in_range(n, lba, nblocks)) {
+		return -EINVAL;
+	}
+	if (n->read_only) {
+		return -EROFS;
+	}
+	if ((rc = write_lock(n, &r, 1))) {
+		return rc;
+	}
+	/* All segments first: either the whole range can be unmapped or nothing is. */
+	for (pos = lba - lba % NVX_NEXUS_SEGMENT_BLOCKS; pos < r.end; pos += NVX_NEXUS_SEGMENT_BLOCKS) {
+		if (!unmap_member(n, pos)) {
+			write_unlock(n, &r, 1);
+			return -ENOTSUP;
+		}
+	}
+	n->st.unmaps++;
+	n->st.bytes_unmapped += (uint64_t)nblocks * NVX_BLOCK_SIZE;
+	for (pos = lba, left = nblocks; left && !rc;) {
+		uint32_t cnt = (uint32_t)(NVX_NEXUS_SEGMENT_BLOCKS - pos % NVX_NEXUS_SEGMENT_BLOCKS);
+		struct nx_member *mem = unmap_member(n, pos);
+
+		if (cnt > left) {
+			cnt = left;
+		}
+		n->st.segments++;
+		rc = mem->m.target.unmap(mem->m.target.ctx, n->moff + pos, cnt);
+		pos += cnt;
+		left -= cnt;
 	}
 	write_unlock(n, &r, 1);
 	return rc;

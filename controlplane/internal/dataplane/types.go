@@ -54,6 +54,14 @@ type Pool struct {
 	ExtentsMoved       uint64     `json:"extents_moved"`
 	DrainPending       uint32     `json:"drain_pending"`
 	DrainError         string     `json:"drain_error,omitempty"`
+	DisksMissing       uint32     `json:"disks_missing"`
+	Unmaps             uint64     `json:"unmaps"`
+	UnmapGrains        uint64     `json:"unmap_grains"`
+	UnmapExtents       uint64     `json:"unmap_extents"`
+	UnmapPartial       uint64     `json:"unmap_partial"`
+	Flattens           uint64     `json:"flattens"`
+	BgFlattens         uint64     `json:"bg_flattens"`
+	FlattenPending     uint32     `json:"flatten_pending"`
 	Disks              []PoolDisk `json:"disks"`
 }
 
@@ -67,7 +75,7 @@ type PoolDisk struct {
 	Label        string `json:"label"`
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
-	State        string `json:"state"`        // active, draining or removed
+	State        string `json:"state"`        // active, draining, missing or removed
 	DataExtents  uint32 `json:"data_extents"` // extents whose data is on this disk
 	ReadIOs      uint64 `json:"read_ios"`
 	WriteIOs     uint64 `json:"write_ios"`
@@ -81,6 +89,7 @@ type OpenResult struct {
 	Volumes      uint32 `json:"volumes"`
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
+	DisksMissing uint32 `json:"disks_missing"`
 	Recovery     struct {
 		CheckpointGeneration uint64 `json:"checkpoint_generation"`
 		JournalBlocks        uint64 `json:"journal_blocks"`
@@ -91,6 +100,9 @@ type OpenResult struct {
 		CheckpointDiskID     uint32 `json:"checkpoint_disk_id"`
 		JournalDiskID        uint32 `json:"journal_disk_id"`
 		MetadataFallbacks    uint32 `json:"metadata_fallbacks"`
+		DisksMissing         uint32 `json:"disks_missing"`
+		MissingDiskID        uint32 `json:"missing_disk_id"`
+		GrainsStale          uint64 `json:"grains_stale"`
 	} `json:"recovery"`
 }
 

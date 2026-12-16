@@ -1965,6 +1965,379 @@ test_pool_drain(void)
 	free(v.mh);
 }
 
+/* ================================================================ pool: TRIM, background flattening, degraded open */
+/* TRIM a range of the volume and of its model image. */
+static void
+sv_unmap(struct nvx_pool *p, uint64_t id, uint8_t *model, uint64_t lba, uint32_t n)
+{
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_unmap(p, id, lba, n), 0);
+	memset(model + lba * BS, 0, (size_t)n * BS);
+}
+
+static uint64_t
+mapped_extents(struct nvx_pool *p, uint64_t id)
+{
+	struct nvx_vol_info vi;
+
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_info(p, id, &vi), 0);
+	return vi.mapped_extents;
+}
+
+static void
+test_pool_trim(void)
+{
+	struct nvx_blkdev dev;
+	struct nvx_crashsim *cs = new_pool_disk(&dev);
+	size_t img = SV_BLOCKS * BS, kimg = 2ull * NVX_EXTENT_BLOCKS * BS;
+	uint8_t *mv = calloc(1, img), *ms = malloc(img), *mk = calloc(1, kimg), *me = calloc(1, img);
+	struct nvx_pool_stats st0, st;
+	struct nvx_recovery_stats rs;
+	struct nvx_pool *p;
+	struct nvx_rng r;
+	uint64_t v, s1, k, e;
+
+	nvx_rng_seed(&r, 0x7e1a);
+	CU_ASSERT_FATAL(mv && ms && mk && me);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create(p, "vol", SV_BLOCKS * BS, &v), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create(p, "empty", SV_BLOCKS * BS, &e), 0);
+	sv_write(p, v, mv, &r, 0, (uint32_t)SV_BLOCKS);
+	CU_ASSERT_EQUAL(nvx_pool_checkpoint(p), 0);
+	nvx_pool_get_stats(p, &st0);
+
+	/* Argument checks; a never-written range needs nothing. */
+	CU_ASSERT_EQUAL(nvx_vol_unmap(p, v, SV_BLOCKS, 1), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_vol_unmap(p, v, 0, 0), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_vol_unmap(p, 999, 0, 1), -ENOENT);
+	sv_unmap(p, e, me, 0, (uint32_t)SV_BLOCKS);
+	sv_unmap(p, e, me, 7, 100);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.unmap_extents + st.unmap_grains + st.unmap_partial, 0);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used);
+	CU_ASSERT(sv_same(p, e, me, 0, SV_BLOCKS));
+
+	/* A whole extent of a thin volume goes back to the pool. */
+	sv_unmap(p, v, mv, 1024, 1024);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.unmap_extents - st0.unmap_extents, 1);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used - 1);
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 3);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+
+	/* Whole grains stop being owned; the partial grains at both ends are written as zeroes. */
+	st0 = st;
+	sv_unmap(p, v, mv, 30, 60); /* grain 1 partial, grains 2..4 whole, grain 5 partial */
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.unmap_grains - st0.unmap_grains, 3);
+	CU_ASSERT_EQUAL(st.unmap_partial - st0.unmap_partial, 2);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used);
+	/* Inside one grain; across the boundary of two grains without a whole one. */
+	sv_unmap(p, v, mv, 200, 5);
+	sv_unmap(p, v, mv, 250, 12);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	/* Already zero: nothing to do. */
+	nvx_pool_get_stats(p, &st0);
+	sv_unmap(p, v, mv, 30, 60);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.unmap_grains, st0.unmap_grains);
+	CU_ASSERT_EQUAL(st.unmap_partial, st0.unmap_partial);
+	CU_ASSERT_EQUAL(st.writes, st0.writes);
+
+	/* A snapshot never changes when its volume is trimmed. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_snapshot(p, v, "s1", &s1), 0);
+	memcpy(ms, mv, img);
+	CU_ASSERT_EQUAL(nvx_vol_unmap(p, s1, 0, 1), -EROFS);
+	nvx_pool_get_stats(p, &st0);
+	sv_unmap(p, v, mv, 2048, 1024); /* a whole shared extent: only the volume's reference goes */
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used);
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 2);
+	CU_ASSERT_EQUAL(mapped_extents(p, s1), 3);
+	sv_unmap(p, v, mv, 3072 + 64, 128); /* grains 4..11 of a shared extent: a child, zeroed grains */
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.cow_extents - st0.cow_extents, 1);
+	CU_ASSERT_EQUAL(st.cow_grain_copies, st0.cow_grain_copies);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	/* 48 of 64 grains zeroed: the child is flattened (the rest copied in, parent dropped). */
+	sv_unmap(p, v, mv, 3072 + 192, 640); /* grains 12..51 */
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.flattens - st0.flattens, 1);
+	CU_ASSERT_EQUAL(st.flatten_grains - st0.flatten_grains, 16);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	/* Trimmed grains take writes again. */
+	sv_write(p, v, mv, &r, 40, 8);
+	sv_write(p, v, mv, &r, 3072 + 100, 20);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+
+	/* After a flush a power cut keeps it all: recovery replays the ZERO and UNMAP records. */
+	sv_unmap(p, v, mv, 512, 256);
+	sv_unmap(p, v, mv, 3072, 1024);
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 1);
+	CU_ASSERT_EQUAL(nvx_vol_flush(p), 0);
+	nvx_pool_abandon(p);
+	nvx_crashsim_crash(cs, 7, 0, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, &rs), 0);
+	CU_ASSERT(rs.journal_records > 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 1);
+
+	/* Thick: TRIM reads as zeroes but the extents stay reserved. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_ex(p, "thick", kimg, NVX_TIER_ANY, 1, &k), 0);
+	sv_write(p, k, mk, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	nvx_pool_get_stats(p, &st0);
+	sv_unmap(p, k, mk, 0, NVX_EXTENT_BLOCKS);
+	sv_unmap(p, k, mk, NVX_EXTENT_BLOCKS + 7, 100);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, st0.extents_used);
+	CU_ASSERT_EQUAL(st.unmap_extents, st0.unmap_extents);
+	CU_ASSERT_EQUAL(mapped_extents(p, k), 2);
+	CU_ASSERT(sv_same(p, k, mk, 0, 2 * NVX_EXTENT_BLOCKS));
+
+	/* A thin extent whose grains are all trimmed, piece by piece, goes back to the pool too. */
+	sv_write(p, v, mv, &r, 1024, 64);
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 2);
+	sv_unmap(p, v, mv, 1024, 32);
+	sv_unmap(p, v, mv, 1024 + 32, 32);
+	CU_ASSERT_EQUAL(mapped_extents(p, v), 1);
+
+	/* Reopen: everything as it was. */
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, s1, ms, 0, SV_BLOCKS));
+	CU_ASSERT(sv_same(p, k, mk, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	nvx_crashsim_destroy(cs);
+	free(mv);
+	free(ms);
+	free(mk);
+	free(me);
+}
+
+static void
+test_pool_bg_flatten(void)
+{
+	struct nvx_blkdev dev;
+	struct nvx_crashsim *cs = new_pool_disk(&dev);
+	size_t img = SV_BLOCKS * BS;
+	uint8_t *mv = calloc(1, img);
+	struct nvx_pool_stats st0, st;
+	struct nvx_pool *p;
+	struct nvx_rng r;
+	uint64_t v, s1;
+	uint32_t done, left;
+
+	nvx_rng_seed(&r, 0xf1a7);
+	CU_ASSERT_FATAL(mv != NULL);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create(p, "vol", SV_BLOCKS * BS, &v), 0);
+	sv_write(p, v, mv, &r, 0, (uint32_t)SV_BLOCKS);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_snapshot(p, v, "s1", &s1), 0);
+	/* One small write per extent: four children, their parents shared with the snapshot. */
+	for (uint64_t x = 0; x < 4; x++) {
+		sv_write(p, v, mv, &r, x * NVX_EXTENT_BLOCKS + 5, 1);
+	}
+	CU_ASSERT_EQUAL(nvx_pool_flatten_pending(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_flatten_step(p, 8, &done), 0);
+	CU_ASSERT_EQUAL(done, 0);
+
+	/* The snapshot goes: each parent is used by its child alone, worth flattening. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_delete(p, s1), 0);
+	nvx_pool_get_stats(p, &st0);
+	CU_ASSERT_EQUAL(st0.extents_used, 8);
+	CU_ASSERT_EQUAL(st0.flatten_pending, 4);
+	nvx_pool_batch_begin(p);
+	CU_ASSERT_EQUAL(nvx_pool_flatten_step(p, 1, &done), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_pool_batch_end(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_flatten_step(p, 1, &done), 0);
+	CU_ASSERT_EQUAL(done, 1);
+	CU_ASSERT_EQUAL(nvx_pool_flatten_pending(p), 3);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+
+	/* A power cut without a flush: either state is fine, the data is the same. */
+	nvx_pool_abandon(p);
+	nvx_crashsim_crash(cs, 11, 50, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	left = nvx_pool_flatten_pending(p);
+	CU_ASSERT(left == 3 || left == 4);
+
+	/* The rest; parents are freed. */
+	CU_ASSERT_EQUAL(nvx_pool_flatten_step(p, 10, &done), 0);
+	CU_ASSERT_EQUAL(done, left);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.flatten_pending, 0);
+	CU_ASSERT_EQUAL(st.bg_flattens, left);
+	CU_ASSERT_EQUAL(st.extents_used, 4);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_vol_flush(p), 0);
+	nvx_pool_abandon(p);
+	nvx_crashsim_crash(cs, 12, 0, 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev, NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_flatten_pending(p), 0);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.extents_used, 4);
+	CU_ASSERT(sv_same(p, v, mv, 0, SV_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	nvx_crashsim_destroy(cs);
+	free(mv);
+}
+
+/* Open the degraded-test pool from the devices given (NULL entries skipped). */
+static int
+open_some(struct nvx_blkdev **d, int n, int allow, struct nvx_pool **p, struct nvx_recovery_stats *rs)
+{
+	struct nvx_pool_opts o = { .allow_missing = (uint8_t)allow };
+	struct nvx_blkdev *devs[4];
+	uint32_t k = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (d[i]) {
+			devs[k++] = d[i];
+		}
+	}
+	return nvx_pool_open(devs, k, &o, p, rs);
+}
+
+static void
+test_pool_degraded(void)
+{
+	/* NVMe Tier 0 (4 slabs), SSD and HDD (1 slab each). */
+	static const uint64_t blocks[3] = { DISK_BLOCKS, 2ull * NVX_SLAB_BLOCKS + 1, 2ull * NVX_SLAB_BLOCKS + 1 };
+	size_t img = 2ull * NVX_EXTENT_BLOCKS * BS;
+	uint8_t *mf = calloc(1, img), *mc = calloc(1, img), *mw = calloc(1, img), *mn = calloc(1, img);
+	struct nvx_crashsim *cs[3];
+	struct nvx_blkdev dev[3], *d[3];
+	struct nvx_disk_info di[4];
+	struct nvx_recovery_stats rs;
+	struct nvx_pool_stats st;
+	struct nvx_pool *p;
+	struct nvx_rng r;
+	uint64_t fast, cold, warm, newv, snap;
+	uint16_t hdd;
+	uint64_t stale;
+	uint32_t moved;
+	uint8_t one[BS];
+
+	nvx_rng_seed(&r, 0xde9a);
+	CU_ASSERT_FATAL(mf && mc && mw && mn);
+	for (int i = 0; i < 3; i++) {
+		cs[i] = nvx_crashsim_create(blocks[i]);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(cs[i]);
+		nvx_blkdev_from_crashsim(&dev[i], cs[i]);
+		d[i] = &dev[i];
+	}
+	CU_ASSERT_EQUAL_FATAL(nvx_format(&dev[0], &g_fmt, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_create(&dev[0]), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev[0], NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[1], NVX_TIER_SSD, "ssd", NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[2], NVX_TIER_HDD, "hdd", &hdd), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "fast", img, NVX_TIER_NVME, &fast), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "cold", img, NVX_TIER_HDD, &cold), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "warm", img, NVX_TIER_SSD, &warm), 0);
+	sv_write(p, fast, mf, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	sv_write(p, cold, mc, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	sv_write(p, warm, mw, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	CU_ASSERT_EQUAL(nvx_pool_checkpoint(p), 0);
+	/* Written after the checkpoint, flushed, then a power cut: the HDD's CRCs must be rescanned. */
+	sv_write(p, cold, mc, &r, 100, 300);
+	sv_write(p, cold, mc, &r, NVX_EXTENT_BLOCKS + 3, 1);
+	CU_ASSERT_EQUAL(nvx_vol_flush(p), 0);
+	nvx_pool_abandon(p);
+	for (int i = 0; i < 3; i++) {
+		nvx_crashsim_crash(cs[i], 20 + (uint64_t)i, 0, 0);
+	}
+
+	/* Without the HDD: refused, unless a degraded open is asked for. */
+	d[2] = NULL;
+	CU_ASSERT_EQUAL(open_some(d, 3, 0, &p, &rs), -ENODEV);
+	CU_ASSERT_EQUAL(rs.missing_disk_id, hdd);
+	CU_ASSERT_EQUAL_FATAL(open_some(d, 3, 1, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 2);
+	CU_ASSERT_EQUAL(rs.disks_missing, 1);
+	CU_ASSERT_EQUAL(rs.missing_disk_id, hdd);
+	CU_ASSERT(rs.grains_stale > 0);
+	stale = rs.grains_stale;
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[2].missing && di[2].dev == NULL && !di[2].removed && di[2].data_extents == 2);
+	CU_ASSERT(!di[1].missing && di[1].dev == &dev[1]);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 2);
+	CU_ASSERT_EQUAL(st.disks_missing, 1);
+
+	/* Volumes elsewhere work; the HDD's volume fails cleanly, and the pool stays up. */
+	CU_ASSERT(sv_same(p, fast, mf, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT(sv_same(p, warm, mw, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_vol_read(p, cold, 0, 1, one), -EIO);
+	memset(one, 0x5a, BS);
+	CU_ASSERT_EQUAL(nvx_vol_write(p, cold, 0, 1, one, 0), -EIO);
+	CU_ASSERT_EQUAL(nvx_vol_prepare_write(p, cold, NVX_EXTENT_BLOCKS, 1), -EIO);
+	CU_ASSERT_EQUAL(nvx_vol_unmap(p, cold, 0, NVX_EXTENT_BLOCKS), -EIO);
+	sv_write(p, fast, mf, &r, 77, 300);
+	sv_write(p, warm, mw, &r, 2000, 40);
+	sv_unmap(p, warm, mw, 0, NVX_EXTENT_BLOCKS);
+	CU_ASSERT_EQUAL(nvx_vol_flush(p), 0);
+	/* New extents never go to the missing disk, whatever the volume prefers. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "new", img, NVX_TIER_HDD, &newv), 0);
+	sv_write(p, newv, mn, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	CU_ASSERT(sv_same(p, newv, mn, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT_EQUAL(di[2].extents_used, 2);
+	/* Metadata operations work: a snapshot of the cold volume (unreadable too), then gone. */
+	CU_ASSERT_EQUAL(nvx_vol_snapshot(p, cold, "cs", &snap), 0);
+	CU_ASSERT_EQUAL(nvx_vol_read(p, snap, 0, 1, one), -EIO);
+	CU_ASSERT_EQUAL(nvx_vol_delete(p, snap), 0);
+	/* A missing disk cannot be drained (its data cannot be read). */
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, hdd, 1), -ENODEV);
+	CU_ASSERT_EQUAL(nvx_pool_drain_pending(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_drain_step(p, 4, &moved), 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+
+	/* Degraded again: the grains to rescan were carried by the checkpoints. */
+	CU_ASSERT_EQUAL_FATAL(open_some(d, 3, 1, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.grains_stale, stale);
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	/* The Tier 0 disk is always needed: without it there is no metadata at all. */
+	d[2] = &dev[2];
+	d[0] = NULL;
+	CU_ASSERT_EQUAL(open_some(d, 3, 1, &p, &rs), -EMEDIUMTYPE);
+
+	/* Every member back: the carried grains are rescanned, the cold volume is whole again. */
+	d[0] = &dev[0];
+	CU_ASSERT_EQUAL_FATAL(open_some(d, 3, 0, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_missing, 0);
+	CU_ASSERT_EQUAL(rs.grains_stale, 0);
+	CU_ASSERT(rs.grains_rescanned >= stale);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT(sv_same(p, cold, mc, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT(sv_same(p, fast, mf, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT(sv_same(p, warm, mw, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT(sv_same(p, newv, mn, 0, 2 * NVX_EXTENT_BLOCKS));
+	sv_write(p, cold, mc, &r, 5, 40);
+	CU_ASSERT(sv_same(p, cold, mc, 0, 2 * NVX_EXTENT_BLOCKS));
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks_missing, 0);
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	for (int i = 0; i < 3; i++) {
+		nvx_crashsim_destroy(cs[i]);
+	}
+	free(mf);
+	free(mc);
+	free(mw);
+	free(mn);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct nvx_pool *p;
@@ -2006,6 +2379,7 @@ struct crash_result {
 	uint64_t snapshots, snap_deletes, clones, restores, snap_blocks_checked, snap_mismatch;
 	uint64_t damaged, ckpt_from_mirror, journal_from_mirror, meta_fallbacks;
 	uint64_t drains, undrains, moves, removes, readds;
+	uint64_t unmaps, bg_flattens;
 	struct nvx_pool_stats st;  /* copy-on-write counters, summed over every power cycle */
 };
 
@@ -2172,6 +2546,7 @@ tvol_reset(struct tvol *t)
 #define TORT_SNAPS  1  /* snapshots, clones and restores */
 #define TORT_MIRROR 2  /* metadata mirror on the SSD, one copy damaged after every power cut */
 #define TORT_DRAIN  4  /* drain data disks (any tier), cancel, remove drained ones, re-add them */
+#define TORT_TRIM   8  /* TRIM (blocks, grains, whole extents) and background flattening */
 
 /*
  * Drain mode: start, advance or cancel a drain of a data disk, remove a drained one
@@ -2230,6 +2605,8 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 		 struct crash_result *res)
 {
 	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR, drain = mode & TORT_DRAIN, out = -1;
+	int trim = mode & TORT_TRIM;
+	uint8_t *zbuf = calloc(2 * NVX_EXTENT_BLOCKS, BS);
 	struct tpool tp;
 	/*
 	 * A small carry limit: checkpoints both carry dirty grains and drop some. A small
@@ -2276,6 +2653,33 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 			res->ops++;
 			if (drain && !batch && nvx_rng_next(&r) % 6 == 0) {
 				tdrain_op(p, &tp, &r, res, &out);
+				continue;
+			}
+			if (trim && nvx_rng_next(&r) % 6 == 0) {
+				/* TRIM a few blocks, whole grains or whole extents: like a write of zeroes. */
+				unsigned what = (unsigned)(nvx_rng_next(&r) % 3);
+				uint32_t n = what == 0 ? 1 + (uint32_t)(nvx_rng_next(&r) % 40)
+					   : what == 1 ? NVX_GRAIN_BLOCKS * (1 + (uint32_t)(nvx_rng_next(&r) % 32))
+						       : NVX_EXTENT_BLOCKS * (1 + (uint32_t)(nvx_rng_next(&r) % 2));
+				uint64_t lba = nvx_rng_next(&r) % (t->blocks - n + 1);
+				uint32_t zc = nvx_crc32c_block(zbuf);
+
+				if (what) {
+					lba &= ~(uint64_t)((what == 1 ? NVX_GRAIN_BLOCKS : NVX_EXTENT_BLOCKS) - 1);
+				}
+				CU_ASSERT_EQUAL_FATAL(nvx_vol_unmap(p, t->id, lba, n), 0);
+				CU_ASSERT_EQUAL_FATAL(nvx_ackcheck_on_write_ack(t->ac, lba, n, zbuf, 0), 0);
+				for (uint32_t b = 0; b < n; b++) {
+					t->shadow[lba + b] = zc;
+				}
+				res->unmaps++;
+				continue;
+			}
+			if (trim && !batch && nvx_rng_next(&r) % 12 == 0) {
+				uint32_t done;
+
+				CU_ASSERT_EQUAL_FATAL(nvx_pool_flatten_step(p, 1 + (uint32_t)(nvx_rng_next(&r) % 3), &done), 0);
+				res->bg_flattens += done;
 				continue;
 			}
 			if (batch && nvx_rng_next(&r) % 8 == 0) {
@@ -2479,6 +2883,7 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 	}
 	free(w);
 	free(rd);
+	free(zbuf);
 	tpool_destroy(&tp);
 }
 
@@ -2524,6 +2929,11 @@ crash_torture(int ndisks, uint64_t seed, int mode)
 		       (unsigned long)res.removes, (unsigned long)res.readds);
 		CU_ASSERT(res.drains > 0 && res.moves > 0 && res.undrains > 0 && res.removes > 0 && res.readds > 0);
 	}
+	if (mode & TORT_TRIM) {
+		printf("\n    trim: %lu TRIMs; %lu background flattens ", (unsigned long)res.unmaps,
+		       (unsigned long)res.bg_flattens);
+		CU_ASSERT(res.unmaps > 0 && res.bg_flattens > 0);
+	}
 	CU_ASSERT_EQUAL(res.cycles, cycles);
 	CU_ASSERT_EQUAL(res.snap_mismatch, 0);
 	CU_ASSERT_EQUAL(res.read_mismatch, 0);
@@ -2563,6 +2973,12 @@ test_pool_crash_torture_drain(void)
 }
 
 static void
+test_pool_crash_torture_trim(void)
+{
+	crash_torture(3, 0x7213f1a7, TORT_SNAPS | TORT_TRIM);
+}
+
+static void
 test_pool_crash_detects_tearing(void)
 {
 	struct crash_result res;
@@ -2599,6 +3015,9 @@ main(void)
 	CU_add_test(s, "pool: whole-extent DIRTY marks, budget, recovery rescan", test_pool_dirty_extent);
 	CU_add_test(s, "pool: metadata mirror survives a damaged copy", test_pool_mirror);
 	CU_add_test(s, "pool: drain, remove and re-add disks under snapshots and clones", test_pool_drain);
+	CU_add_test(s, "pool: TRIM of blocks, grains and extents; snapshots kept; replay", test_pool_trim);
+	CU_add_test(s, "pool: background flattening frees parents after a snapshot delete", test_pool_bg_flatten);
+	CU_add_test(s, "pool: degraded open without a data disk, then whole again", test_pool_degraded);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);
@@ -2606,6 +3025,8 @@ main(void)
 		    test_pool_crash_torture_mirror);
 	CU_add_test(s, "pool: crash torture, drain / cancel / remove / re-add disks, 3 disks",
 		    test_pool_crash_torture_drain);
+	CU_add_test(s, "pool: crash torture, TRIM and background flattening with snapshots, 3 disks",
+		    test_pool_crash_torture_trim);
 	CU_add_test(s, "pool: crash oracle detects torn writes", test_pool_crash_detects_tearing);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
