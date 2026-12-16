@@ -1748,12 +1748,14 @@ test_repl_model(void)
 #define META NVX_NEXUS_META_BLOCKS
 
 /* A persist-mode Nexus over reps[0..nrep); in_sync NULL = new volume. */
+static uint32_t g_ichunk;   /* intent_chunk_grains for pnexus (0: one grain) */
+
 static struct nvx_nexus *
 pnexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep,
        const struct nvx_nexus_pg_in_sync *in_sync, struct nvx_nexus_recovery *rec, int *start_rc)
 {
 	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
-				    .persist = true };
+				    .persist = true, .intent_chunk_grains = g_ichunk };
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	struct nvx_nexus *n = NULL;
 	int rc;
@@ -1865,6 +1867,52 @@ grains_equal(struct rep *a, struct rep *b, uint64_t lba, uint64_t nblocks)
 		}
 	}
 	return true;
+}
+
+
+/* Intent chunks: one durable update covers the whole aligned chunk, which is re-synced. */
+static void
+test_persist_intent_chunk(void)
+{
+	const uint64_t blocks = 4096 + GB;      /* 257 grains: the last chunk is cut short */
+	struct rep r[3];
+	struct nvx_nexus *n;
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus_stats st;
+	struct nvx_nexus_opts bad = { .size_blocks = blocks, .persist = true };
+	uint8_t b[BS];
+
+	bad.intent_chunk_grains = 3;
+	CU_ASSERT_EQUAL(nvx_nexus_create(&n, &bad), -EINVAL);
+	bad.intent_chunk_grains = NVX_NEXUS_INTENT_CHUNK_MAX * 2;
+	CU_ASSERT_EQUAL(nvx_nexus_create(&n, &bad), -EINVAL);
+
+	g_ichunk = 4;
+	prep_init(r, 3, blocks);
+	n = pnexus(blocks, 1, r, 3, NULL, &rec, NULL);
+	write_ver(n, 6 * GB + 3, 1, 1, 0);      /* grain 6: chunk 4..7 */
+	write_ver(n, 4 * GB, 2, 2, 0);          /* grain 4: same chunk, no new durable update */
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_sets, 4);
+	CU_ASSERT_EQUAL(st.intent_persists, 1);
+	write_ver(n, 9 * GB, 1, 3, 0);          /* chunk 8..11 */
+	write_ver(n, 256 * GB, 1, 4, 0);        /* chunk 256..259, only grain 256 exists */
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.intent_sets, 9);
+	CU_ASSERT_EQUAL(st.intent_persists, 3);
+	/* Crash with a write in flight on member 10 only, in a grain of the chunk never written. */
+	fill_block(b, 5 * GB, 7);
+	rep_put(&r[0], META + 5 * GB, 1, b);
+	n = restart(n, blocks, 1, r, 3, &rec, NULL);
+	CU_ASSERT_EQUAL(rec.intent_grains, 9);
+	CU_ASSERT_EQUAL(rec.resync_grains, 9);
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[1], 0, blocks) && grains_equal(&r[0], &r[2], 0, blocks));
+	g_ichunk = 0;
+	R.n = NULL;
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
 }
 
 /* An in-flight write that reached one member only is made identical on every member. */
@@ -2497,6 +2545,7 @@ main(void)
 	CU_add_test(s, "replication: batched writes go out together, in order", test_repl_batch);
 	CU_add_test(s, "replication: randomized fault model", test_repl_model);
 	CU_add_test(s, "persist: in-flight write re-synced after a crash", test_persist_intent_resync);
+	CU_add_test(s, "persist: intent chunks: one update per chunk, whole chunk re-synced", test_persist_intent_chunk);
 	CU_add_test(s, "persist: intent bits clear after 5 s idle", test_persist_tick);
 	CU_add_test(s, "persist: degraded grains survive restarts", test_persist_degraded_restart);
 	CU_add_test(s, "persist: a crash during an add leaves no blind PG", test_persist_partial_add_restart);

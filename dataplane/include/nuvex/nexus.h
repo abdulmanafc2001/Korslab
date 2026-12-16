@@ -76,6 +76,7 @@
 #define NVX_NEXUS_META_BLOCKS        1115136ull     /* 4.25 GiB of thin address space */
 #define NVX_NEXUS_MAX_PERSIST_BLOCKS (1ull << 34)   /* 64 TiB: largest persistent volume */
 #define NVX_NEXUS_INTENT_IDLE_MS     5000u          /* intent bits clear after 5 s idle */
+#define NVX_NEXUS_INTENT_CHUNK_MAX   1024u          /* grains: 64 MiB */
 
 struct nvx_nexus;
 
@@ -137,6 +138,13 @@ struct nvx_nexus_opts {
 	nvx_nexus_commit_fn commit_in_sync;    /* NULL: membership changes always commit */
 	void *commit_ctx;
 	bool persist;                   /* persistent bitmaps; I/O waits for nvx_nexus_start */
+	/*
+	 * Persist mode: a write sets the intent bits of every grain in its aligned chunk of
+	 * intent_chunk_grains grains (0 or 1: the grain alone; else a power of two up to
+	 * NVX_NEXUS_INTENT_CHUNK_MAX). Larger chunks mean far fewer durable intent updates
+	 * (each costs a FUA write on every member) for a larger re-sync after a Nexus crash.
+	 */
+	uint32_t intent_chunk_grains;
 };
 
 /* A PG's committed in-sync set, as the control plane recorded it. */

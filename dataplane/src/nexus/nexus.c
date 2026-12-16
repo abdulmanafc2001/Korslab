@@ -38,6 +38,7 @@
 _Static_assert(BM_BASE + (NVX_NEXUS_MAX_PERSIST_BLOCKS / NVX_NEXUS_GRAIN_BLOCKS / BM_GRAINS) * NSLOT ==
 	       NVX_NEXUS_META_BLOCKS, "metadata range layout");
 _Static_assert(NVX_NEXUS_MAX_TRACKED <= 32, "track masks are 32-bit");
+_Static_assert(SEG_GRAINS % NVX_NEXUS_INTENT_CHUNK_MAX == 0, "an intent chunk never spans segments");
 
 typedef struct __attribute__((packed)) {
 	uint32_t id;
@@ -111,6 +112,7 @@ struct nvx_nexus {
 	struct nvx_nexus_stats st;
 	/* persist mode */
 	bool persist;
+	uint32_t ichunk;     /* grains per intent chunk (power of two) */
 	bool started;        /* I/O allowed (always, without persist) */
 	uint64_t moff;       /* member block of client block 0 */
 	uint64_t meta_id, seq;
@@ -1018,12 +1020,16 @@ static int
 intent_mark(struct nvx_nexus *n, uint64_t lba, uint32_t cnt)
 {
 	uint64_t s = lba / NVX_NEXUS_SEGMENT_BLOCKS;
-	uint64_t g0 = lba / NVX_NEXUS_GRAIN_BLOCKS;
-	uint64_t g1 = (lba + cnt - 1) / NVX_NEXUS_GRAIN_BLOCKS;
+	/* Whole chunks; a chunk never spans segments (it divides SEG_GRAINS). */
+	uint64_t g0 = lba / NVX_NEXUS_GRAIN_BLOCKS & ~(uint64_t)(n->ichunk - 1);
+	uint64_t g1 = ((lba + cnt - 1) / NVX_NEXUS_GRAIN_BLOCKS | (n->ichunk - 1));
 	uint64_t b = s / BM_SEGS;
 
 	if (!n->persist) {
 		return 0;
+	}
+	if (g1 >= total_grains(n)) {
+		g1 = total_grains(n) - 1;
 	}
 	if (!n->iseg[s] && !(n->iseg[s] = calloc(1, SEG_BYTES))) {
 		return -ENOMEM;
@@ -1142,6 +1148,10 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	if (pg_count == 0 || pg_count > NVX_NEXUS_MAX_PGS) {
 		return -EINVAL;
 	}
+	if (opts->intent_chunk_grains > NVX_NEXUS_INTENT_CHUNK_MAX ||
+	    (opts->intent_chunk_grains & (opts->intent_chunk_grains - 1))) {
+		return -EINVAL;
+	}
 	n = calloc(1, sizeof(*n));
 	if (!n) {
 		return -ENOMEM;
@@ -1153,6 +1163,7 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	n->commit = opts->commit_in_sync;
 	n->commit_ctx = opts->commit_ctx;
 	n->persist = opts->persist;
+	n->ichunk = opts->intent_chunk_grains ? opts->intent_chunk_grains : 1;
 	n->started = !opts->persist;
 	if (n->persist) {
 		uint64_t nseg = nseg_for(opts->size_blocks);

@@ -161,6 +161,7 @@ wait_in_sync() {  # wait_in_sync seconds
 create_rvol() {  # create_rvol [in_sync-json]
   local extra=""
   [[ -n "${1:-}" ]] && extra=",\"in_sync\":$1"
+  [[ -n "${NVX_INTENT_CHUNK_KIB:-}" ]] && extra+=",\"intent_chunk_kib\":$NVX_INTENT_CHUNK_KIB"
   rpc a nvx_rvol_create "{\"name\":\"rvol1\",\"size_mb\":$VOL_MB,\"io_timeout_ms\":2000,\"members\":[
     {\"id\":1,\"shard\":\"shard\"},{\"id\":2,\"trid\":\"$(trid b)\"},{\"id\":3,\"trid\":\"$(trid c)\"}]$extra}"
 }
@@ -258,20 +259,35 @@ step "8. bdevperf 4 KB QD 32 (5 s): rvol1 with 3 copies, then a plain local volu
 rpc a nvx_vol_create '{"name":"plain","size_mb":1024}' >/dev/null
 export_bdev a plain plain
 initiator init-plain.json "${PORT[a]}" plain
-for target in rvol plain; do
-  for wl in randwrite randread; do
-    "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json "init-$target.json" -q 32 -o 4096 \
-      -w $wl -t 5 >"perf-$target-$wl.log" 2>&1 || { tail -20 "perf-$target-$wl.log"; fail "bdevperf"; }
-    python3 - "$target" "$wl" "perf-$target-$wl.log" <<'PY'
-import sys
-target, wl, path = sys.argv[1:4]
+# PERF_RUNS: extra "target:workload:qd" runs (NVX_PERF_EXTRA adds more); rvol runs also
+# print what one client write cost the Nexus (member writes, intent syncs, flushes)
+PERF_RUNS="rvol:randwrite:32 rvol:randread:32 plain:randwrite:32 plain:randread:32 ${NVX_PERF_EXTRA:-}"
+for run in $PERF_RUNS; do
+  IFS=: read -r target wl qd <<<"$run"
+  log="perf-$target-$wl-q$qd.log"
+  [[ $target == rvol ]] && rpc a nvx_rvol_info '{"name":"rvol1"}' >stats-before.json
+  "$SPDK/build/examples/bdevperf" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json "init-$target.json" -q "$qd" -o 4096 \
+    -w "$wl" -t 5 >"$log" 2>&1 || { tail -20 "$log"; fail "bdevperf"; }
+  [[ $target == rvol ]] && rpc a nvx_rvol_info '{"name":"rvol1"}' >stats-after.json
+  python3 - "$target" "$wl" "$qd" "$log" <<'PY'
+import json, os, sys
+target, wl, qd, path = sys.argv[1:5]
 for line in open(path, errors="replace"):
     t = line.strip()
     if t.startswith("Total") and ":" in t:
         f = t.split(":", 1)[1].split()
-        print(f"  {target:<6} {wl:<10} {float(f[0]):>10,.0f} IOPS  {float(f[1]):8.2f} MiB/s  avg latency {float(f[4]) / 1000:8.2f} ms")
+        print(f"  {target:<6} {wl:<10} QD{qd:<3} {float(f[0]):>10,.0f} IOPS  {float(f[1]):8.2f} MiB/s  avg latency {float(f[4]) / 1000:8.2f} ms")
+if target == "rvol" and os.path.exists("stats-after.json"):
+    def st(p):
+        j = json.load(open(p))
+        return (j[0] if isinstance(j, list) else j)["stats"]
+    a, b = st("stats-before.json"), st("stats-after.json")
+    d = {k: b[k] - a[k] for k in b}
+    n = d["writes"] or d["reads"] or 1
+    print("         per client I/O: " + ", ".join(f"{k} {d[k] / n:.3f}" for k in
+          ("member_writes", "intent_persists", "intent_clears", "flushes") ) + f"  ({d['writes']} writes, {d['reads']} reads)")
+    os.remove("stats-after.json")
 PY
-  done
 done
 summary
 

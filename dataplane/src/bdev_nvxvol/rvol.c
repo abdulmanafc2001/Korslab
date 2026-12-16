@@ -20,7 +20,10 @@
  *
  * JSON-RPC (all runtime):
  *   nvx_rvol_create {name, size_mb, uuid?, members: [{id, shard? | trid?}], in_sync?: [[id...] per PG],
- *                    io_timeout_ms?, no_digest?}
+ *                    io_timeout_ms?, no_digest?, intent_chunk_kib?}
+ *       intent_chunk_kib: area one write-intent bit update covers (default 4096 = 4 MiB,
+ *       64 = one grain, a power of two up to 65536); larger means fewer durable intent
+ *       updates on the write path and a larger re-sync after a Nexus crash
  *       shard = a local nvx_vol volume, trid = "trtype:TCP adrfam:IPv4 traddr:... trsvcid:... subnqn:..."
  *       in_sync absent: a new volume (all members in sync, fresh metadata)
  *   nvx_rvol_delete {name}
@@ -49,6 +52,7 @@
 #define RV_REBUILD_STEP   16u     /* grains per member per loop: ~1 MiB between client I/Os */
 #define RV_LOCAL_OPS      512u    /* local shard commands in flight: a whole write batch */
 #define RV_BATCH_MAX      128u    /* client writes per nvx_nexus_write_batch */
+#define RV_INTENT_CHUNK_KIB 4096u /* default write-intent chunk: 4 MiB */
 
 struct rv_vol;
 struct rv_member;
@@ -94,6 +98,7 @@ struct rv_vol {
 	uint32_t in_sync_n;
 	uint32_t io_timeout_ms;
 	bool no_digest;
+	uint32_t intent_chunk_grains;
 	struct nvx_nexus_recovery rec;
 	uint64_t commits;
 	struct spdk_jsonrpc_request *req;
@@ -687,6 +692,7 @@ rv_create_run(struct rv_req *r)
 		.commit_in_sync = rv_commit,
 		.commit_ctx = v,
 		.persist = true,
+		.intent_chunk_grains = v->intent_chunk_grains,
 	};
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
@@ -936,6 +942,7 @@ struct rpc_create {
 	bool has_sets;
 	uint32_t io_timeout_ms;
 	bool no_digest;
+	uint32_t intent_chunk_kib;
 };
 
 static int
@@ -965,6 +972,7 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"in_sync", offsetof(struct rpc_create, nsets), decode_sets, true},
 	{"io_timeout_ms", offsetof(struct rpc_create, io_timeout_ms), spdk_json_decode_uint32, true},
 	{"no_digest", offsetof(struct rpc_create, no_digest), spdk_json_decode_bool, true},
+	{"intent_chunk_kib", offsetof(struct rpc_create, intent_chunk_kib), spdk_json_decode_uint32, true},
 };
 
 static void
@@ -1053,6 +1061,16 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	}
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
+	{
+		uint32_t kib = c->intent_chunk_kib ? c->intent_chunk_kib : RV_INTENT_CHUNK_KIB;
+		uint32_t grain_kib = NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE / 1024;
+
+		if (kib % grain_kib || (kib & (kib - 1)) || kib / grain_kib > NVX_NEXUS_INTENT_CHUNK_MAX) {
+			rc = -EINVAL;
+			goto err;
+		}
+		v->intent_chunk_grains = kib / grain_kib;
+	}
 	v->req = req;
 	for (size_t i = 0; i < c->nmem; i++) {
 		struct rv_member *m = &v->mem[i];
