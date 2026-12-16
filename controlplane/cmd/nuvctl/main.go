@@ -3,6 +3,8 @@
 //	nuvctl node list
 //	nuvctl node drain|undrain|remove <id>
 //	nuvctl placement show --size 1TiB [--replicas 3] [--volume <uuid>]
+//	nuvctl disk list [--node NODE]
+//	nuvctl disk probe /dev/sdb
 //	nuvctl rvol create --name vol1 --size 100GiB [--replicas 3]
 //	nuvctl --rpc /path/sock volume create --name vol1 --size 100GiB
 //	nuvctl --rpc /path/sock volume list
@@ -46,6 +48,10 @@ commands:
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
   rvol delete NAME|UUID        delete (the agents tear the volume down)
 
+  disk list [--node NODE]      every node's disks as its agent found them (nuvex-agent --disks):
+                               eligible (empty), ineligible (with the reason) or member
+  disk probe PATH              read-only check of one device or image on this machine
+
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
   pool add-disk --path PATH --tier nvme|ssd|hdd [--label LABEL] [--mirror]
@@ -81,6 +87,13 @@ func main() {
 		os.Exit(2)
 	}
 	switch args[0] {
+	case "disk":
+		if len(args) >= 2 && args[1] == "probe" {
+			if err := diskProbe(args[2:]); err != nil {
+				fail(err)
+			}
+			return
+		}
 	case "volume", "pool", "nexus":
 		if err := dataplaneCommand(*rpcSock, *rpcTimeout, *jsonOut, args); err != nil {
 			fail(err)
@@ -127,6 +140,8 @@ func main() {
 		err = rvolInfo(ctx, c, *jsonOut, args[2:])
 	case "rvol delete":
 		err = rvolDelete(ctx, c, args[2:])
+	case "disk list":
+		err = diskList(ctx, c, *jsonOut, args[2:])
 	default:
 		flag.Usage()
 		os.Exit(2)

@@ -13,12 +13,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	"nuvex/controlplane/internal/agent"
 	"nuvex/controlplane/internal/cluster"
+	"nuvex/controlplane/internal/disks"
 	"nuvex/controlplane/internal/schema"
 )
 
@@ -36,6 +39,15 @@ func main() {
 		rpc       = flag.String("rpc", "", "data-plane JSON-RPC socket: run this node's part of replicated volumes")
 		commit    = flag.String("commit-socket", "/var/tmp/nuvex-agent.sock", "socket the Nexus sends in-sync commits to")
 		nqn       = flag.String("nqn", agent.DefaultNQN, "NQN prefix of exported subsystems")
+
+		diskOn    = flag.Bool("disks", false, "discover this node's disks and publish the inventory to etcd (read-only)")
+		diskTiers = flag.String("disk-tiers", "", "comma-separated tiers Nuvex may consider (nvme,ssd,hdd); empty: all")
+		diskMin   = flag.String("disk-min-size", "", "smallest disk to consider, e.g. 100GiB")
+		diskMax   = flag.String("disk-max-size", "", "largest disk to consider")
+		diskModel = flag.String("disk-model", "", "regular expression the disk model must match")
+		diskByID  = flag.String("disk-by-id", "", "comma-separated glob patterns over /dev/disk/by-id names (allow-list)")
+		diskEvery = flag.Duration("disk-rescan", time.Minute, "rescan disks at least this often")
+		diskRoot  = flag.String("disk-root", "", "testing: read sys/block, dev, dev/disk/by-id, proc/mountinfo and proc/swaps under this directory; no uevents")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *id)
@@ -49,6 +61,23 @@ func main() {
 		os.Exit(2)
 	}
 
+	var inv *agent.Inventory
+	if *diskOn {
+		p, err := diskPolicy(*diskTiers, *diskMin, *diskMax, *diskModel, *diskByID)
+		if err != nil {
+			log.Error("disk policy", "err", err)
+			os.Exit(2)
+		}
+		sc := disks.Host(p)
+		if *diskRoot != "" {
+			r := *diskRoot
+			sc = &disks.Scanner{SysBlock: filepath.Join(r, "sys/block"), DevDir: filepath.Join(r, "dev"),
+				ByIDDir: filepath.Join(r, "dev/disk/by-id"), MountInfo: filepath.Join(r, "proc/mountinfo"),
+				Swaps: filepath.Join(r, "proc/swaps"), Policy: p}
+		}
+		inv = &agent.Inventory{Node: *id, Scan: sc, Every: *diskEvery, Watch: *diskRoot == "", Log: log}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -56,7 +85,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn)
+		}, *ttl, *rpc, *commit, *nqn, inv)
 		if ctx.Err() != nil {
 			break
 		}
@@ -71,7 +100,7 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
-	rpc, commitSock, nqn string) error {
+	rpc, commitSock, nqn string, inv *agent.Inventory) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -88,7 +117,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 	// to fail ends the others, and main reconnects.
 	rctx, rcancel := context.WithCancel(ctx)
 	defer rcancel()
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	go func() {
 		err := c.Heartbeat(rctx, n.ID, version, ttl, func() {
 			log.Info("node up", "rack", reg.Rack, "weight_tb", reg.WeightTB, "admin", reg.Admin, "ttl", ttl)
@@ -107,6 +136,11 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)
 	}
+	if inv != nil {
+		i := *inv
+		i.C = c
+		go func() { errc <- wrap("disk inventory", i.Run(rctx)) }()
+	}
 	err = <-errc
 	if ctx.Err() != nil {
 		return nil
@@ -122,4 +156,43 @@ func wrap(what string, err error) error {
 		return nil
 	}
 	return fmt.Errorf("%s: %w", what, err)
+}
+
+func diskPolicy(tiers, minSize, maxSize, model, byID string) (disks.Policy, error) {
+	var p disks.Policy
+	var err error
+	for _, t := range splitList(tiers) {
+		if t != "nvme" && t != "ssd" && t != "hdd" {
+			return p, fmt.Errorf("tier %q: want nvme, ssd or hdd", t)
+		}
+		p.Tiers = append(p.Tiers, t)
+	}
+	if p.MinSize, err = disks.ParseSize(minSize); err != nil {
+		return p, err
+	}
+	if p.MaxSize, err = disks.ParseSize(maxSize); err != nil {
+		return p, err
+	}
+	if model != "" {
+		if p.Model, err = regexp.Compile(model); err != nil {
+			return p, err
+		}
+	}
+	p.ByID = splitList(byID)
+	for _, g := range p.ByID {
+		if _, err := filepath.Match(g, ""); err != nil {
+			return p, fmt.Errorf("by-id pattern %q: %w", g, err)
+		}
+	}
+	return p, nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }

@@ -132,3 +132,35 @@ func ValidID(id string) error {
 	}
 	return nil
 }
+
+// Disk states in a node's inventory (spec 3.2, 11; Phase 2 M4.5).
+const (
+	DiskEligible   = "eligible"   // matches the node's filter and is completely empty
+	DiskIneligible = "ineligible" // in use, holds data, or fails the filter: never touched
+	DiskMember     = "member"     // carries a Nuvex superblock (this or another pool)
+)
+
+// Disk is /nuvex/v1/disks/<node>/<id>: one block device of a node, as its agent last
+// saw it. ID is stable across reboots (WWN, NVMe EUI or serial; the kernel name only
+// when the device reports none).
+type Disk struct {
+	ID         string    `json:"id"`
+	Node       string    `json:"node"`
+	Name       string    `json:"name"` // kernel name: sdb, nvme1n1
+	Path       string    `json:"path"`
+	ByID       []string  `json:"by_id,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	Serial     string    `json:"serial,omitempty"`
+	SizeBytes  uint64    `json:"size_bytes"`
+	Rotational bool      `json:"rotational"`
+	Tier       string    `json:"tier"` // nvme | ssd | hdd
+	State      string    `json:"state"`
+	Reason     string    `json:"reason,omitempty"`
+	PoolUUID   string    `json:"pool_uuid,omitempty"` // member: the pool in its superblock
+	PoolDiskID uint16    `json:"pool_disk_id,omitempty"`
+	Seen       time.Time `json:"seen"`
+}
+
+func DisksPrefix() string                { return Prefix + "/disks/" }
+func NodeDisksPrefix(node string) string { return DisksPrefix() + node + "/" }
+func DiskKey(node, id string) string     { return NodeDisksPrefix(node) + id }

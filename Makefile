@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -78,6 +78,9 @@ e2e-repl: dataplane spdk
 # Control plane: etcd, three data planes and three agents; volumes built from etcd records.
 e2e-cluster: dataplane controlplane spdk
 	scripts/test-cluster.sh
+
+e2e-disks: dataplane controlplane
+	scripts/test-disks.sh
 
 bench: spdk
 	scripts/bench.sh
