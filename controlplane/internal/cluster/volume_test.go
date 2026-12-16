@@ -1,0 +1,272 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"nuvex/controlplane/internal/schema"
+)
+
+// upCluster starts etcd and n registered, heartbeating nodes in racks r0..r(n-1).
+func upCluster(t *testing.T, n int) *Client {
+	t.Helper()
+	c, err := Dial([]string{startEtcd(t)}, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("node-%d", i)
+		if _, err := c.RegisterNode(ctx, schema.Node{ID: id, Rack: fmt.Sprintf("r%d", i), WeightTB: 1,
+			Addr: fmt.Sprintf("10.0.0.%d:4420", i+1)}); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = c.Heartbeat(ctx, id, "test", 5*time.Second, nil) }()
+	}
+	waitFor(t, "nodes up", func() bool {
+		ns, _ := c.ListNodes(ctx)
+		up := 0
+		for _, s := range ns {
+			if s.Up {
+				up++
+			}
+		}
+		return up == n
+	})
+	return c
+}
+
+func TestVolumeCreate(t *testing.T) {
+	c := upCluster(t, 4)
+	ctx := context.Background()
+
+	v, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "vol1", SizeBytes: 100 << 30, Replicas: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Members) != 3 || v.PGCount != 2 || v.State != schema.VolCreating || v.Generation != 0 {
+		t.Fatalf("volume %+v: want 3 members, 2 PGs (100 GiB), creating, generation 0", v)
+	}
+	if v.NexusNode != v.Members[0].Node {
+		t.Fatalf("nexus node %s: want the first member %s", v.NexusNode, v.Members[0].Node)
+	}
+	racks := map[string]bool{}
+	for i, m := range v.Members {
+		if m.ID != uint32(i+1) {
+			t.Fatalf("member ids %+v: want 1..3", v.Members)
+		}
+		racks[m.Node] = true
+	}
+	if len(racks) != 3 {
+		t.Fatalf("members %+v share a node", v.Members)
+	}
+	s, err := c.GetVolume(ctx, "vol1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.UUID != v.UUID || len(s.PGs) != 2 {
+		t.Fatalf("get by name: %+v", s)
+	}
+	for pg, p := range s.PGs {
+		if !slices.Equal(p.InSync, []uint32{1, 2, 3}) {
+			t.Fatalf("PG %d in-sync %v: want every member", pg, p.InSync)
+		}
+	}
+	if _, err := c.GetVolume(ctx, v.UUID); err != nil {
+		t.Fatalf("get by uuid: %v", err)
+	}
+
+	// Names are unique; too few eligible nodes is refused; drained nodes are not placed on.
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "vol1", SizeBytes: 1 << 30, Replicas: 3}); !errors.Is(err, ErrExists) {
+		t.Fatalf("duplicate name: %v", err)
+	}
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "big", SizeBytes: 1 << 30, Replicas: 5}); err == nil {
+		t.Fatal("5 replicas on 4 nodes accepted")
+	}
+	if err := c.SetAdmin(ctx, "node-0", schema.AdminOut); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		w, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: fmt.Sprintf("d%d", i), SizeBytes: 1 << 30, Replicas: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range w.Members {
+			if m.Node == "node-0" {
+				t.Fatalf("volume %s placed on drained node-0", w.Name)
+			}
+		}
+	}
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "bad/name", SizeBytes: 1 << 30, Replicas: 1}); err == nil {
+		t.Fatal("name with '/' accepted")
+	}
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "odd", SizeBytes: 1000, Replicas: 1}); err == nil {
+		t.Fatal("size not a multiple of 1 MiB accepted")
+	}
+	vols, err := c.ListVolumes(ctx)
+	if err != nil || len(vols) != 11 {
+		t.Fatalf("list: %d volumes, %v (want 11)", len(vols), err)
+	}
+}
+
+func TestCommitInSyncFencing(t *testing.T) {
+	c := upCluster(t, 3)
+	ctx := context.Background()
+	v, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "f", SizeBytes: 1 << 30, Replicas: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ClaimNexus(ctx, v.UUID, "someone-else"); err == nil {
+		t.Fatal("claim by a node that is not the nexus node accepted")
+	}
+	a, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode)
+	if err != nil || a.Generation != 1 {
+		t.Fatalf("claim: gen %d, %v", a.Generation, err)
+	}
+	if err := c.MarkInitialized(ctx, v.UUID, a.Generation); err != nil {
+		t.Fatal(err)
+	}
+	// Generation 1 ejects member 3.
+	if err := c.CommitInSync(ctx, v.UUID, 1, 0, []uint32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid sets are refused.
+	for _, bad := range [][]uint32{{}, {1, 9}, {1, 1}} {
+		if err := c.CommitInSync(ctx, v.UUID, 1, 0, bad); err == nil {
+			t.Fatalf("in-sync set %v accepted", bad)
+		}
+	}
+	if err := c.CommitInSync(ctx, v.UUID, 1, 5, []uint32{1}); err == nil {
+		t.Fatal("commit to a PG that does not exist accepted")
+	}
+	// A restart claims generation 2: generation 1 is fenced, its commits refused.
+	b, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode)
+	if err != nil || b.Generation != 2 {
+		t.Fatalf("second claim: gen %d, %v", b.Generation, err)
+	}
+	if err := c.CommitInSync(ctx, v.UUID, 1, 0, []uint32{1}); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale commit: %v, want ErrStale", err)
+	}
+	if err := c.MarkInitialized(ctx, v.UUID, 1); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale mark: %v", err)
+	}
+	s, _ := c.GetVolume(ctx, v.UUID)
+	if !slices.Equal(s.PGs[0].InSync, []uint32{1, 2}) || s.PGs[0].Epoch != 1 || !s.Initialized || s.State != schema.VolReady {
+		t.Fatalf("after a refused commit: %+v %+v", s.PGs[0], s.Volume)
+	}
+	// Generation 2 rejoins member 3.
+	if err := c.CommitInSync(ctx, v.UUID, 2, 0, []uint32{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Many commits race with claims: a commit succeeds only for the generation current when
+// it is applied, and every successful commit is the PG's state right after it.
+func TestCommitRacesClaim(t *testing.T) {
+	c := upCluster(t, 3)
+	ctx := context.Background()
+	v, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "race", SizeBytes: 1 << 30, Replicas: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok, stale := 0, 0
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				s, err := c.GetVolume(ctx, v.UUID)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				err = c.CommitInSync(ctx, v.UUID, s.Generation, 0, []uint32{1, uint32(2 + i%2)})
+				mu.Lock()
+				if err == nil {
+					ok++
+				} else if errors.Is(err, ErrStale) {
+					stale++
+				} else {
+					t.Error(err)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	s, _ := c.GetVolume(ctx, v.UUID)
+	if s.Generation != 11 || int(s.PGs[0].Epoch) != ok || ok+stale != 100 {
+		t.Fatalf("gen %d epoch %d: %d ok, %d stale", s.Generation, s.PGs[0].Epoch, ok, stale)
+	}
+}
+
+func TestVolumeDelete(t *testing.T) {
+	c := upCluster(t, 3)
+	ctx := context.Background()
+	v, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "del", SizeBytes: 1 << 30, Replicas: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range v.Members {
+		if err := c.PutShard(ctx, v.UUID, schema.Shard{Node: m.Node, ID: m.ID, Trid: "t", Ready: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.DeleteVolume(ctx, "del"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode); err == nil {
+		t.Fatal("claim of a deleting volume accepted")
+	}
+	for i, m := range v.Members {
+		if err := c.RemoveShard(ctx, v.UUID, m.Node); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.GetVolume(ctx, v.UUID)
+		if last := i == len(v.Members)-1; last != errors.Is(err, ErrNotFound) {
+			t.Fatalf("after removing %d of 3 shards: %v", i+1, err)
+		}
+	}
+	// The name is free again, and no PG record is left behind.
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "del", SizeBytes: 1 << 30, Replicas: 3}); err != nil {
+		t.Fatal(err)
+	}
+	get, err := c.etcd.Get(ctx, schema.PGsPrefix(v.UUID), clientv3.WithPrefix())
+	if err != nil || len(get.Kvs) != 0 {
+		t.Fatalf("PG records left: %d, %v", len(get.Kvs), err)
+	}
+}
+
+// A volume without shards is removed by DeleteVolume itself.
+func TestDeleteWithoutShards(t *testing.T) {
+	c := upCluster(t, 1)
+	ctx := context.Background()
+	if _, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "e", SizeBytes: 1 << 30, Replicas: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DeleteVolume(ctx, "e"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetVolume(ctx, "e"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after delete: %v", err)
+	}
+}

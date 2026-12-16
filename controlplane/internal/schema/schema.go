@@ -21,10 +21,10 @@ const (
 // It survives restarts and crashes, so a dead node stays visible as "down".
 type Node struct {
 	ID         string    `json:"id"`
-	Addr       string    `json:"addr"`        // data-plane NVMe-oF address host:port
-	Rack       string    `json:"rack"`        // failure domain
-	WeightTB   float64   `json:"weight_tb"`   // placement weight (usable capacity)
-	Admin      string    `json:"admin"`       // in | out
+	Addr       string    `json:"addr"`      // data-plane NVMe-oF address host:port
+	Rack       string    `json:"rack"`      // failure domain
+	WeightTB   float64   `json:"weight_tb"` // placement weight (usable capacity)
+	Admin      string    `json:"admin"`     // in | out
 	Registered time.Time `json:"registered"`
 }
 
@@ -36,15 +36,84 @@ type Alive struct {
 	Since   time.Time `json:"since"`
 }
 
-func NodesPrefix() string     { return Prefix + "/nodes/" }
-func AlivePrefix() string     { return Prefix + "/alive/" }
+func NodesPrefix() string       { return Prefix + "/nodes/" }
+func AlivePrefix() string       { return Prefix + "/alive/" }
 func NodeKey(id string) string  { return NodesPrefix() + id }
 func AliveKey(id string) string { return AlivePrefix() + id }
 
-// Volume and PG keys (spec 5.3); used from Phase 2.
-func VolumeKey(uuid string) string      { return Prefix + "/volumes/" + uuid }
-func PGKey(uuid string, pg uint32) string { return fmt.Sprintf("%s/volumes/%s/pgs/%d", Prefix, uuid, pg) }
-func LeaseKey(uuid string) string        { return Prefix + "/volumes/" + uuid + "/lease" }
+// Volume states.
+const (
+	VolCreating = "creating" // records written; agents build shards, the Nexus is not up yet
+	VolReady    = "ready"    // the Nexus started once and wrote fresh metadata (Initialized)
+	VolDeleting = "deleting" // agents tear down; the last one removes the records
+)
+
+// Member is one copy of a volume: a data-plane member id (1..16, the id the Nexus
+// uses on disk) and the node that holds the shard. Ids are never reused within a volume.
+type Member struct {
+	ID   uint32 `json:"id"`
+	Node string `json:"node"`
+}
+
+// Volume is /nuvex/v1/volumes/<uuid> (spec 5.3). In Phase 2 every PG of a volume has
+// the same member set; per-PG sets (striping over different nodes) come in Phase 3.
+//
+// Generation is the fencing token: a Nexus claims the volume by incrementing it, and
+// every in-sync change it commits is conditioned on the value it claimed. A Nexus that
+// was replaced (or froze and came back) holds an older value, its commit is refused and
+// it fences itself (spec 5.5 step 4, 10.1).
+type Volume struct {
+	UUID        string    `json:"uuid"`
+	Name        string    `json:"name"`
+	SizeBytes   uint64    `json:"size_bytes"`
+	Replicas    int       `json:"replicas"`
+	PGCount     uint32    `json:"pg_count"`
+	Members     []Member  `json:"members"`
+	NexusNode   string    `json:"nexus_node"`
+	Generation  uint64    `json:"generation"`
+	State       string    `json:"state"`
+	Initialized bool      `json:"initialized"` // fresh Nexus metadata written: restarts pass in_sync
+	Degraded    bool      `json:"placement_degraded,omitempty"`
+	Created     time.Time `json:"created"`
+}
+
+// MemberNode returns the node of member id, or "".
+func (v *Volume) MemberNode(id uint32) string {
+	for _, m := range v.Members {
+		if m.ID == id {
+			return m.Node
+		}
+	}
+	return ""
+}
+
+// PG is /nuvex/v1/pgs/<uuid>/<n>: the committed in-sync set (member ids). Members of
+// the volume that are not in it are out or rebuilding; their degraded bitmaps live on
+// the in-sync replicas. Epoch counts commits.
+type PG struct {
+	InSync []uint32 `json:"in_sync"`
+	Epoch  uint64   `json:"epoch"`
+}
+
+// Shard is /nuvex/v1/shards/<uuid>/<node>: a member's local shard, exported over
+// NVMe/TCP. Written by that node's agent once the shard exists and is exported.
+type Shard struct {
+	Node  string `json:"node"`
+	ID    uint32 `json:"id"`
+	Trid  string `json:"trid"`
+	Ready bool   `json:"ready"`
+}
+
+// Volume and PG keys (spec 5.3). PGs and shards have prefixes of their own (not
+// /volumes/<uuid>/pgs/<n> as in the spec) so a volume listing reads volume records only.
+func VolumesPrefix() string               { return Prefix + "/volumes/" }
+func VolumeKey(uuid string) string        { return VolumesPrefix() + uuid }
+func NameKey(name string) string          { return Prefix + "/names/" + name }
+func PGsPrefix(uuid string) string        { return Prefix + "/pgs/" + uuid + "/" }
+func PGKey(uuid string, pg uint32) string { return fmt.Sprintf("%s%d", PGsPrefix(uuid), pg) }
+func ShardsPrefix(uuid string) string     { return Prefix + "/shards/" + uuid + "/" }
+func ShardKey(uuid, node string) string   { return ShardsPrefix(uuid) + node }
+func LeaseKey(uuid string) string         { return Prefix + "/leases/" + uuid }
 
 // IDFromKey returns the last path element of a key.
 func IDFromKey(key string) string {
@@ -54,11 +123,11 @@ func IDFromKey(key string) string {
 // ValidID accepts ids usable as a single key path element.
 func ValidID(id string) error {
 	if id == "" || len(id) > 64 {
-		return fmt.Errorf("node id must be 1-64 characters")
+		return fmt.Errorf("id must be 1-64 characters")
 	}
 	for _, c := range id {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return fmt.Errorf("node id %q: only letters, digits, '-', '_' and '.' are allowed", id)
+			return fmt.Errorf("id %q: only letters, digits, '-', '_' and '.' are allowed", id)
 		}
 	}
 	return nil
