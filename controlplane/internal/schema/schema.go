@@ -164,3 +164,21 @@ type Disk struct {
 func DisksPrefix() string                { return Prefix + "/disks/" }
 func NodeDisksPrefix(node string) string { return DisksPrefix() + node + "/" }
 func DiskKey(node, id string) string     { return NodeDisksPrefix(node) + id }
+
+// Disk claim modes of a node agent (--disk-claim).
+const (
+	ClaimOff    = "off"    // never add a disk (default)
+	ClaimManual = "manual" // add the eligible disks an operator asked for (nuvctl disk add)
+	ClaimAuto   = "auto"   // add every eligible disk
+)
+
+// DiskClaim is /nuvex/v1/diskclaims/<node>/<id>: an operator's request to add a disk to
+// the node's pool (nuvctl disk add). The agent deletes it once the disk is added, or
+// writes Error when it cannot be.
+type DiskClaim struct {
+	Requested time.Time `json:"requested"`
+	Error     string    `json:"error,omitempty"`
+}
+
+func DiskClaimsPrefix(node string) string { return Prefix + "/diskclaims/" + node + "/" }
+func DiskClaimKey(node, id string) string { return DiskClaimsPrefix(node) + id }

@@ -79,7 +79,7 @@ e2e-repl: dataplane spdk
 e2e-cluster: dataplane controlplane spdk
 	scripts/test-cluster.sh
 
-e2e-disks: dataplane controlplane
+e2e-disks: dataplane controlplane spdk
 	scripts/test-disks.sh
 
 bench: spdk

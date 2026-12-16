@@ -2,7 +2,9 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,4 +67,40 @@ func TestSyncDisks(t *testing.T) {
 	check("200 disks", "n3", put, del, 200, 0, 200)
 	put, del, _ = c.SyncDisks(ctx, "n3", nil)
 	check("all gone", "n3", put, del, 0, 200, 0)
+}
+
+func TestDiskClaimRequests(t *testing.T) {
+	c := upCluster(t, 1)
+	ctx := context.Background()
+	if _, _, err := c.SyncDisks(ctx, "n1", []schema.Disk{
+		{ID: "e1", Name: "sdb", State: schema.DiskEligible},
+		{ID: "i1", Name: "sdc", State: schema.DiskIneligible, Reason: "has partitions: sdc1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RequestDiskClaim(ctx, "n1", "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("claim of an unknown disk: %v", err)
+	}
+	if err := c.RequestDiskClaim(ctx, "n1", "i1"); err == nil || !strings.Contains(err.Error(), "has partitions") {
+		t.Fatalf("claim of an ineligible disk: %v", err)
+	}
+	if err := c.RequestDiskClaim(ctx, "n1", "e1"); err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := c.ListDiskClaims(ctx, "n1")
+	if err != nil || len(reqs) != 1 || reqs["e1"].Requested.IsZero() {
+		t.Fatalf("requests: %v %v", reqs, err)
+	}
+	if err := c.FinishDiskClaim(ctx, "n1", "e1", reqs["e1"], "disk busy"); err != nil {
+		t.Fatal(err)
+	}
+	if reqs, _ = c.ListDiskClaims(ctx, "n1"); reqs["e1"].Error != "disk busy" {
+		t.Fatalf("after a failure: %+v", reqs["e1"])
+	}
+	if err := c.FinishDiskClaim(ctx, "n1", "e1", reqs["e1"], ""); err != nil {
+		t.Fatal(err)
+	}
+	if reqs, _ = c.ListDiskClaims(ctx, "n1"); len(reqs) != 0 {
+		t.Fatalf("after success: %v", reqs)
+	}
 }

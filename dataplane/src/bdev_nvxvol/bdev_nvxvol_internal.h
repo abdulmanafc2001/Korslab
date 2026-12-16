@@ -29,6 +29,7 @@ struct sv_work {
 	uint8_t tier;
 	bool thick;
 	uint16_t disk_id;
+	bool require_empty;      /* pool_add_disk: refuse a disk with data in its first/last MiB */
 	TAILQ_ENTRY(sv_work) link;
 };
 

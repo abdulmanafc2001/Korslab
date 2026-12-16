@@ -202,7 +202,13 @@ nvx_blkdev_open_file(struct nvx_blkdev *dev, const char *path, int create, uint6
 	struct file_dev *f;
 	struct stat st;
 	uint64_t bytes;
-	int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
+	/*
+	 * A block device is opened exclusively (O_EXCL without O_CREAT): the open fails with
+	 * EBUSY while the disk is mounted or held (device-mapper, md, another exclusive
+	 * opener such as ceph-osd), and nothing can mount or claim it while Nuvex has it.
+	 */
+	int excl = !create && stat(path, &st) == 0 && S_ISBLK(st.st_mode) ? O_EXCL : 0;
+	int fd = open(path, O_RDWR | O_CLOEXEC | excl | (create ? O_CREAT : 0), 0644);
 
 	if (fd < 0) {
 		return -errno;

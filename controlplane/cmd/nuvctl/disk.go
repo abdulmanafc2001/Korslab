@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"text/tabwriter"
+	"time"
 
 	"nuvex/controlplane/internal/cluster"
 	"nuvex/controlplane/internal/disks"
+	"nuvex/controlplane/internal/schema"
 )
 
 // Disk inventory (Phase 2 M4.5): what each agent found, from etcd.
@@ -75,4 +77,54 @@ func human(b uint64) string {
 	default:
 		return fmt.Sprintf("%dMiB", b>>20)
 	}
+}
+
+// diskAdd asks a node's agent to add one eligible disk to its pool and waits for it.
+func diskAdd(ctx context.Context, c *cluster.Client, args []string) error {
+	fs := flag.NewFlagSet("disk add", flag.ContinueOnError)
+	wait := fs.Duration("wait", 2*time.Minute, "wait this long for the agent (0: do not wait)")
+	// Flags may come before or after the two names (flag stops at the first non-flag).
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("disk add needs NODE and DISK-ID (see nuvctl disk list --json)")
+	}
+	node, id := pos[0], pos[1]
+	if err := c.RequestDiskClaim(ctx, node, id); err != nil {
+		return err
+	}
+	fmt.Printf("disk %s on %s: requested\n", id, node)
+	if *wait == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(*wait)
+	for time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		reqs, err := c.ListDiskClaims(wctx, node)
+		ds, err2 := c.ListDisks(wctx, node)
+		cancel()
+		if err != nil || err2 != nil {
+			continue
+		}
+		if r, ok := reqs[id]; ok && r.Error != "" {
+			return fmt.Errorf("disk %s on %s was not added: %s", id, node, r.Error)
+		}
+		for _, d := range ds {
+			if _, pending := reqs[id]; d.ID == id && !pending && d.State == schema.DiskMember {
+				fmt.Printf("disk %s on %s: added (%s)\n", id, node, d.Reason)
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("disk %s on %s: no answer from the agent within %s (is it running with --disk-claim?)", id, node, *wait)
 }

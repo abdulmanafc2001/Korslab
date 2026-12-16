@@ -46,6 +46,7 @@ func main() {
 		diskMax   = flag.String("disk-max-size", "", "largest disk to consider")
 		diskModel = flag.String("disk-model", "", "regular expression the disk model must match")
 		diskByID  = flag.String("disk-by-id", "", "comma-separated glob patterns over /dev/disk/by-id names (allow-list)")
+		diskClaim = flag.String("disk-claim", schema.ClaimOff, "add eligible disks to the open pool (needs --disks and --rpc): off, manual (only those asked for with nuvctl disk add) or auto (every eligible disk)")
 		diskEvery = flag.Duration("disk-rescan", time.Minute, "rescan disks at least this often")
 		diskRoot  = flag.String("disk-root", "", "testing: read sys/block, dev, dev/disk/by-id, proc/mountinfo and proc/swaps under this directory; no uevents")
 	)
@@ -62,6 +63,14 @@ func main() {
 	}
 
 	var inv *agent.Inventory
+	switch {
+	case *diskClaim != schema.ClaimOff && *diskClaim != schema.ClaimManual && *diskClaim != schema.ClaimAuto:
+		log.Error("--disk-claim must be off, manual or auto")
+		os.Exit(2)
+	case *diskClaim != schema.ClaimOff && (!*diskOn || *rpc == ""):
+		log.Error("--disk-claim needs --disks and --rpc")
+		os.Exit(2)
+	}
 	if *diskOn {
 		p, err := diskPolicy(*diskTiers, *diskMin, *diskMax, *diskModel, *diskByID)
 		if err != nil {
@@ -75,7 +84,8 @@ func main() {
 				ByIDDir: filepath.Join(r, "dev/disk/by-id"), MountInfo: filepath.Join(r, "proc/mountinfo"),
 				Swaps: filepath.Join(r, "proc/swaps"), Policy: p}
 		}
-		inv = &agent.Inventory{Node: *id, Scan: sc, Every: *diskEvery, Watch: *diskRoot == "", Log: log}
+		inv = &agent.Inventory{Node: *id, Scan: sc, Every: *diskEvery, Watch: *diskRoot == "", RPC: *rpc,
+			Claim: *diskClaim, Log: log}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

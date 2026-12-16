@@ -46,8 +46,10 @@ typedef void (*bdev_nvxvol_cb)(void *arg, int rc);
 
 int bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, bool create,
 			  uint32_t ckpt_interval_ms, struct spdk_jsonrpc_request *req);
+/* require_empty: re-check, on the exclusively opened disk, that its first and last MiB
+ * are zero before formatting it (-ENOTEMPTY otherwise): the agent's hot attach. */
 void bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, bool mirror,
-			       struct spdk_jsonrpc_request *req);
+			       bool require_empty, struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_pool_info(struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick,
 					      struct spdk_jsonrpc_request *req);

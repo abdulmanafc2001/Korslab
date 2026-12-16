@@ -30,6 +30,7 @@ type Nexus struct {
 
 // Pool is the nvx_pool_info result.
 type Pool struct {
+	UUID               string     `json:"uuid"`
 	Path               string     `json:"path"`
 	NDisks             uint32     `json:"ndisks"`
 	Generation         uint64     `json:"generation"`

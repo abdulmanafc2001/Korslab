@@ -760,7 +760,14 @@ info_done(struct sv_work *w)
 	const struct nvx_pool_stats *st = &ir->st;
 	struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
 
+	char uuid[37];
+	const uint8_t *u = g.uuid;
+
+	/* The superblock's bytes in order, as nuvctl disk probe and the agent print them. */
+	snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0], u[1],
+		 u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
 	spdk_json_write_object_begin(j);
+	spdk_json_write_named_string(j, "uuid", uuid);
 	spdk_json_write_named_string(j, "path", ir->ndisks > 0 ? dev_path(ir->di[0].dev) : g.paths[0]);
 	spdk_json_write_named_uint32(j, "ndisks", st->disks);
 	spdk_json_write_named_uint64(j, "generation", st->generation);
@@ -838,11 +845,45 @@ bdev_nvxvol_parse_tier(const char *s)
 	return -1;
 }
 
+/* 0 if the first and last MiB of dev read as zero, -ENOTEMPTY if not. */
+static int
+dev_ends_zero(struct nvx_blkdev *dev)
+{
+	const uint32_t span = (1u << 20) / NVX_BLOCK_SIZE;
+	uint32_t n = (uint32_t)spdk_min((uint64_t)span, dev->num_blocks);
+	uint64_t *buf;
+	int rc = 0;
+
+	if (n == 0) {
+		return -EINVAL;
+	}
+	buf = calloc(n, NVX_BLOCK_SIZE);
+	if (!buf) {
+		return -ENOMEM;
+	}
+	for (int end = 0; end < 2 && !rc; end++) {
+		rc = dev->read(dev->ctx, end ? dev->num_blocks - n : 0, n, buf);
+		for (size_t i = 0; !rc && i < (size_t)n * NVX_BLOCK_SIZE / sizeof(*buf); i++) {
+			if (buf[i]) {
+				rc = -ENOTEMPTY;
+			}
+		}
+	}
+	free(buf);
+	return rc;
+}
+
 /* pool_add_disk: open the file here, format + add on the worker (outside the batch) */
 static void
 add_run(struct sv_work *w)
 {
-	int rc = nvx_pool_batch_end(g.pool);
+	int rc = w->require_empty ? dev_ends_zero(&g.devs[g.ndevs]) : 0;
+
+	if (rc) {
+		w->rc = rc;
+		return;
+	}
+	rc = nvx_pool_batch_end(g.pool);
 
 	if (!rc) {
 		rc = w->snap ? nvx_pool_add_mirror(g.pool, &g.devs[g.ndevs], w->tier, w->name, &w->disk_id)
@@ -878,7 +919,7 @@ add_done(struct sv_work *w)
 
 void
 bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, bool mirror,
-			  struct spdk_jsonrpc_request *req)
+			  bool require_empty, struct spdk_jsonrpc_request *req)
 {
 	struct sv_work *w;
 	int rc;
@@ -915,6 +956,7 @@ bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, boo
 	g.adding = true;
 	w->tier = tier;
 	w->snap = mirror; /* add_run: metadata mirror */
+	w->require_empty = require_empty;
 	snprintf(w->name, sizeof(w->name), "%s", label ? label : "");
 	submit(w, add_run, add_done, req);
 }

@@ -3,9 +3,11 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -84,4 +86,53 @@ func (c *Client) ListDisks(ctx context.Context, node string) ([]schema.Disk, err
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out, nil
+}
+
+// RequestDiskClaim asks node's agent to add disk id to its pool. The disk must be in
+// the inventory and eligible now; the agent checks again before it writes anything.
+func (c *Client) RequestDiskClaim(ctx context.Context, node, id string) error {
+	resp, err := c.etcd.Get(ctx, schema.DiskKey(node, id))
+	if err != nil {
+		return err
+	}
+	if len(resp.Kvs) == 0 {
+		return fmt.Errorf("node %s has no disk %s in its inventory: %w", node, id, ErrNotFound)
+	}
+	var d schema.Disk
+	if err := json.Unmarshal(resp.Kvs[0].Value, &d); err != nil {
+		return err
+	}
+	if d.State != schema.DiskEligible {
+		return fmt.Errorf("disk %s on %s is %s (%s): only an eligible disk can be added", id, node, d.State, d.Reason)
+	}
+	_, err = c.etcd.Put(ctx, schema.DiskClaimKey(node, id), mustJSON(schema.DiskClaim{Requested: time.Now().UTC()}))
+	return err
+}
+
+// ListDiskClaims returns node's pending claim requests by disk id.
+func (c *Client) ListDiskClaims(ctx context.Context, node string) (map[string]schema.DiskClaim, error) {
+	resp, err := c.etcd.Get(ctx, schema.DiskClaimsPrefix(node), clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]schema.DiskClaim{}
+	for _, kv := range resp.Kvs {
+		var r schema.DiskClaim
+		if err := json.Unmarshal(kv.Value, &r); err != nil {
+			return nil, err
+		}
+		out[schema.IDFromKey(string(kv.Key))] = r
+	}
+	return out, nil
+}
+
+// FinishDiskClaim deletes the request (errMsg "") or records why it failed.
+func (c *Client) FinishDiskClaim(ctx context.Context, node, id string, req schema.DiskClaim, errMsg string) error {
+	if errMsg == "" {
+		_, err := c.etcd.Delete(ctx, schema.DiskClaimKey(node, id))
+		return err
+	}
+	req.Error = errMsg
+	_, err := c.etcd.Put(ctx, schema.DiskClaimKey(node, id), mustJSON(req))
+	return err
 }

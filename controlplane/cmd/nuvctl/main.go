@@ -51,6 +51,9 @@ commands:
   disk list [--node NODE]      every node's disks as its agent found them (nuvex-agent --disks):
                                eligible (empty), ineligible (with the reason) or member
   disk probe PATH              read-only check of one device or image on this machine
+  disk add NODE DISK-ID [--wait 2m]
+                               add an eligible disk to the node's pool while volumes run
+                               (the agent needs --disk-claim manual or auto)
 
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
@@ -142,6 +145,9 @@ func main() {
 		err = rvolDelete(ctx, c, args[2:])
 	case "disk list":
 		err = diskList(ctx, c, *jsonOut, args[2:])
+	case "disk add":
+		cancel() // it waits for the agent on its own deadlines
+		err = diskAdd(context.Background(), c, args[2:])
 	default:
 		flag.Usage()
 		os.Exit(2)
