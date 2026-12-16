@@ -26,10 +26,14 @@ server can fail without losing data or stopping I/O.
 ### Status
 | Phase | What | State |
 |---|---|---|
-| 0 | Tooling, crash simulator, on-disk format | done |
+| 0 | Foundations: tooling, crash simulator, test harness | done |
 | 1 | Single-node pool: journal, volumes, multi-disk tiers, snapshots/clones, online grow | done |
-| 2 | Replication: Nexus engine, persistent bitmaps, remote copies over NVMe/TCP | in progress |
-| 2+ | etcd-driven membership, fencing, CSI driver, erasure coding, RWX (NFS) | planned |
+| 2 | Replicated block: Nexus engine, persistent bitmaps, remote copies, etcd control plane, disk add/drain/remove (done); dead disk, fencing, node rebuild, CSI, QoS, encryption (planned) | in progress (~60%) |
+| 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | planned |
+| 4 | Tiering, erasure coding, HDD GC | planned |
+| 5 | Direct client (vhost/ublk), live migration, ANA standby | planned |
+
+Releases, steps and progress: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Specification: `docs/Low-Level Architecture_ Nuvex Distributed Storage System v4.3.pdf`
 (generated from `docs/src/build_spec_v4.3.py`).

@@ -1,0 +1,135 @@
+# Nuvex roadmap
+
+Where the project stands, what each release will contain, and what is left.
+The phases and their scope come from the design specification
+(`docs/Low-Level Architecture_ Nuvex Distributed Storage System v4.3.pdf`, section "Phases").
+Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
+
+Last updated: 2026-12-16 (after Phase 2 M4.5c, commit `924384a`).
+
+Legend: ✅ done · 🟡 in progress · ⬜ not started
+
+## 1. Progress at a glance
+
+| Phase | Scope | Spec estimate | State | Progress |
+|---|---|---|---|---|
+| 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
+| 1 | Single-node block storage | 6–8 months | ✅ | 100% |
+| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~60% |
+| 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
+| 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
+| 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
+
+Weighted by the spec's estimates (midpoints, about 46 months of work in total):
+
+- **Whole project: about 27% done** (about 12.5 of 46 months of work).
+- **First product release v1.0 (Phases 0–2): about 80% done** (about 12.5 of 15 months of work).
+
+These are estimates of work, not dates.
+
+## 2. Releases
+
+| Release | Contents | State |
+|---|---|---|
+| **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export | ✅ done |
+| **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | 🟡 most of it done; dead-disk handling left |
+| **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ⬜ |
+| **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics | ⬜ |
+| **v2.5** direct client | Phase 5: libnexus, vhost-user-blk and ublk, live migration, OpenStack / Proxmox integration, ANA standby Nexus | ⬜ |
+| **v3.0** efficiency | Phase 4: automatic tiering, log-backed extents and HDD GC, erasure coding (4+2, 8+3), copysets, optional native clustered file system | ⬜ |
+
+## 3. Phase by phase
+
+### Phase 0: Foundations ✅
+
+| Step | What | State |
+|---|---|---|
+| 0.1 | Repository, SPDK pinned, smoke test | ✅ |
+| 0.2 | Crash simulator (drops unflushed writes at random points) and acknowledged-write checker | ✅ |
+| 0.3 | Crash-simulator SPDK bdev, stress test, node daemon | ✅ |
+| 0.4 | Go control-plane skeleton, placement, benchmark kit | ✅ |
+
+### Phase 1: Single-node block storage ✅
+
+| Step | What | State |
+|---|---|---|
+| 1.1 | On-disk format v1: superblocks, layout, slab allocator | ✅ |
+| 1.2 | Intent journal with crash recovery, extent table (ETT), B+ tree volume map, thin volumes | ✅ |
+| 1.3 | Thin volumes over NVMe/TCP, group commit, end-to-end crash test | ✅ |
+| 1.4 | Multi-disk pool: NVMe / SSD / HDD members, tier placement | ✅ |
+| 1.5 | Grain-level copy-on-write snapshots and clones; restore from a snapshot | ✅ |
+| 1.6 | Per-volume Nexus in the I/O path; CLI commands for pool, volume and Nexus | ✅ |
+| 1.7 | Thick provisioning, online volume grow | ✅ |
+| 1.8 | Tier 0 metadata mirrored on a second disk | ✅ |
+| 1.9 | Write path speed-ups: worker off the reactor cores, deferred first-write flush | ✅ |
+
+### Phase 2: Replicated block storage and CSI 🟡
+
+| Step | What | State |
+|---|---|---|
+| M1 | Replication engine: in-sync sets, write to every copy before acknowledging, eject a failed copy | ✅ |
+| M2 | Persistent write-intent and degraded bitmaps (survive crashes) | ✅ |
+| M3 | Remote copies over NVMe/TCP, parallel fan-out, replicated volumes | ✅ |
+| M3.5 | Concurrent Nexus on Argobots user-level threads | ✅ |
+| M4 | Control plane on etcd: volume, PG and shard records, agent reconciler, `nuvctl rvol` | ✅ |
+| M4.5a | Disk discovery and claim policy, inventory in etcd | ✅ |
+| M4.5b | Hot attach of eligible disks | ✅ |
+| M4.5c | Drain and remove a disk while volumes stay online | ✅ |
+| M4.5d | Dead disk: mark it failed, re-replicate its data; replace it with a new disk | ⬜ next |
+| M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation | ⬜ |
+| M6 | Node-failure rebuild: mark a node down, pick a replacement, copy and catch up, rate limits | ⬜ |
+| M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ⬜ |
+| M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |
+| M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ⬜ |
+| M10 | Encryption at rest: AES-256-XTS in the Nexus | ⬜ |
+| M11 | End-to-end CRC with read repair from a peer copy | ⬜ |
+
+M8 to M11 are the spec's Phase 2 items that [phase2-plan.md](phase2-plan.md) lists only as
+"later Phase 2 items"; they get their detailed plan when M7 is done.
+
+### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
+
+Proposed steps, from the spec's scope; each gets a detailed plan before it starts.
+
+| Step | What |
+|---|---|
+| 3.1 | Striped volumes over many placement groups (Jump Hash) |
+| 3.2 | Parallel rebuild across nodes |
+| 3.3 | Make-before-break rebalancer |
+| 3.4 | Distributed (crash-consistent) snapshots across placement groups |
+| 3.5 | HA NFS-Ganesha gateway over block (RWX) |
+| 3.6 | NVMe-oF over RDMA |
+| 3.7 | TLS 1.3 PSK on NVMe/TCP |
+| 3.8 | iSCSI target |
+| 3.9 | Async WAL replication to a second site |
+| 3.10 | Prometheus telemetry |
+
+### Phase 4: Tiering, erasure coding, HDD GC, native RWX ⬜
+
+| Step | What |
+|---|---|
+| 4.1 | Extent migration protocol and tiering poller (hot data up, cold data down) |
+| 4.2 | Log-backed extents and garbage collection for HDD |
+| 4.3 | WDRR I/O scheduling profiles |
+| 4.4 | Erasure coding (4+2, 8+3) |
+| 4.5 | Optional copysets (fewer copy combinations, lower loss chance) |
+| 4.6 | Optional native clustered file system (MDS and DLM) |
+
+### Phase 5: Direct client and ANA ⬜
+
+| Step | What |
+|---|---|
+| 5.1 | libnexus: the Nexus as a library inside the client host |
+| 5.2 | vhost-user-blk and ublk front-ends |
+| 5.3 | Volume lease and generation fencing for direct clients |
+| 5.4 | Live-migration hand-off |
+| 5.5 | OpenStack, Proxmox and CSI integration |
+| 5.6 | ANA standby Nexus (instant takeover) |
+
+## 4. Open items outside the phases
+
+| Item | State |
+|---|---|
+| As-built low-level design document (what is implemented, how, with a comparison to Mayastor and Ceph) | ⬜ requested, not started |
+| Plain (unreplicated) random-read rate of about 13,500 IOPS on dev-22: investigate | ⬜ paused |
+| README status table kept in step with this file | ✅ |
