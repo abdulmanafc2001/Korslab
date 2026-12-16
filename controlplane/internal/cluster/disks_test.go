@@ -104,3 +104,38 @@ func TestDiskClaimRequests(t *testing.T) {
 		t.Fatalf("after success: %v", reqs)
 	}
 }
+
+func TestDiskRemoveRequests(t *testing.T) {
+	c := upCluster(t, 1)
+	ctx := context.Background()
+	if _, _, err := c.SyncDisks(ctx, "n1", []schema.Disk{
+		{ID: "e1", Name: "sdb", State: schema.DiskEligible},
+		{ID: "m1", Name: "sdc", State: schema.DiskMember, Reason: "this node's pool, disk 2"},
+		{ID: "o1", Name: "sdd", State: schema.DiskMember, Reason: "another Nuvex pool (x, disk 0): not used"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RequestDiskRemove(ctx, "n1", "nope", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("remove of an unknown disk: %v", err)
+	}
+	for _, id := range []string{"e1", "o1"} {
+		if err := c.RequestDiskRemove(ctx, "n1", id, false); err == nil || !strings.Contains(err.Error(), "only a disk of the node's pool") {
+			t.Fatalf("remove of %s: %v", id, err)
+		}
+	}
+	if err := c.RequestDiskRemove(ctx, "n1", "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := c.ListDiskClaims(ctx, "n1")
+	if err != nil || len(reqs) != 1 || reqs["m1"].Action != schema.DiskRemove || !reqs["m1"].AnyTier {
+		t.Fatalf("requests: %+v %v", reqs, err)
+	}
+	r := reqs["m1"]
+	r.Progress = "draining: 7 extents left"
+	if err := c.UpdateDiskClaim(ctx, "n1", "m1", r); err != nil {
+		t.Fatal(err)
+	}
+	if reqs, _ = c.ListDiskClaims(ctx, "n1"); reqs["m1"].Progress != r.Progress || reqs["m1"].Action != schema.DiskRemove {
+		t.Fatalf("after progress: %+v", reqs["m1"])
+	}
+}

@@ -51,6 +51,9 @@ type Pool struct {
 	Flushes            uint64     `json:"flushes"`
 	CRCErrors          uint64     `json:"crc_errors"`
 	TierFallbacks      uint64     `json:"tier_fallbacks"`
+	ExtentsMoved       uint64     `json:"extents_moved"`
+	DrainPending       uint32     `json:"drain_pending"`
+	DrainError         string     `json:"drain_error,omitempty"`
 	Disks              []PoolDisk `json:"disks"`
 }
 
@@ -64,6 +67,8 @@ type PoolDisk struct {
 	Label        string `json:"label"`
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
+	State        string `json:"state"`        // active, draining or removed
+	DataExtents  uint32 `json:"data_extents"` // extents whose data is on this disk
 	ReadIOs      uint64 `json:"read_ios"`
 	WriteIOs     uint64 `json:"write_ios"`
 	Flushes      uint64 `json:"flushes"`
@@ -87,6 +92,20 @@ type OpenResult struct {
 		JournalDiskID        uint32 `json:"journal_disk_id"`
 		MetadataFallbacks    uint32 `json:"metadata_fallbacks"`
 	} `json:"recovery"`
+}
+
+// DrainResult is the nvx_pool_drain_disk result.
+type DrainResult struct {
+	DiskID       uint32 `json:"disk_id"`
+	Draining     bool   `json:"draining"`
+	DrainPending uint32 `json:"drain_pending"`
+}
+
+// RemoveResult is the nvx_pool_remove_disk result.
+type RemoveResult struct {
+	DiskID uint32 `json:"disk_id"`
+	Path   string `json:"path"`
+	Wiped  bool   `json:"wiped"`
 }
 
 // AddDiskResult is the nvx_pool_add_disk result.

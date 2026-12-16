@@ -98,6 +98,51 @@ rpc_nvx_pool_add_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_v
 }
 SPDK_RPC_REGISTER("nvx_pool_add_disk", rpc_nvx_pool_add_disk, SPDK_RPC_RUNTIME)
 
+/* ---------------------------------------------------------------- nvx_pool_drain_disk / remove_disk */
+struct rpc_drain {
+	uint32_t disk_id;
+	bool any_tier;
+	bool cancel;
+	bool wipe;
+};
+
+static const struct spdk_json_object_decoder rpc_drain_dec[] = {
+	{"disk_id", offsetof(struct rpc_drain, disk_id), spdk_json_decode_uint32, false},
+	{"any_tier", offsetof(struct rpc_drain, any_tier), spdk_json_decode_bool, true},
+	{"cancel", offsetof(struct rpc_drain, cancel), spdk_json_decode_bool, true},
+};
+
+static void
+rpc_nvx_pool_drain_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_drain r = {};
+
+	if (spdk_json_decode_object(params, rpc_drain_dec, SPDK_COUNTOF(rpc_drain_dec), &r) || r.disk_id > UINT16_MAX) {
+		invalid(req);
+		return;
+	}
+	bdev_nvxvol_pool_drain_disk((uint16_t)r.disk_id, r.any_tier, r.cancel, req);
+}
+SPDK_RPC_REGISTER("nvx_pool_drain_disk", rpc_nvx_pool_drain_disk, SPDK_RPC_RUNTIME)
+
+static const struct spdk_json_object_decoder rpc_remove_dec[] = {
+	{"disk_id", offsetof(struct rpc_drain, disk_id), spdk_json_decode_uint32, false},
+	{"wipe", offsetof(struct rpc_drain, wipe), spdk_json_decode_bool, true},
+};
+
+static void
+rpc_nvx_pool_remove_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_drain r = { .wipe = true };
+
+	if (spdk_json_decode_object(params, rpc_remove_dec, SPDK_COUNTOF(rpc_remove_dec), &r) || r.disk_id > UINT16_MAX) {
+		invalid(req);
+		return;
+	}
+	bdev_nvxvol_pool_remove_disk((uint16_t)r.disk_id, r.wipe, req);
+}
+SPDK_RPC_REGISTER("nvx_pool_remove_disk", rpc_nvx_pool_remove_disk, SPDK_RPC_RUNTIME)
+
 static void
 rpc_nvx_pool_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {

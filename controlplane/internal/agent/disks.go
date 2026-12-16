@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"nuvex/controlplane/internal/cluster"
@@ -23,6 +24,13 @@ import (
 // (O_EXCL: refused while anything mounts or holds it), checks its first and last MiB
 // are still zero (require_empty) and only then formats it. A disk whose claim failed is
 // not tried again automatically until the agent restarts.
+//
+// Removal (M4.5c): for a remove request (nuvctl disk remove) the agent starts draining
+// the member (nvx_pool_drain_disk: the data plane moves its extents to the other disks
+// in the background), notes the progress in the request every couple of seconds, and
+// once nothing is left removes it (nvx_pool_remove_disk with wipe: both superblock
+// copies zeroed, so the disk shows as empty again). Auto claim does not take back a disk
+// it removed while it runs; nuvctl disk add does.
 type Inventory struct {
 	Node  string
 	C     *cluster.Client
@@ -33,7 +41,9 @@ type Inventory struct {
 	Claim string        // schema.ClaimOff (default), ClaimManual or ClaimAuto
 	Log   *slog.Logger
 
-	failed map[string]string // disk id -> why its claim failed
+	failed  map[string]string // disk id -> why its claim failed
+	removed map[string]bool   // disks this agent removed from the pool
+	busy    bool              // a removal is draining: rescan soon
 }
 
 func (inv *Inventory) Run(ctx context.Context) error {
@@ -69,10 +79,15 @@ func (inv *Inventory) Run(ctx context.Context) error {
 			}
 			inv.Log.Warn("disk inventory", "err", err)
 		}
+		var soon <-chan time.Time
+		if inv.busy {
+			soon = time.After(2 * time.Second) // follow a drain closely
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
+		case <-soon:
 		case <-kick:
 			// Events come in bursts (a disk and its partitions); let udev settle.
 			select {
@@ -128,12 +143,23 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 	if err := dp.Call("nvx_pool_info", nil, &pool); err != nil {
 		return nil // no pool open (yet): nothing to add to
 	}
+	members := map[uint32]dataplane.PoolDisk{}
+	for _, pd := range pool.Disks {
+		members[pd.DiskID] = pd
+	}
 	for i := range ds {
 		if d := &ds[i]; d.State == schema.DiskMember {
-			if d.PoolUUID == pool.UUID {
-				d.Reason = fmt.Sprintf("this node's pool, disk %d", d.PoolDiskID)
-			} else {
+			pd, ok := members[uint32(d.PoolDiskID)]
+			switch {
+			case d.PoolUUID != pool.UUID:
 				d.Reason = fmt.Sprintf("another Nuvex pool (%s, disk %d): not used", d.PoolUUID, d.PoolDiskID)
+			case ok && pd.State == "draining":
+				d.Reason = fmt.Sprintf("this node's pool, disk %d, draining: %d extents left", d.PoolDiskID, pd.DataExtents)
+			case ok && pd.State == "removed":
+				// Removed, but the wipe did not happen: the superblock is still there.
+				d.State, d.Reason = schema.DiskIneligible, fmt.Sprintf("removed from this node's pool (disk %d), not wiped", d.PoolDiskID)
+			default:
+				d.Reason = fmt.Sprintf("this node's pool, disk %d", d.PoolDiskID)
 			}
 		}
 	}
@@ -143,7 +169,9 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 	}
 	if inv.failed == nil {
 		inv.failed = map[string]string{}
+		inv.removed = map[string]bool{}
 	}
+	inv.busy = false
 	present := map[string]bool{}
 	for i := range ds {
 		d := &ds[i]
@@ -152,13 +180,23 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 		if asked && req.Error != "" {
 			asked = false // already answered; the operator deletes or re-requests it
 		}
+		if asked && req.Action == schema.DiskRemove {
+			inv.remove(ctx, dp, &pool, members, d, req)
+			continue
+		}
+		if asked {
+			delete(inv.removed, d.ID) // nuvctl disk add takes it back
+		}
+		if inv.removed[d.ID] && d.State == schema.DiskEligible {
+			d.Reason = "removed from the pool on request; auto claim leaves it alone (nuvctl disk add takes it back)"
+		}
 		switch {
 		case asked && inv.Claim == schema.ClaimOff:
 			inv.finish(ctx, d.ID, req, "disk claiming is off on this node (nuvex-agent --disk-claim manual|auto)")
 		case asked && d.State != schema.DiskEligible:
 			inv.finish(ctx, d.ID, req, fmt.Sprintf("disk is %s: %s", d.State, d.Reason))
 		case d.State != schema.DiskEligible || inv.Claim == schema.ClaimOff:
-		case asked || (inv.Claim == schema.ClaimAuto && inv.failed[d.ID] == ""):
+		case asked || (inv.Claim == schema.ClaimAuto && inv.failed[d.ID] == "" && !inv.removed[d.ID]):
 			msg := ""
 			if err := inv.claim(dp, d, pool.UUID); err != nil {
 				msg = err.Error()
@@ -181,6 +219,60 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 		}
 	}
 	return nil
+}
+
+// remove advances a remove request for d: start the drain, report progress, remove.
+func (inv *Inventory) remove(ctx context.Context, dp *dataplane.Client, pool *dataplane.Pool,
+	members map[uint32]dataplane.PoolDisk, d *schema.Disk, req schema.DiskClaim) {
+	pd, ok := members[uint32(d.PoolDiskID)]
+	if d.State != schema.DiskMember || d.PoolUUID != pool.UUID || !ok || pd.State == "removed" {
+		inv.finish(ctx, d.ID, req, fmt.Sprintf("disk is not in this node's pool (%s: %s)", d.State, d.Reason))
+		return
+	}
+	if pd.State == "active" || (pd.State == "draining" && pool.DrainError != "" && req.Progress == "") {
+		// Start (or, after a stop, restart) the drain.
+		var res dataplane.DrainResult
+		err := dp.Call("nvx_pool_drain_disk", map[string]any{"disk_id": pd.DiskID, "any_tier": req.AnyTier}, &res)
+		if err != nil {
+			msg := err.Error()
+			if strings.Contains(msg, "No space left") {
+				msg = "the pool's other disks of its tier cannot hold its data (nuvctl disk remove --any-tier lets it move to other tiers)"
+			}
+			inv.finish(ctx, d.ID, req, "drain: "+msg)
+			return
+		}
+		inv.Log.Info("draining disk", "id", d.ID, "dev", d.Path, "pool_disk_id", pd.DiskID, "extents", res.DrainPending)
+		pd.DataExtents = res.DrainPending
+		pool.DrainError = ""
+	}
+	if pool.DrainError != "" {
+		inv.finish(ctx, d.ID, req, "drain stopped: "+pool.DrainError+" (request the removal again to retry)")
+		return
+	}
+	if pd.DataExtents > 0 {
+		inv.busy = true
+		d.Reason = fmt.Sprintf("this node's pool, disk %d, draining: %d extents left", pd.DiskID, pd.DataExtents)
+		if p := fmt.Sprintf("draining: %d extents left", pd.DataExtents); p != req.Progress {
+			req.Progress = p
+			if err := inv.C.UpdateDiskClaim(ctx, inv.Node, d.ID, req); err != nil {
+				inv.Log.Warn("disk claim request", "id", d.ID, "err", err)
+			}
+		}
+		return
+	}
+	var res dataplane.RemoveResult
+	if err := dp.Call("nvx_pool_remove_disk", map[string]any{"disk_id": pd.DiskID, "wipe": true}, &res); err != nil {
+		inv.finish(ctx, d.ID, req, "remove: "+err.Error())
+		return
+	}
+	inv.removed[d.ID] = true
+	d.State, d.PoolUUID, d.PoolDiskID = schema.DiskEligible, "", 0
+	d.Reason = "removed from the pool on request; auto claim leaves it alone (nuvctl disk add takes it back)"
+	if !res.Wiped {
+		d.State, d.Reason = schema.DiskIneligible, "removed from this node's pool, not wiped"
+	}
+	inv.Log.Info("disk removed", "id", d.ID, "dev", d.Path, "pool_disk_id", pd.DiskID, "wiped", res.Wiped)
+	inv.finish(ctx, d.ID, req, "")
 }
 
 func (inv *Inventory) finish(ctx context.Context, id string, req schema.DiskClaim, msg string) {

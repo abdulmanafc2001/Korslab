@@ -1672,6 +1672,299 @@ test_pool_mirror(void)
 	free(rd);
 }
 
+/* ================================================================ pool: drain and remove */
+static int
+disk_get(struct nvx_pool *p, uint16_t id, struct nvx_disk_info *out)
+{
+	struct nvx_disk_info di[NVX_POOL_MAX_DISKS];
+	int n = nvx_pool_list_disks(p, di, NVX_POOL_MAX_DISKS);
+
+	for (int i = 0; i < n; i++) {
+		if (di[i].disk_id == id) {
+			*out = di[i];
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static uint32_t
+disk_data(struct nvx_pool *p, uint16_t id)
+{
+	struct nvx_disk_info d;
+
+	CU_ASSERT_EQUAL_FATAL(disk_get(p, id, &d), 0);
+	return d.data_extents;
+}
+
+/* Drain until nothing is left; returns the extents moved. */
+static uint32_t
+drain_all(struct nvx_pool *p)
+{
+	uint32_t total = 0;
+
+	for (int guard = 0; nvx_pool_drain_pending(p) && guard < 10000; guard++) {
+		uint32_t moved;
+
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_step(p, 3, &moved), 0);
+		CU_ASSERT_FATAL(moved > 0);
+		total += moved;
+	}
+	CU_ASSERT_EQUAL(nvx_pool_drain_pending(p), 0);
+	return total;
+}
+
+#define DR_A (6ull * NVX_EXTENT_BLOCKS)   /* volume a and its clone c: 6 extents */
+#define DR_N (2ull * NVX_EXTENT_BLOCKS)   /* volumes n (SSD) and h (HDD): 2 extents */
+
+struct drv {
+	uint64_t a, s, c, n, h;
+	uint8_t *ma, *ms, *mc, *mn, *mh;
+};
+
+static void
+drv_find(struct nvx_pool *p, struct drv *v)
+{
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_find(p, "a", &v->a), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_find(p, "s", &v->s), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_find(p, "c", &v->c), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_find(p, "n", &v->n), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_find(p, "h", &v->h), 0);
+}
+
+static int
+drv_same(struct nvx_pool *p, struct drv *v)
+{
+	struct nvx_pool_stats st;
+
+	nvx_pool_get_stats(p, &st);
+	(void)st;
+	return sv_same(p, v->a, v->ma, 0, DR_A) && sv_same(p, v->s, v->ms, 0, DR_A) && sv_same(p, v->c, v->mc, 0, DR_A) &&
+	       sv_same(p, v->n, v->mn, 0, DR_N) && sv_same(p, v->h, v->mh, 0, DR_N) && nvx_pool_check(p) == 0;
+}
+
+/* Some grains of every extent of a volume (partial extents: unowned grains stay unowned). */
+static void
+drv_scribble(struct nvx_pool *p, uint64_t id, uint8_t *m, uint64_t blocks, struct nvx_rng *r)
+{
+	for (uint64_t x = 0; x < blocks; x += NVX_EXTENT_BLOCKS) {
+		uint64_t off = nvx_rng_next(r) % (NVX_EXTENT_BLOCKS - 300);
+
+		sv_write(p, id, m, r, x + off, 1 + (uint32_t)(nvx_rng_next(r) % 300));
+	}
+}
+
+/*
+ * Four disks: NVMe Tier 0, SSD A and B (32 extents each), HDD (16). Volumes on the
+ * SSDs with a snapshot and a clone (shared and child extents), one on the HDD. Drain A
+ * within its tier, remove it, reopen without it; drain B across tiers past a bad block;
+ * cancel a drain; power cut in the middle of one; remove; re-add a removed disk.
+ */
+static void
+test_pool_drain(void)
+{
+	/* SSDs of 32 slots: B must hold A's share of a, s, c and n (about 10 of 20 extents). */
+	static const uint64_t blocks[4] = { 3ull * NVX_SLAB_BLOCKS + 1, 3ull * NVX_SLAB_BLOCKS + 1,
+					    3ull * NVX_SLAB_BLOCKS + 1, 2ull * NVX_SLAB_BLOCKS + 1 };
+	static const uint8_t tiers[4] = { NVX_TIER_NVME, NVX_TIER_SSD, NVX_TIER_SSD, NVX_TIER_HDD };
+	struct nvx_crashsim *cs[4];
+	struct nvx_blkdev dev[4], *devs[4];
+	struct nvx_recovery_stats rs;
+	struct nvx_pool_stats st;
+	struct nvx_disk_info di;
+	struct nvx_pool *p;
+	struct nvx_rng r;
+	struct drv v;
+	uint16_t id[4], hdd2;
+	uint32_t moved;
+	int rc;
+
+	nvx_rng_seed(&r, 0xd4a1);
+	v.ma = calloc(1, DR_A * BS);
+	v.ms = calloc(1, DR_A * BS);
+	v.mc = calloc(1, DR_A * BS);
+	v.mn = calloc(1, DR_N * BS);
+	v.mh = calloc(1, DR_N * BS);
+	CU_ASSERT_FATAL(v.ma && v.ms && v.mc && v.mn && v.mh);
+	for (int i = 0; i < 4; i++) {
+		cs[i] = nvx_crashsim_create(blocks[i]);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(cs[i]);
+		nvx_blkdev_from_crashsim(&dev[i], cs[i]);
+		devs[i] = &dev[i];
+	}
+	CU_ASSERT_EQUAL_FATAL(nvx_format(&dev[0], &g_fmt, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_create(&dev[0]), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev[0], NULL, &p, NULL), 0);
+	id[0] = g_fmt.disk_id;
+	for (int i = 1; i < 4; i++) {
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[i], tiers[i], "d", &id[i]), 0);
+	}
+
+	/* 1. Data: a (SSD), snapshot s, clone c, each written after: shared and child extents. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "a", DR_A * BS, NVX_TIER_SSD, &v.a), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "n", DR_N * BS, NVX_TIER_SSD, &v.n), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "h", DR_N * BS, NVX_TIER_HDD, &v.h), 0);
+	drv_scribble(p, v.a, v.ma, DR_A, &r);
+	drv_scribble(p, v.h, v.mh, DR_N, &r);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_snapshot(p, v.a, "s", &v.s), 0);
+	memcpy(v.ms, v.ma, DR_A * BS);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_clone(p, v.s, "c", &v.c), 0);
+	memcpy(v.mc, v.ms, DR_A * BS);
+	drv_scribble(p, v.a, v.ma, DR_A, &r);
+	drv_scribble(p, v.c, v.mc, DR_A, &r);
+	CU_ASSERT(disk_data(p, id[1]) > 0 && disk_data(p, id[2]) > 0);
+	CU_ASSERT(drv_same(p, &v));
+
+	/* 2. Refusals. */
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, id[0], 0), -EBUSY);   /* Tier 0: journal + checkpoints */
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, 999, 0), -ENOENT);
+	CU_ASSERT_EQUAL(nvx_pool_remove_disk(p, id[1]), -EINVAL);   /* not drained */
+	CU_ASSERT_EQUAL(nvx_pool_drain_pending(p), 0);
+
+	/* 3. Drain SSD A within the SSD tier, while writes go on; new extents avoid it. */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_disk(p, id[1], 0), 0);
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, id[1], 0), 0);       /* again: no-op */
+	CU_ASSERT_EQUAL(nvx_pool_drain_pending(p), disk_data(p, id[1]));
+	CU_ASSERT_EQUAL(nvx_pool_remove_disk(p, id[1]), -EBUSY);    /* data left */
+	nvx_pool_batch_begin(p);
+	CU_ASSERT_EQUAL(nvx_pool_drain_step(p, 1, &moved), -EINVAL); /* not inside a batch */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_batch_end(p), 0);
+	{
+		uint32_t before = disk_data(p, id[1]);
+
+		drv_scribble(p, v.n, v.mn, DR_N, &r);               /* new SSD extents: all on B */
+		CU_ASSERT_EQUAL(disk_data(p, id[1]), before);
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_step(p, 2, &moved), 0);
+		CU_ASSERT_EQUAL(moved, 2);
+		drv_scribble(p, v.a, v.ma, DR_A, &r);
+		CU_ASSERT(drv_same(p, &v));
+		moved = drain_all(p);
+		CU_ASSERT(moved + 2 >= before);
+	}
+	CU_ASSERT_EQUAL(disk_data(p, id[1]), 0);
+	CU_ASSERT(drv_same(p, &v));
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT(st.extents_moved > 0);
+
+	/* 4. Remove A; the pool runs and reopens without it. */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_remove_disk(p, id[1]), 0);
+	CU_ASSERT_EQUAL_FATAL(disk_get(p, id[1], &di), 0);
+	CU_ASSERT(di.removed && di.dev == NULL && di.data_extents == 0);
+	CU_ASSERT_EQUAL(nvx_pool_remove_disk(p, id[1]), -ENOENT);
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, id[1], 0), -ENOENT);
+	drv_scribble(p, v.c, v.mc, DR_A, &r);
+	CU_ASSERT(drv_same(p, &v));
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 3);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_close(p), 0);
+	devs[0] = &dev[3];
+	devs[1] = &dev[0];
+	devs[2] = &dev[2];
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_open(devs, 3, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_ignored, 0);
+	drv_find(p, &v);
+	CU_ASSERT(drv_same(p, &v));
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_close(p), 0);
+	devs[3] = &dev[1];                                          /* the removed disk too: ignored */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_open(devs, 4, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_ignored, 1);
+	drv_find(p, &v);
+	CU_ASSERT(drv_same(p, &v));
+
+	/* 5. B: no other SSD is left, so only a cross-tier drain fits. A bad block stops it. */
+	CU_ASSERT(disk_data(p, id[2]) > 0);
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, id[2], 0), -ENOSPC);
+	{
+		struct nvx_read_seg seg[NVX_READ_SEGS_MAX(1)];
+		uint8_t *junk = aligned_alloc(BS, BS), *buf = aligned_alloc(BS, BS);
+		uint64_t bad = UINT64_MAX;
+		uint32_t ns;
+
+		CU_ASSERT_FATAL(junk && buf);
+		CU_ASSERT_EQUAL_FATAL(nvx_vol_flush(p), 0);
+		for (uint64_t lba = 0; lba < DR_N && bad == UINT64_MAX; lba++) {
+			ns = 0;
+			CU_ASSERT_EQUAL_FATAL(nvx_vol_read_plan(p, v.n, lba, 1, buf, seg, NVX_READ_SEGS_MAX(1), &ns), 0);
+			if (ns == 1 && seg[0].dev == &dev[2]) {
+				bad = lba;
+				fill_random(&r, junk, BS);
+				CU_ASSERT_EQUAL_FATAL(dev[2].write(dev[2].ctx, seg[0].phys, 1, junk), 0);
+			}
+		}
+		CU_ASSERT_FATAL(bad != UINT64_MAX);
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_disk(p, id[2], 1), 0);
+		for (rc = 0; rc == 0 && nvx_pool_drain_pending(p);) {
+			rc = nvx_pool_drain_step(p, 1, &moved);
+		}
+		CU_ASSERT_EQUAL(rc, -EIO);                          /* that extent stays on B */
+		CU_ASSERT(nvx_pool_drain_pending(p) > 0);
+		/* Rewriting the block repairs it (the replicas' job in a cluster); the drain goes on. */
+		sv_write(p, v.n, v.mn, &r, bad, 1);
+		drain_all(p);
+		free(junk);
+		free(buf);
+	}
+	CU_ASSERT(drv_same(p, &v));
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_remove_disk(p, id[2]), 0);
+
+	/* 6. Cancel a drain half way: moved extents stay moved, the HDD takes new extents again. */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_disk(p, id[3], 1), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_step(p, 1, &moved), 0);
+	CU_ASSERT_EQUAL(moved, 1);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_undrain_disk(p, id[3]), 0);
+	CU_ASSERT_EQUAL(nvx_pool_drain_pending(p), 0);
+	CU_ASSERT_EQUAL_FATAL(disk_get(p, id[3], &di), 0);
+	CU_ASSERT(!di.draining && di.data_extents > 0);
+	CU_ASSERT(drv_same(p, &v));
+
+	/* 7. Power cut in the middle of a drain: the moves that were journaled hold. */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_disk(p, id[3], 1), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_flush(p), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_drain_step(p, 2, &moved), 0);
+	CU_ASSERT_EQUAL(moved, 2);
+	nvx_pool_abandon(p);
+	for (int i = 0; i < 4; i++) {
+		nvx_crashsim_crash(cs[i], nvx_rng_next(&r), 50, 0);
+	}
+	devs[0] = &dev[3];
+	devs[1] = &dev[0];
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_open(devs, 2, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 2);
+	CU_ASSERT(rs.grains_rescanned > 0);
+	drv_find(p, &v);
+	CU_ASSERT(drv_same(p, &v));
+	CU_ASSERT_EQUAL_FATAL(disk_get(p, id[3], &di), 0);
+	CU_ASSERT(di.draining);
+	drain_all(p);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_remove_disk(p, id[3]), 0);
+	CU_ASSERT(drv_same(p, &v));
+
+	/* 8. A removed disk can join again (formatted: a new member). */
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[3], NVX_TIER_HDD, "hdd2", &hdd2), 0);
+	CU_ASSERT(hdd2 != id[3]);
+	drv_scribble(p, v.h, v.mh, DR_N, &r);
+	CU_ASSERT(drv_same(p, &v));
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_close(p), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_open(devs, 2, NULL, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 2);
+	drv_find(p, &v);
+	CU_ASSERT(drv_same(p, &v));
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 2);
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+
+	for (int i = 0; i < 4; i++) {
+		nvx_crashsim_destroy(cs[i]);
+	}
+	free(v.ma);
+	free(v.ms);
+	free(v.mc);
+	free(v.mn);
+	free(v.mh);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct nvx_pool *p;
@@ -1712,6 +2005,7 @@ struct crash_result {
 	uint64_t recovery_ms_max;
 	uint64_t snapshots, snap_deletes, clones, restores, snap_blocks_checked, snap_mismatch;
 	uint64_t damaged, ckpt_from_mirror, journal_from_mirror, meta_fallbacks;
+	uint64_t drains, undrains, moves, removes, readds;
 	struct nvx_pool_stats st;  /* copy-on-write counters, summed over every power cycle */
 };
 
@@ -1877,12 +2171,65 @@ tvol_reset(struct tvol *t)
  */
 #define TORT_SNAPS  1  /* snapshots, clones and restores */
 #define TORT_MIRROR 2  /* metadata mirror on the SSD, one copy damaged after every power cut */
+#define TORT_DRAIN  4  /* drain data disks (any tier), cancel, remove drained ones, re-add them */
+
+/*
+ * Drain mode: start, advance or cancel a drain of a data disk, remove a drained one
+ * (*out = its device, now not a member), or re-add that device as a new member.
+ */
+static void
+tdrain_op(struct nvx_pool *p, struct tpool *tp, struct nvx_rng *r, struct crash_result *res, int *out)
+{
+	struct nvx_disk_info di[NVX_POOL_MAX_DISKS];
+	int n = nvx_pool_list_disks(p, di, NVX_POOL_MAX_DISKS), dr = -1, rc;
+	unsigned what = (unsigned)(nvx_rng_next(r) % 8);
+	uint32_t moved;
+
+	for (int i = 1; i < n; i++) {
+		if (di[i].draining) {
+			dr = i;
+		}
+	}
+	if (*out >= 0 && what == 7) {
+		if (n < (int)NVX_POOL_MAX_DISKS) {
+			CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &tp->dev[*out], *out == 1 ? NVX_TIER_SSD : NVX_TIER_HDD,
+								"again", NULL), 0);
+			*out = -1;
+			res->readds++;
+		}
+	} else if (dr < 0 && what < 2) {
+		int i = 1 + (int)(nvx_rng_next(r) % (uint64_t)(n - 1));
+
+		if (!di[i].removed) {
+			rc = nvx_pool_drain_disk(p, di[i].disk_id, 1);
+			CU_ASSERT_FATAL(rc == 0 || rc == -ENOSPC);
+			res->drains += rc == 0;
+		}
+	} else if (dr >= 0 && what < 6) {
+		rc = nvx_pool_drain_step(p, 1 + (uint32_t)(nvx_rng_next(r) % 4), &moved);
+		CU_ASSERT_FATAL(rc == 0 || rc == -ENOSPC);
+		res->moves += moved;
+	} else if (dr >= 0 && what == 6 && di[dr].data_extents == 0 && *out < 0) {
+		int x = 0;
+
+		for (int k = 1; k < tp->nd; k++) {
+			x = di[dr].dev == &tp->dev[k] ? k : x;
+		}
+		CU_ASSERT_FATAL(x > 0);
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_remove_disk(p, di[dr].disk_id), 0);
+		*out = x;
+		res->removes++;
+	} else if (dr >= 0 && what == 7) {
+		CU_ASSERT_EQUAL_FATAL(nvx_pool_undrain_disk(p, di[dr].disk_id), 0);
+		res->undrains++;
+	}
+}
 
 static void
 run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flags, int mode,
 		 struct crash_result *res)
 {
-	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR;
+	int snaps = mode & TORT_SNAPS, mirror = mode & TORT_MIRROR, drain = mode & TORT_DRAIN, out = -1;
 	struct tpool tp;
 	/*
 	 * A small carry limit: checkpoints both carry dirty grains and drop some. A small
@@ -1927,6 +2274,10 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 			struct tvol *t = &tv[nvx_rng_next(&r) % NTV];
 
 			res->ops++;
+			if (drain && !batch && nvx_rng_next(&r) % 6 == 0) {
+				tdrain_op(p, &tp, &r, res, &out);
+				continue;
+			}
 			if (batch && nvx_rng_next(&r) % 8 == 0) {
 				/* Batch boundary: OWN records of the batch's first writes go to the journal. */
 				CU_ASSERT_EQUAL_FATAL(nvx_pool_batch_end(p), 0);
@@ -2079,7 +2430,7 @@ run_crash_cycles(int ndisks, uint64_t cycles, uint64_t seed, unsigned crash_flag
 			tpool_damage(&tp, &r);
 			res->damaged++;
 		}
-		if (tpool_open(&tp, &r, &o, &p, &rs) != 0 || rs.disks != (uint32_t)ndisks) {
+		if (tpool_open(&tp, &r, &o, &p, &rs) != 0 || rs.disks != (uint32_t)ndisks - (out >= 0)) {
 			CU_FAIL_FATAL("pool failed to recover");
 		}
 		if (mirror) {
@@ -2167,6 +2518,12 @@ crash_torture(int ndisks, uint64_t seed, int mode)
 		       (unsigned long)res.journal_from_mirror);
 		CU_ASSERT(res.ckpt_from_mirror > 0 && res.journal_from_mirror > 0 && res.meta_fallbacks > 0);
 	}
+	if (mode & TORT_DRAIN) {
+		printf("\n    drain: %lu drains started, %lu extents moved, %lu cancelled, %lu disks removed, %lu re-added ",
+		       (unsigned long)res.drains, (unsigned long)res.moves, (unsigned long)res.undrains,
+		       (unsigned long)res.removes, (unsigned long)res.readds);
+		CU_ASSERT(res.drains > 0 && res.moves > 0 && res.undrains > 0 && res.removes > 0 && res.readds > 0);
+	}
 	CU_ASSERT_EQUAL(res.cycles, cycles);
 	CU_ASSERT_EQUAL(res.snap_mismatch, 0);
 	CU_ASSERT_EQUAL(res.read_mismatch, 0);
@@ -2197,6 +2554,12 @@ static void
 test_pool_crash_torture_mirror(void)
 {
 	crash_torture(3, 0x3e7a0c0b, TORT_SNAPS | TORT_MIRROR);
+}
+
+static void
+test_pool_crash_torture_drain(void)
+{
+	crash_torture(3, 0xd7a1e5, TORT_SNAPS | TORT_DRAIN);
 }
 
 static void
@@ -2235,11 +2598,14 @@ main(void)
 	CU_add_test(s, "pool: fresh grains zero-filled, reused space reads zero", test_pool_zero_fill);
 	CU_add_test(s, "pool: whole-extent DIRTY marks, budget, recovery rescan", test_pool_dirty_extent);
 	CU_add_test(s, "pool: metadata mirror survives a damaged copy", test_pool_mirror);
+	CU_add_test(s, "pool: drain, remove and re-add disks under snapshots and clones", test_pool_drain);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);
 	CU_add_test(s, "pool: crash torture, metadata mirror with one copy damaged per power cut",
 		    test_pool_crash_torture_mirror);
+	CU_add_test(s, "pool: crash torture, drain / cancel / remove / re-add disks, 3 disks",
+		    test_pool_crash_torture_drain);
 	CU_add_test(s, "pool: crash oracle detects torn writes", test_pool_crash_detects_tearing);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

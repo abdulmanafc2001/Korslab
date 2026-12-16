@@ -31,6 +31,7 @@
 #include <sched.h>
 
 #define CKPT_INTERVAL_MS 5000 /* spec 3.5: checkpoint every 5 s */
+#define DRAIN_BUSY_GAP_MS 10  /* under client I/O, move at most one extent (4 MB) per 10 ms */
 
 struct sv_vol {
 	struct spdk_bdev bdev;
@@ -58,6 +59,8 @@ static struct {
 	TAILQ_HEAD(, sv_vol) vols;
 	uint64_t writes_since_ckpt;    /* worker only */
 	uint32_t ckpt_interval_ms;
+	int drain_err;                 /* worker: the drain stopped (until the next drain request) */
+	uint64_t drain_last_ms;        /* worker */
 } g = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
 	.cv = PTHREAD_COND_INITIALIZER,
@@ -191,6 +194,40 @@ sv_leave_reactor_cores(void)
 	}
 }
 
+/*
+ * Background drain (nuvex/pool.h): one extent per call, between batches. Idle, back to
+ * back; under client I/O, at most one per DRAIN_BUSY_GAP_MS. An error (no room left, a
+ * bad block on the source) stops it until the next drain request. Worker only.
+ */
+static bool
+drain_tick(bool idle)
+{
+	uint32_t moved = 0;
+	int rc;
+
+	if (g.drain_err || nvx_pool_drain_pending(g.pool) == 0) {
+		return false;
+	}
+	if (!idle && now_ms() - g.drain_last_ms < DRAIN_BUSY_GAP_MS) {
+		return false;
+	}
+	rc = nvx_pool_drain_step(g.pool, 1, &moved);
+	g.drain_last_ms = now_ms();
+	if (rc) {
+		g.drain_err = rc;
+		SPDK_ERRLOG("nvx_vol: disk drain stopped: %s (%u extents left)\n", spdk_strerror(-rc),
+			    nvx_pool_drain_pending(g.pool));
+		return false;
+	}
+	if (moved) {
+		g.writes_since_ckpt++;
+		if (nvx_pool_drain_pending(g.pool) == 0) {
+			SPDK_NOTICELOG("nvx_vol: drain complete: the disk holds no data and can be removed\n");
+		}
+	}
+	return moved > 0;
+}
+
 static void *
 worker(void *arg)
 {
@@ -205,7 +242,17 @@ worker(void *arg)
 	for (;;) {
 		while (TAILQ_EMPTY(&g.q) && !g.stop) {
 			struct timespec ts;
+			bool moved;
 
+			pthread_mutex_unlock(&g.mu);
+			moved = drain_tick(true);
+			if (moved) {
+				periodic_checkpoint(&last_ckpt);
+			}
+			pthread_mutex_lock(&g.mu);
+			if (moved) {
+				continue;
+			}
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_sec += 1;
 			pthread_cond_timedwait(&g.cv, &g.mu, &ts);
@@ -229,6 +276,7 @@ worker(void *arg)
 				w->done(w);     /* sv_call: the caller polls; w is not touched after */
 			}
 		}
+		drain_tick(false);
 		/* Under constant load too: the timer bounds recovery work (journal, dirty grains). */
 		periodic_checkpoint(&last_ckpt);
 		pthread_mutex_lock(&g.mu);
@@ -587,7 +635,9 @@ sv_config_json(struct spdk_json_write_ctx *w)
 		if (g.ndevs > 1) {
 			spdk_json_write_named_array_begin(w, "data_paths");
 			for (uint32_t i = 1; i < g.ndevs; i++) {
-				spdk_json_write_string(w, g.paths[i]);
+				if (g.paths[i]) { /* NULL: a removed disk */
+					spdk_json_write_string(w, g.paths[i]);
+				}
 			}
 			spdk_json_write_array_end(w);
 		}
@@ -730,8 +780,11 @@ tier_str(uint8_t t)
 static const char *
 dev_path(const struct nvx_blkdev *dev)
 {
+	if (!dev) {
+		return ""; /* removed member */
+	}
 	for (uint32_t i = 0; i < g.ndevs; i++) {
-		if (&g.devs[i] == dev) {
+		if (&g.devs[i] == dev && g.paths[i]) {
 			return g.paths[i];
 		}
 	}
@@ -742,6 +795,8 @@ struct info_res {
 	struct nvx_pool_stats st;
 	int ndisks;
 	struct nvx_disk_info di[NVX_POOL_MAX_DISKS];
+	uint32_t drain_pending;
+	int drain_err;
 };
 
 static void
@@ -751,6 +806,8 @@ info_run(struct sv_work *w)
 
 	nvx_pool_get_stats(g.pool, &ir->st);
 	ir->ndisks = nvx_pool_list_disks(g.pool, ir->di, NVX_POOL_MAX_DISKS);
+	ir->drain_pending = nvx_pool_drain_pending(g.pool);
+	ir->drain_err = g.drain_err;
 }
 
 static void
@@ -790,6 +847,11 @@ info_done(struct sv_work *w)
 	spdk_json_write_named_uint64(j, "flushes", st->flushes);
 	spdk_json_write_named_uint64(j, "crc_errors", st->crc_errors);
 	spdk_json_write_named_uint64(j, "tier_fallbacks", st->tier_fallbacks);
+	spdk_json_write_named_uint64(j, "extents_moved", st->extents_moved);
+	spdk_json_write_named_uint32(j, "drain_pending", ir->drain_pending);
+	if (ir->drain_err) {
+		spdk_json_write_named_string(j, "drain_error", spdk_strerror(-ir->drain_err));
+	}
 	spdk_json_write_named_array_begin(j, "disks");
 	for (int i = 0; i < ir->ndisks && i < (int)NVX_POOL_MAX_DISKS; i++) {
 		const struct nvx_disk_info *d = &ir->di[i];
@@ -803,6 +865,8 @@ info_done(struct sv_work *w)
 		spdk_json_write_named_string(j, "label", d->label);
 		spdk_json_write_named_uint32(j, "extents_total", d->extents_total);
 		spdk_json_write_named_uint32(j, "extents_used", d->extents_used);
+		spdk_json_write_named_string(j, "state", d->removed ? "removed" : d->draining ? "draining" : "active");
+		spdk_json_write_named_uint32(j, "data_extents", d->data_extents);
 		spdk_json_write_named_uint64(j, "read_ios", d->read_ios);
 		spdk_json_write_named_uint64(j, "write_ios", d->write_ios);
 		spdk_json_write_named_uint64(j, "flushes", d->flushes);
@@ -933,7 +997,7 @@ bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, boo
 		return;
 	}
 	for (uint32_t i = 0; i < g.ndevs; i++) {
-		if (strcmp(g.paths[i], path) == 0) {
+		if (g.paths[i] && strcmp(g.paths[i], path) == 0) {
 			send_err(req, -EBUSY);
 			return;
 		}
@@ -959,6 +1023,165 @@ bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, boo
 	w->require_empty = require_empty;
 	snprintf(w->name, sizeof(w->name), "%s", label ? label : "");
 	submit(w, add_run, add_done, req);
+}
+
+/*
+ * pool_drain_disk / pool_remove_disk (nuvex/pool.h). The drain itself runs in the
+ * background on the worker (drain_tick); remove takes the device out of use and, with
+ * wipe, zeroes its first and last MiB (both superblock copies) so the disk reads as empty.
+ */
+static void
+drain_run(struct sv_work *w)
+{
+	int rc = nvx_pool_batch_end(g.pool);
+
+	if (!rc) {
+		rc = w->snap ? nvx_pool_undrain_disk(g.pool, w->disk_id)
+			     : nvx_pool_drain_disk(g.pool, w->disk_id, w->thick);
+	}
+	if (!rc) {
+		g.drain_err = 0; /* a new request restarts a stopped drain */
+	}
+	w->rc = rc;
+	w->size_bytes = nvx_pool_drain_pending(g.pool);
+	nvx_pool_batch_begin(g.pool);
+}
+
+static void
+drain_done(struct sv_work *w)
+{
+	if (w->rc) {
+		send_err(w->arg, w->rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+
+		SPDK_NOTICELOG("nvx_vol: disk %u %s\n", w->disk_id,
+			       w->snap ? "is no longer draining" : "is draining: moving its data to other disks");
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_named_bool(j, "draining", !w->snap);
+		spdk_json_write_named_uint64(j, "drain_pending", w->size_bytes);
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+	}
+	free(w);
+}
+
+void
+bdev_nvxvol_pool_drain_disk(uint16_t disk_id, bool any_tier, bool cancel, struct spdk_jsonrpc_request *req)
+{
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	w->disk_id = disk_id;
+	w->thick = any_tier;
+	w->snap = cancel;
+	submit(w, drain_run, drain_done, req);
+}
+
+static int
+wipe_ends(struct nvx_blkdev *dev)
+{
+	const uint64_t span = (1u << 20) / NVX_BLOCK_SIZE;
+	uint64_t n = spdk_min(span, dev->num_blocks);
+	int rc = nvx_blkdev_write_zeroes(dev, 0, (uint32_t)n);
+
+	if (!rc) {
+		rc = nvx_blkdev_write_zeroes(dev, dev->num_blocks - n, (uint32_t)n);
+	}
+	return rc ? rc : dev->flush(dev->ctx);
+}
+
+static void
+remove_run(struct sv_work *w)
+{
+	struct nvx_disk_info di[NVX_POOL_MAX_DISKS];
+	int n, rc = nvx_pool_batch_end(g.pool);
+	const struct nvx_blkdev *dev = NULL;
+
+	w->src_id = UINT64_MAX;
+	n = nvx_pool_list_disks(g.pool, di, NVX_POOL_MAX_DISKS);
+	for (int i = 0; i < n; i++) {
+		if (di[i].disk_id == w->disk_id) {
+			dev = di[i].dev;
+		}
+	}
+	for (uint32_t k = 0; k < g.ndevs; k++) {
+		if (&g.devs[k] == dev) {
+			w->src_id = k;
+		}
+	}
+	if (!rc) {
+		rc = nvx_pool_remove_disk(g.pool, w->disk_id);
+	}
+	/* The pool no longer uses the device: wipe it here, before the app thread closes it. */
+	if (!rc && w->snap && w->src_id != UINT64_MAX) {
+		int wrc = wipe_ends(&g.devs[w->src_id]);
+
+		if (wrc) {
+			SPDK_ERRLOG("nvx_vol: removed disk %u, but wiping it failed: %s\n", w->disk_id, spdk_strerror(-wrc));
+			w->snap = false;
+		}
+	}
+	w->rc = rc;
+	nvx_pool_batch_begin(g.pool);
+}
+
+static void
+remove_done(struct sv_work *w)
+{
+	if (w->rc) {
+		send_err(w->arg, w->rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+		const char *path = w->src_id != UINT64_MAX ? g.paths[w->src_id] : NULL;
+
+		SPDK_NOTICELOG("nvx_vol: removed disk %u (%s)%s\n", w->disk_id, path ? path : "?",
+			       w->snap ? ", wiped" : "");
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_named_string(j, "path", path ? path : "");
+		spdk_json_write_named_bool(j, "wiped", w->snap);
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+		if (w->src_id != UINT64_MAX) {
+			nvx_blkdev_close_file(&g.devs[w->src_id]);
+			free(g.paths[w->src_id]);
+			g.paths[w->src_id] = NULL; /* a hole: other members keep their devices */
+		}
+	}
+	free(w);
+}
+
+void
+bdev_nvxvol_pool_remove_disk(uint16_t disk_id, bool wipe, struct spdk_jsonrpc_request *req)
+{
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	if (g.adding) {
+		send_err(req, -EBUSY);
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	w->disk_id = disk_id;
+	w->snap = wipe;
+	submit(w, remove_run, remove_done, req);
 }
 
 /* vol_create */

@@ -5,8 +5,14 @@
  * slots, in the order the disks joined the pool (the Tier 0 disk first). An extent's id
  * is its slot number + 1 (0 means "none"), and a slot's HOME location is fixed: the
  * owning disk's data_start + (slot - disk base) * 1024 blocks. Adding a disk appends
- * slots, so existing ids never change. Tiering (Phase 4) will change phys_ref/disk_id,
- * never id.
+ * slots, so existing ids never change.
+ *
+ * Moving an extent (draining a disk, later tiering) changes phys_ref/disk_id, never id:
+ * volume maps and parent pointers are untouched. Its data then lives in a slot of
+ * another disk, which is marked HOSTED (extent_id = the guest's id, not valid as an id
+ * of its own). An extent away from home keeps its own slot as its id; the slot holds
+ * no data. A HOSTED slot that is released is reusable only after the next checkpoint,
+ * like a freed one.
  *
  * Freed extents are not reusable until the next checkpoint (deferred free). Otherwise a
  * crash could resurrect the freeing volume (its free record lost) while its blocks were
@@ -36,6 +42,7 @@ enum nvx_ett_flags {
 	NVX_ETT_PINNED     = 1u << 2,
 	NVX_ETT_LOG_BACKED = 1u << 3,
 	NVX_ETT_FROZEN     = 1u << 4,
+	NVX_ETT_HOSTED     = 1u << 5,  /* slot holds the data of extent `extent_id` (moved here) */
 };
 
 typedef struct __attribute__((packed)) {
@@ -62,8 +69,18 @@ struct nvx_ett_disk {
 	uint8_t media_tier;
 	uint32_t *free;            /* stack of free slots, lowest on top */
 	uint32_t nfree;
-	uint32_t nvalid;
+	uint32_t nvalid;           /* valid ids in this range (at home or away) */
+	uint32_t naway;            /* of those, with their data on another disk */
+	uint32_t nhosted;          /* slots holding another disk's extent */
+	uint8_t noalloc;           /* draining or removed: never allocate here */
 };
+
+/* Extents whose data is on this disk. */
+static inline uint32_t
+nvx_ett_disk_data(const struct nvx_ett_disk *d)
+{
+	return d->nvalid - d->naway + d->nhosted;
+}
 
 struct nvx_ett {
 	uint32_t n;                /* slots, all disks */
@@ -72,6 +89,7 @@ struct nvx_ett {
 	struct nvx_ett_disk d[NVX_POOL_MAX_DISKS];
 	uint32_t *deferred;        /* freed this epoch, reusable after checkpoint */
 	uint32_t ndeferred;
+	uint32_t taken;            /* slot + 1 taken by nvx_ett_take_slot, not yet published */
 	uint32_t nvalid;
 };
 
@@ -86,6 +104,12 @@ void nvx_ett_remove_last_disk(struct nvx_ett *t);
 
 /* Index of the disk that owns a slot (slot < n). */
 uint32_t nvx_ett_slot_disk(const struct nvx_ett *t, uint32_t slot);
+/* Index of the disk with this disk_id, or -1. */
+int nvx_ett_disk_index(const struct nvx_ett *t, uint16_t disk_id);
+/* Index of the disk holding a valid entry's data (its home disk unless moved). */
+uint32_t nvx_ett_data_disk(const struct nvx_ett *t, const nvx_ett_entry_t *e);
+/* 1 if a valid entry's data is in its own slot. */
+int nvx_ett_at_home(const struct nvx_ett *t, const nvx_ett_entry_t *e);
 
 static inline uint64_t
 nvx_ett_home_lba(const struct nvx_ett *t, uint64_t extent_id)
@@ -113,6 +137,21 @@ int nvx_ett_set_alloc_child(struct nvx_ett *t, uint64_t extent_id, uint64_t pare
 int nvx_ett_free(struct nvx_ett *t, uint64_t extent_id);
 void nvx_ett_release_deferred(struct nvx_ett *t);
 
+/*
+ * Moving. nvx_ett_take_slot pops a free slot of disk `disk` for a copy (-ENOSPC; it
+ * ignores noalloc, the caller chooses); nvx_ett_put_slot returns it if the move is
+ * abandoned. nvx_ett_set_location publishes a move: extent id's data is now at slot
+ * `slot` (HOSTED for it), or back in its own slot when slot == id - 1. The slot it
+ * leaves, if HOSTED, is released (reusable after nvx_ett_release_deferred). Also used by
+ * journal replay (free lists are rebuilt afterwards): idempotent, -EINVAL if id is not
+ * valid or slot holds anything else.
+ */
+int nvx_ett_take_slot(struct nvx_ett *t, uint32_t disk, uint32_t *slot);
+void nvx_ett_put_slot(struct nvx_ett *t, uint32_t slot);
+int nvx_ett_set_location(struct nvx_ett *t, uint64_t id, uint32_t slot);
+/* Slot index of the data location (disk index, first block), or -1 if not a slot start. */
+int64_t nvx_ett_slot_at(const struct nvx_ett *t, uint32_t disk, uint64_t lba);
+
 /* Recompute free lists and counters from the entries (after load and replay). */
 void nvx_ett_rebuild_free(struct nvx_ett *t);
 
@@ -122,8 +161,10 @@ void nvx_ett_rebuild_free(struct nvx_ett *t);
  * are checked against the volume maps by the pool).
  */
 int nvx_ett_entry_consistent(const struct nvx_ett *t, uint32_t slot);
+/* 1 if HOSTED slot `slot` names a valid extent whose data is in it. */
+int nvx_ett_hosted_consistent(const struct nvx_ett *t, uint32_t slot);
 
-/* Slabs that hold at least one valid extent (all disks, or one disk). */
+/* Slabs that hold data of at least one extent (all disks, or one disk). */
 uint32_t nvx_ett_slabs_used(const struct nvx_ett *t);
 uint32_t nvx_ett_disk_slabs_used(const struct nvx_ett *t, uint32_t disk);
 

@@ -79,21 +79,78 @@ func human(b uint64) string {
 	}
 }
 
+// parseAnywhere parses flags that may come before, between or after the positional
+// arguments (flag stops at the first non-flag) and returns the positional ones.
+func parseAnywhere(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+// diskRemove asks a node's agent to drain one of its pool's disks and remove it, and
+// follows the drain.
+func diskRemove(c *cluster.Client, args []string) error {
+	fs := flag.NewFlagSet("disk remove", flag.ContinueOnError)
+	wait := fs.Duration("wait", 30*time.Minute, "wait this long for the drain and removal (0: do not wait)")
+	anyTier := fs.Bool("any-tier", false, "let the data move to disks of another tier when its own has no room")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("disk remove needs NODE and DISK-ID (see nuvctl disk list --json)")
+	}
+	node, id := pos[0], pos[1]
+	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err = c.RequestDiskRemove(rctx, node, id, *anyTier)
+	cancel()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("disk %s on %s: removal requested\n", id, node)
+	if *wait == 0 {
+		return nil
+	}
+	last := ""
+	deadline := time.Now().Add(*wait)
+	for time.Now().Before(deadline) {
+		time.Sleep(time.Second)
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		reqs, err := c.ListDiskClaims(wctx, node)
+		cancel()
+		if err != nil {
+			continue
+		}
+		r, pending := reqs[id]
+		switch {
+		case !pending:
+			fmt.Printf("disk %s on %s: removed and wiped; its data is on the pool's other disks\n", id, node)
+			return nil
+		case r.Error != "":
+			return fmt.Errorf("disk %s on %s was not removed: %s", id, node, r.Error)
+		case r.Progress != "" && r.Progress != last:
+			last = r.Progress
+			fmt.Printf("disk %s on %s: %s\n", id, node, r.Progress)
+		}
+	}
+	return fmt.Errorf("disk %s on %s: not removed within %s (still draining? nuvctl disk list)", id, node, *wait)
+}
+
 // diskAdd asks a node's agent to add one eligible disk to its pool and waits for it.
 func diskAdd(ctx context.Context, c *cluster.Client, args []string) error {
 	fs := flag.NewFlagSet("disk add", flag.ContinueOnError)
 	wait := fs.Duration("wait", 2*time.Minute, "wait this long for the agent (0: do not wait)")
-	// Flags may come before or after the two names (flag stops at the first non-flag).
-	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		pos = append(pos, fs.Arg(0))
-		args = fs.Args()[1:]
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
 	}
 	if len(pos) != 2 {
 		return fmt.Errorf("disk add needs NODE and DISK-ID (see nuvctl disk list --json)")

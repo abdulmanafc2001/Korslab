@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -58,6 +59,10 @@ func dataplaneCommand(sock string, timeout time.Duration, asJSON bool, args []st
 		return poolAddDisk(c, asJSON, args[2:])
 	case "pool info":
 		return poolInfo(c, asJSON, args[2:])
+	case "pool drain-disk":
+		return poolDrainDisk(c, asJSON, args[2:])
+	case "pool remove-disk":
+		return poolRemoveDisk(c, asJSON, args[2:])
 	default:
 		return fmt.Errorf("unknown data-plane command %q %q", args[0], args[1])
 	}
@@ -475,12 +480,19 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fmt.Printf("dirty marks: %d; grain first writes: %d; crc errors: %d; tier fallbacks: %d\n",
 		p.DirtyMarks, p.GrainFirstWrites, p.CRCErrors, p.TierFallbacks)
 	fmt.Printf("reads: %d; writes: %d; flushes: %d\n", p.Reads, p.Writes, p.Flushes)
+	if p.DrainPending > 0 || p.ExtentsMoved > 0 || p.DrainError != "" {
+		fmt.Printf("drain: %d extents moved, %d to go", p.ExtentsMoved, p.DrainPending)
+		if p.DrainError != "" {
+			fmt.Printf(" (stopped: %s)", p.DrainError)
+		}
+		fmt.Println()
+	}
 	if len(p.Disks) == 0 {
 		return nil
 	}
 	fmt.Println()
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tPATH\tTIER\tTIER0\tLABEL\tEXTENTS\tREAD_IO\tWRITE_IO\tFLUSHES")
+	fmt.Fprintln(w, "ID\tPATH\tTIER\tTIER0\tSTATE\tLABEL\tEXTENTS\tDATA\tREAD_IO\tWRITE_IO\tFLUSHES")
 	for _, d := range p.Disks {
 		tier0 := "no"
 		if d.MetaMirror {
@@ -488,10 +500,98 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 		} else if d.Tier0 {
 			tier0 = "yes"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d/%d\t%d\t%d\t%d\n", d.DiskID, d.Path, d.Tier, tier0,
-			dash(d.Label), d.ExtentsUsed, d.ExtentsTotal, d.ReadIOs, d.WriteIOs, d.Flushes)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%d/%d\t%d\t%d\t%d\t%d\n", d.DiskID, dash(d.Path), d.Tier, tier0,
+			dash(d.State), dash(d.Label), d.ExtentsUsed, d.ExtentsTotal, d.DataExtents, d.ReadIOs, d.WriteIOs, d.Flushes)
 	}
 	return w.Flush()
+}
+
+func diskIDArg(name string, pos []string) (uint32, error) {
+	if len(pos) != 1 {
+		return 0, fmt.Errorf("usage: nuvctl pool %s ID (the disk_id from nuvctl pool info)", name)
+	}
+	id, err := strconv.ParseUint(pos[0], 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("bad disk id %q", pos[0])
+	}
+	return uint32(id), nil
+}
+
+func poolDrainDisk(c *dataplane.Client, asJSON bool, args []string) error {
+	fs := newFlagSet("pool drain-disk")
+	anyTier := fs.Bool("any-tier", false, "let the data move to disks of another tier when its own has no room")
+	cancel := fs.Bool("cancel", false, "stop draining (moved extents stay where they are)")
+	wait := fs.Duration("wait", 0, "wait this long for the drain to finish (0: do not wait)")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := diskIDArg("drain-disk", pos)
+	if err != nil {
+		return err
+	}
+	var res dataplane.DrainResult
+	if err := c.Call("nvx_pool_drain_disk", map[string]any{"disk_id": id, "any_tier": *anyTier, "cancel": *cancel}, &res); err != nil {
+		return err
+	}
+	if asJSON && *wait == 0 {
+		return printJSON(res)
+	}
+	if *cancel {
+		fmt.Printf("disk %d: no longer draining\n", id)
+		return nil
+	}
+	fmt.Printf("disk %d: draining, %d extents to move\n", id, res.DrainPending)
+	deadline := time.Now().Add(*wait)
+	for *wait > 0 {
+		var p dataplane.Pool
+		if err := c.Call("nvx_pool_info", nil, &p); err != nil {
+			return err
+		}
+		for _, d := range p.Disks {
+			if d.DiskID != id {
+				continue
+			}
+			switch {
+			case d.DataExtents == 0:
+				fmt.Printf("disk %d: drained (nuvctl pool remove-disk %d)\n", id, id)
+				return nil
+			case p.DrainError != "":
+				return fmt.Errorf("disk %d: drain stopped with %d extents left: %s", id, d.DataExtents, p.DrainError)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("disk %d: still draining after %s (%d extents to go)", id, *wait, p.DrainPending)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return nil
+}
+
+func poolRemoveDisk(c *dataplane.Client, asJSON bool, args []string) error {
+	fs := newFlagSet("pool remove-disk")
+	noWipe := fs.Bool("no-wipe", false, "keep its superblocks (the disk still looks like a Nuvex disk)")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := diskIDArg("remove-disk", pos)
+	if err != nil {
+		return err
+	}
+	var res dataplane.RemoveResult
+	if err := c.Call("nvx_pool_remove_disk", map[string]any{"disk_id": id, "wipe": !*noWipe}, &res); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(res)
+	}
+	wiped := ""
+	if res.Wiped {
+		wiped = ", wiped"
+	}
+	fmt.Printf("removed disk %d (%s%s)\n", res.DiskID, dash(res.Path), wiped)
+	return nil
 }
 
 func volumeKind(v dataplane.Volume) string {

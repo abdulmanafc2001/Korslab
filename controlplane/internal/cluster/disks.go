@@ -109,6 +109,36 @@ func (c *Client) RequestDiskClaim(ctx context.Context, node, id string) error {
 	return err
 }
 
+// RequestDiskRemove asks node's agent to drain disk id (move its data to the pool's
+// other disks, of the same tier unless anyTier) and then remove and wipe it. The disk
+// must be a member of the node's pool in the inventory.
+func (c *Client) RequestDiskRemove(ctx context.Context, node, id string, anyTier bool) error {
+	resp, err := c.etcd.Get(ctx, schema.DiskKey(node, id))
+	if err != nil {
+		return err
+	}
+	if len(resp.Kvs) == 0 {
+		return fmt.Errorf("node %s has no disk %s in its inventory: %w", node, id, ErrNotFound)
+	}
+	var d schema.Disk
+	if err := json.Unmarshal(resp.Kvs[0].Value, &d); err != nil {
+		return err
+	}
+	if d.State != schema.DiskMember || !strings.HasPrefix(d.Reason, "this node's pool") {
+		return fmt.Errorf("disk %s on %s is %s (%s): only a disk of the node's pool can be removed",
+			id, node, d.State, d.Reason)
+	}
+	_, err = c.etcd.Put(ctx, schema.DiskClaimKey(node, id), mustJSON(schema.DiskClaim{
+		Requested: time.Now().UTC(), Action: schema.DiskRemove, AnyTier: anyTier}))
+	return err
+}
+
+// UpdateDiskClaim rewrites a pending request (the agent's progress note).
+func (c *Client) UpdateDiskClaim(ctx context.Context, node, id string, req schema.DiskClaim) error {
+	_, err := c.etcd.Put(ctx, schema.DiskClaimKey(node, id), mustJSON(req))
+	return err
+}
+
 // ListDiskClaims returns node's pending claim requests by disk id.
 func (c *Client) ListDiskClaims(ctx context.Context, node string) (map[string]schema.DiskClaim, error) {
 	resp, err := c.etcd.Get(ctx, schema.DiskClaimsPrefix(node), clientv3.WithPrefix())

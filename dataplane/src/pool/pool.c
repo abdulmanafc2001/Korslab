@@ -4,6 +4,7 @@
 #include "nuvex/journal.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -16,7 +17,17 @@ enum {
 	J_COW     = 4,   /* a=vol_id u32=logical extent b=child c=parent: allocate child of parent, remap */
 	J_UNPARENT = 5,  /* a=extent_id b=parent: every grain is owned, drop the parent reference */
 	J_DIRTY_EXT = 6, /* a=extent_id b=grain mask: those grains may be overwritten in place this epoch */
+	J_MOVE    = 7,   /* a=extent_id u16=disk_id b=first block: its data now lives there (copied, flushed) */
 };
+
+/* Member state in disk_rec_t.flags, next to the superblock flags (enum nvx_sb_flags). */
+enum {
+	DREC_DRAIN_ANY = 0x20,  /* draining may move extents to another tier */
+	DREC_DRAINING  = 0x40,  /* no new extents; the drain moves its data to other disks */
+	DREC_REMOVED   = 0x80,  /* drained and removed: no device, ids kept (data elsewhere) */
+	DREC_STATE     = 0xe0,
+};
+#define MOVE_CKPT 256u   /* checkpoint after this many moves: bounds the recovery rescan (1 GiB) */
 
 /* Pool member, in slot order (the Tier 0 disk is member 0). */
 typedef struct __attribute__((packed)) {
@@ -111,6 +122,7 @@ struct pdisk {
 	uint8_t *bir_dirty;       /* bit per BIR page */
 	int unflushed;            /* data written since this disk's last flush */
 	uint64_t read_ios, write_ios, flushes;
+	uint8_t state;            /* 0, DREC_DRAINING or DREC_REMOVED (| DREC_DRAIN_ANY) */
 };
 
 struct nvx_pool {
@@ -152,6 +164,8 @@ struct nvx_pool {
 	uint32_t meta[2];
 	uint32_t nmeta;
 	struct nvx_blkdev jdev;
+	uint32_t drain_cursor;    /* next ETT slot the drain looks at */
+	uint32_t moves_since_ckpt;
 };
 
 #define T0(p) (&(p)->d[0])
@@ -263,11 +277,42 @@ read_hdr(struct nvx_blkdev *dev, const nvx_superblock_t *sb, const struct nvx_la
 }
 
 /* ---------------------------------------------------------------- disks */
+/* Member holding a valid extent's data: its home disk, or where it was moved. */
 static struct pdisk *
-slot_disk(struct nvx_pool *p, uint64_t extent_id)
+ext_disk(struct nvx_pool *p, const nvx_ett_entry_t *e)
 {
-	return &p->d[nvx_ett_slot_disk(&p->ett, (uint32_t)(extent_id - 1))];
+	return &p->d[nvx_ett_data_disk(&p->ett, e)];
 }
+
+/* Device of a removed member: it holds no data, so nothing reads or writes it. */
+static int
+removed_rw(void *ctx, uint64_t lba, uint32_t n, void *buf)
+{
+	(void)ctx;
+	(void)lba;
+	(void)n;
+	(void)buf;
+	return -ENODEV;
+}
+
+static int
+removed_wr(void *ctx, uint64_t lba, uint32_t n, const void *buf)
+{
+	(void)ctx;
+	(void)lba;
+	(void)n;
+	(void)buf;
+	return -ENODEV;
+}
+
+static int
+removed_flush(void *ctx)
+{
+	(void)ctx;
+	return 0;
+}
+
+static struct nvx_blkdev removed_dev = { .read = removed_rw, .write = removed_wr, .flush = removed_flush };
 
 static int
 disk_flush(struct pdisk *d)
@@ -406,7 +451,7 @@ data_zero(struct pdisk *d, uint64_t lba, uint32_t n)
  * On failure nothing changes.
  */
 static int
-attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *sb)
+attach_member(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *sb, uint8_t state)
 {
 	struct pdisk *d = &p->d[p->ndisks];
 	uint64_t *dirty;
@@ -418,13 +463,16 @@ attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *
 	memset(d, 0, sizeof(*d));
 	d->dev = dev;
 	d->sb = *sb;
-	nvx_sb_to_layout(sb, &d->l);
-	d->bir = aligned_alloc(NVX_BLOCK_SIZE, d->l.bir_blocks * NVX_BLOCK_SIZE);
-	d->bir_dirty = calloc(div_up(d->l.bir_blocks, 8), 1);
-	if (!d->bir || !d->bir_dirty) {
-		goto nomem;
+	d->state = state;
+	if (!(state & DREC_REMOVED)) {
+		nvx_sb_to_layout(sb, &d->l);
+		d->bir = aligned_alloc(NVX_BLOCK_SIZE, d->l.bir_blocks * NVX_BLOCK_SIZE);
+		d->bir_dirty = calloc(div_up(d->l.bir_blocks, 8), 1);
+		if (!d->bir || !d->bir_dirty) {
+			goto nomem;
+		}
+		memset(d->bir, 0, d->l.bir_blocks * NVX_BLOCK_SIZE);
 	}
-	memset(d->bir, 0, d->l.bir_blocks * NVX_BLOCK_SIZE);
 	idx = nvx_ett_add_disk(&p->ett, sb->nslabs * NVX_EXTENTS_PER_SLAB, sb->data_start, sb->disk_id, sb->media_tier);
 	if (idx < 0) {
 		free(d->bir);
@@ -445,12 +493,38 @@ attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *
 	p->touched = dirty;
 	memset(&p->dirty[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
 	memset(&p->touched[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
+	p->ett.d[idx].noalloc = (state & (DREC_DRAINING | DREC_REMOVED)) != 0;
 	p->ndisks++;
 	return 0;
 nomem:
 	free(d->bir);
 	free(d->bir_dirty);
 	return -ENOMEM;
+}
+
+static int
+attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *sb)
+{
+	return attach_member(p, dev, sb, 0);
+}
+
+/* A removed member, from its record in the checkpoint header: no device, no BIR. */
+static int
+attach_removed(struct nvx_pool *p, const disk_rec_t *r)
+{
+	nvx_superblock_t sb;
+
+	memset(&sb, 0, sizeof(sb));
+	memcpy(sb.pool_uuid, T0(p)->sb.pool_uuid, 16);
+	memcpy(sb.disk_uuid, r->disk_uuid, 16);
+	sb.disk_id = r->disk_id;
+	sb.media_tier = r->media_tier;
+	sb.flags = r->flags & (uint8_t)~DREC_STATE;
+	sb.disk_blocks = r->disk_blocks;
+	sb.data_start = r->data_start;
+	sb.nslabs = r->nslabs;
+	snprintf(sb.label, sizeof(sb.label), "(removed)");
+	return attach_member(p, &removed_dev, &sb, r->flags & DREC_STATE);
 }
 
 static void
@@ -610,10 +684,19 @@ check_refs(struct nvx_pool *p)
 	for (uint32_t i = 0; i < p->ett.n && !rc; i++) {
 		const nvx_ett_entry_t *e = &p->ett.e[i];
 
+		if (e->flags & NVX_ETT_HOSTED) {
+			/* Data moved here from another disk; never on a removed member. */
+			if (!nvx_ett_hosted_consistent(&p->ett, i) ||
+			    (p->d[nvx_ett_slot_disk(&p->ett, i)].state & DREC_REMOVED)) {
+				rc = -EUCLEAN;
+			}
+			continue;
+		}
 		if (!(e->flags & NVX_ETT_VALID)) {
 			continue;
 		}
-		if (!nvx_ett_entry_consistent(&p->ett, i) || chain_depth(p, e) < 0) {
+		if (!nvx_ett_entry_consistent(&p->ett, i) || chain_depth(p, e) < 0 ||
+		    (ext_disk(p, e)->state & DREC_REMOVED)) {
 			rc = -EUCLEAN;
 		} else if (e->parent_extent_id) {
 			c.cnt[e->parent_extent_id - 1]++;
@@ -856,7 +939,7 @@ write_checkpoint(struct nvx_pool *p, uint64_t gen, uint32_t slot, uint64_t jstar
 		r->base_slot = p->ett.d[i].base;
 		r->disk_id = d->sb.disk_id;
 		r->media_tier = d->sb.media_tier;
-		r->flags = d->sb.flags;
+		r->flags = (uint8_t)((d->sb.flags & ~DREC_STATE) | d->state);
 	}
 	h->crc32c = hdr_crc(h);
 	/*
@@ -920,9 +1003,12 @@ nvx_pool_checkpoint(struct nvx_pool *p)
 	memset(p->touched, 0, (size_t)p->ett.n * sizeof(uint64_t));
 	p->dirty_ext_used = 0;
 	for (uint32_t i = 0; i < p->ndisks; i++) {
-		memset(p->d[i].bir_dirty, 0, div_up(p->d[i].l.bir_blocks, 8));
+		if (p->d[i].bir_dirty) {
+			memset(p->d[i].bir_dirty, 0, div_up(p->d[i].l.bir_blocks, 8));
+		}
 	}
 	nvx_ett_release_deferred(&p->ett);
+	p->moves_since_ckpt = 0;
 	p->st.checkpoints++;
 	return 0;
 }
@@ -1208,6 +1294,22 @@ replay_rec(void *ctx, const nvx_jrec_t *r)
 		}
 		p->dirty[r->a - 1] |= r->b;
 		return 0;
+	case J_MOVE: {
+		/*
+		 * The copy was flushed before this record; the destination's BIR pages were not
+		 * (they wait for a checkpoint): rescan the moved grains to rebuild them.
+		 */
+		int di = nvx_ett_disk_index(&p->ett, r->u16);
+		int64_t slot = di < 0 ? -1 : nvx_ett_slot_at(&p->ett, (uint32_t)di, r->b);
+
+		e = nvx_ett_get(&p->ett, r->a);
+		if (!e || slot < 0 || (p->d[di].state & DREC_REMOVED) ||
+		    nvx_ett_set_location(&p->ett, r->a, (uint32_t)slot)) {
+			return -EUCLEAN;
+		}
+		p->dirty[r->a - 1] |= e->owned_grains;
+		return 0;
+	}
 	default:
 		return -EUCLEAN;
 	}
@@ -1226,7 +1328,7 @@ rescan_dirty(struct nvx_pool *p, uint64_t *grains)
 		if (!(e->flags & NVX_ETT_VALID) || !m) {
 			continue;
 		}
-		d = slot_disk(p, e->extent_id);
+		d = ext_disk(p, e);
 		for (uint32_t g = 0; m; g++, m >>= 1) {
 			uint64_t lba = e->phys_ref + (uint64_t)g * NVX_GRAIN_BLOCKS;
 			int rc;
@@ -1285,10 +1387,26 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 		return rc;
 	}
 	c[t0].member = 1;
+	p->d[0].state = h->disks[0].flags & DREC_STATE;
+	if (p->d[0].state) {
+		rc = -EUCLEAN; /* the Tier 0 disk is never drained or removed */
+		goto fail;
+	}
 	for (uint32_t k = 1; k < h->ndisks; k++) {
 		const disk_rec_t *r = &h->disks[k];
 		uint32_t i;
 
+		if (r->flags & DREC_REMOVED) {
+			if (r->flags & NVX_SB_TIER0) {
+				rc = -EUCLEAN;
+				goto fail;
+			}
+			rc = attach_removed(p, r);
+			if (rc) {
+				goto fail;
+			}
+			continue;
+		}
 		for (i = 0; i < nc; i++) {
 			if (!c[i].member && memcmp(c[i].sb.disk_uuid, r->disk_uuid, 16) == 0) {
 				break;
@@ -1305,7 +1423,7 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 			rc = -EUCLEAN;
 			goto fail;
 		}
-		rc = attach_disk(p, c[i].dev, &c[i].sb);
+		rc = attach_member(p, c[i].dev, &c[i].sb, r->flags & DREC_STATE);
 		if (rc) {
 			goto fail;
 		}
@@ -1492,13 +1610,19 @@ nvx_pool_open(struct nvx_blkdev *const *devs, uint32_t ndevs, const struct nvx_p
 		p->dirty_ext_max = opts->dirty_extent_max == NVX_DIRTY_EXTENT_NONE ? 0 : opts->dirty_extent_max;
 	}
 	rs->checkpoint_generation = p->generation;
-	rs->disks = p->ndisks;
-	rs->disks_ignored = ndevs - p->ndisks;
+	rs->disks = 0;
+	for (uint32_t i = 0; i < p->ndisks; i++) {
+		rs->disks += !(p->d[i].state & DREC_REMOVED);
+	}
+	rs->disks_ignored = ndevs - rs->disks;
 
 	/* 3. BIR of every member as of that checkpoint. */
 	for (uint32_t i = 0; i < p->ndisks; i++) {
 		struct pdisk *d = &p->d[i];
 
+		if (d->state & DREC_REMOVED) {
+			continue;
+		}
 		rc = d->dev->read(d->dev->ctx, d->l.bir_start, (uint32_t)d->l.bir_blocks, d->bir);
 		if (rc) {
 			goto out;
@@ -1596,7 +1720,10 @@ nvx_pool_get_stats(const struct nvx_pool *p, struct nvx_pool_stats *st)
 	st->journal_block_writes = p->j.st.block_writes;
 	st->journal_used_blocks = nvx_journal_used(&p->j);
 	st->journal_ring_blocks = p->j.ring_blocks;
-	st->disks = p->ndisks;
+	st->disks = 0;
+	for (uint32_t i = 0; i < p->ndisks; i++) {
+		st->disks += !(p->d[i].state & DREC_REMOVED);
+	}
 }
 
 /* ---------------------------------------------------------------- disks: add, list */
@@ -1625,7 +1752,7 @@ add_member(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_tier, const
 	/* Refuse a member: formatting it would destroy pool data. */
 	if (nvx_mount(dev, &sb, NULL) == 0 && memcmp(sb.pool_uuid, T0(p)->sb.pool_uuid, 16) == 0) {
 		for (uint32_t i = 0; i < p->ndisks; i++) {
-			if (memcmp(p->d[i].sb.disk_uuid, sb.disk_uuid, 16) == 0) {
+			if (!(p->d[i].state & DREC_REMOVED) && memcmp(p->d[i].sb.disk_uuid, sb.disk_uuid, 16) == 0) {
 				return -EBUSY;
 			}
 		}
@@ -1727,7 +1854,10 @@ nvx_pool_list_disks(const struct nvx_pool *p, struct nvx_disk_info *out, int max
 		o->read_ios = d->read_ios;
 		o->write_ios = d->write_ios;
 		o->flushes = d->flushes;
-		o->dev = d->dev;
+		o->dev = (d->state & DREC_REMOVED) ? NULL : d->dev;
+		o->draining = (d->state & DREC_DRAINING) != 0;
+		o->removed = (d->state & DREC_REMOVED) != 0;
+		o->data_extents = nvx_ett_disk_data(ed);
 	}
 	return (int)p->ndisks;
 }
@@ -1742,7 +1872,7 @@ choose_disk(struct nvx_pool *p, uint8_t tier)
 		for (uint32_t i = 0; i < p->ett.ndisks; i++) {
 			const struct nvx_ett_disk *d = &p->ett.d[i];
 
-			if (d->nfree == 0 || (pass == 0 && tier != NVX_TIER_ANY && d->media_tier != tier)) {
+			if (d->nfree == 0 || d->noalloc || (pass == 0 && tier != NVX_TIER_ANY && d->media_tier != tier)) {
 				continue;
 			}
 			if (best < 0 || (uint64_t)d->nfree * p->ett.d[best].n > (uint64_t)p->ett.d[best].nfree * d->n) {
@@ -2306,7 +2436,7 @@ nvx_pool_read_done(struct nvx_pool *p, int rc)
 static int
 read_checked(struct nvx_pool *p, const nvx_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
 {
-	struct pdisk *d = slot_disk(p, e->extent_id);
+	struct pdisk *d = ext_disk(p, e);
 	struct nvx_read_seg s = { d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf };
 
 	d->read_ios++;
@@ -2337,7 +2467,7 @@ read_plan(struct nvx_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf
 		if (!e) {
 			memset(out, 0, (size_t)cnt * NVX_BLOCK_SIZE);
 		} else {
-			struct pdisk *d = slot_disk(p, e->extent_id);
+			struct pdisk *d = ext_disk(p, e);
 			uint64_t phys = e->phys_ref + off;
 			struct nvx_read_seg *last = *nsegs ? &segs[*nsegs - 1] : NULL;
 
@@ -2410,7 +2540,7 @@ static int pend_owned(struct nvx_pool *p, uint64_t extent_id, uint16_t g);
 static int
 own_grain_from_chain(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g, int *copied)
 {
-	struct pdisk *d = slot_disk(p, e->extent_id);
+	struct pdisk *d = ext_disk(p, e);
 	uint64_t glba = e->phys_ref + (uint64_t)g * NVX_GRAIN_BLOCKS;
 	nvx_ett_entry_t *src;
 	int rc = grain_src(p, e, g, &src);
@@ -2801,7 +2931,7 @@ nvx_vol_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			return rc;
 		}
 		extent_id = e->extent_id;
-		d = slot_disk(p, extent_id);
+		d = ext_disk(p, e);
 		if (!(e->owned_grains & bit)) {
 			/*
 			 * First write: the whole grain, filled around the data with what it reads as
@@ -2909,6 +3039,287 @@ nvx_vol_flush(struct nvx_pool *p)
 	return rc ? rc : sync_journal(p);
 }
 
+/* ---------------------------------------------------------------- drain and remove */
+static int
+member_index(struct nvx_pool *p, uint16_t disk_id)
+{
+	int i = nvx_ett_disk_index(&p->ett, disk_id);
+
+	return i < 0 || (p->d[i].state & DREC_REMOVED) ? -ENOENT : i;
+}
+
+/* Write the member table (and everything else) with member i in state st; undone on failure. */
+static int
+set_state(struct nvx_pool *p, uint32_t i, uint8_t st)
+{
+	uint8_t old = p->d[i].state, oldna = p->ett.d[i].noalloc;
+	int rc;
+
+	p->d[i].state = st;
+	p->ett.d[i].noalloc = (st & (DREC_DRAINING | DREC_REMOVED)) != 0;
+	rc = nvx_pool_checkpoint(p);
+	if (rc) {
+		p->d[i].state = old;
+		p->ett.d[i].noalloc = oldna;
+	}
+	return rc;
+}
+
+/* Disk to move extent e (data on draining member src) to, or -ENOSPC. */
+static int
+drain_dest(struct nvx_pool *p, const nvx_ett_entry_t *e, uint32_t src)
+{
+	uint32_t home = nvx_ett_slot_disk(&p->ett, (uint32_t)(e->extent_id - 1));
+	uint8_t tier = p->ett.d[src].media_tier;
+
+	if (home != src && !p->ett.d[home].noalloc) {
+		return (int)home; /* its own slot is waiting for it */
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		int best = -1;
+
+		if (pass == 1 && !(p->d[src].state & DREC_DRAIN_ANY)) {
+			break;
+		}
+		for (uint32_t i = 0; i < p->ett.ndisks; i++) {
+			const struct nvx_ett_disk *d = &p->ett.d[i];
+
+			if (i == src || d->noalloc || d->nfree == 0 || (pass == 0 && d->media_tier != tier)) {
+				continue;
+			}
+			if (best < 0 || (uint64_t)d->nfree * p->ett.d[best].n > (uint64_t)p->ett.d[best].nfree * d->n) {
+				best = (int)i;
+			}
+		}
+		if (best >= 0) {
+			return best;
+		}
+	}
+	return -ENOSPC;
+}
+
+/* Move extent id's data to member dest (see nvx_pool_drain_step). */
+static int
+move_extent(struct nvx_pool *p, uint64_t id, uint32_t dest)
+{
+	nvx_ett_entry_t *e = nvx_ett_get(&p->ett, id);
+	uint32_t home = nvx_ett_slot_disk(&p->ett, (uint32_t)(id - 1)), slot = (uint32_t)(id - 1);
+	struct pdisk *src = ext_disk(p, e), *dd = &p->d[dest];
+	uint64_t to, from = e->phys_ref, m = e->owned_grains;
+	int rc;
+
+	if (dest != home) {
+		rc = nvx_ett_take_slot(&p->ett, dest, &slot);
+		if (rc) {
+			return rc;
+		}
+	}
+	to = p->ett.d[dest].data_start + (uint64_t)(slot - p->ett.d[dest].base) * NVX_EXTENT_BLOCKS;
+	for (uint32_t g = 0; m; g++, m >>= 1) {
+		uint64_t off = (uint64_t)g * NVX_GRAIN_BLOCKS;
+
+		if (!(m & 1)) {
+			continue;
+		}
+		rc = read_checked(p, e, off, NVX_GRAIN_BLOCKS, p->grain);
+		if (rc) {
+			goto undo; /* a bad block stays where it is: the drain stops here */
+		}
+		rc = data_write(dd, to + off, NVX_GRAIN_BLOCKS, p->grain);
+		if (rc) {
+			p->failed = 1;
+			goto undo;
+		}
+		for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
+			bir_set(dd, to + off + b, src->bir[from + off + b]);
+		}
+	}
+	/* The copy is durable before the record that points reads and writes at it. */
+	rc = disk_flush(dd);
+	if (rc) {
+		p->failed = 1;
+		goto undo;
+	}
+	rc = jappend(p, J_MOVE, id, 0, dd->sb.disk_id, to, 0);
+	if (!rc) {
+		rc = sync_journal(p);
+	}
+	if (rc) {
+		goto undo;
+	}
+	e = nvx_ett_get(&p->ett, id);
+	rc = nvx_ett_set_location(&p->ett, id, slot);
+	if (rc) {
+		p->failed = 1;
+		return -EUCLEAN;
+	}
+	/* Recovery rescans them (J_MOVE): overwrites need no DIRTY record this epoch. */
+	p->dirty[id - 1] |= e->owned_grains;
+	p->st.extents_moved++;
+	p->moves_since_ckpt++;
+	return 0;
+undo:
+	if (dest != home) {
+		nvx_ett_put_slot(&p->ett, slot);
+	}
+	return rc;
+}
+
+uint32_t
+nvx_pool_drain_pending(const struct nvx_pool *p)
+{
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < p->ndisks; i++) {
+		if (p->d[i].state & DREC_DRAINING) {
+			n += nvx_ett_disk_data(&p->ett.d[i]);
+		}
+	}
+	return n;
+}
+
+int
+nvx_pool_drain_step(struct nvx_pool *p, uint32_t max, uint32_t *moved)
+{
+	int rc = 0;
+
+	*moved = 0;
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch) {
+		return -EINVAL;
+	}
+	if (nvx_pool_drain_pending(p) == 0) {
+		return 0;
+	}
+	/* Pending first writes become OWN records first: the copy then sees settled state. */
+	rc = finalize_owned(p);
+	for (uint32_t seen = 0; !rc && seen < p->ett.n && *moved < max; seen++) {
+		uint32_t i = p->drain_cursor;
+		const nvx_ett_entry_t *e = &p->ett.e[i];
+		uint32_t src;
+		int dest;
+
+		p->drain_cursor = (i + 1) % p->ett.n;
+		if (!(e->flags & NVX_ETT_VALID)) {
+			continue;
+		}
+		src = nvx_ett_data_disk(&p->ett, e);
+		if (!(p->d[src].state & DREC_DRAINING)) {
+			continue;
+		}
+		dest = drain_dest(p, e, src);
+		rc = dest < 0 ? dest : move_extent(p, (uint64_t)i + 1, (uint32_t)dest);
+		*moved += rc == 0;
+	}
+	if (!rc && p->moves_since_ckpt >= MOVE_CKPT) {
+		rc = nvx_pool_checkpoint(p);
+	}
+	return rc;
+}
+
+int
+nvx_pool_drain_disk(struct nvx_pool *p, uint16_t disk_id, int any_tier)
+{
+	int i = member_index(p, disk_id);
+	uint64_t need = 0, avail = 0;
+	uint8_t tier;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch) {
+		return -EINVAL;
+	}
+	if (i < 0) {
+		return i;
+	}
+	if (i == 0 || (p->d[i].sb.flags & NVX_SB_TIER0)) {
+		return -EBUSY; /* journal and checkpoints live there */
+	}
+	if (p->d[i].state & DREC_DRAINING) {
+		return 0;
+	}
+	/* Room for its data: extents going home need none; the rest need free slots. */
+	tier = p->ett.d[i].media_tier;
+	for (uint32_t s = 0; s < p->ett.n; s++) {
+		const nvx_ett_entry_t *e = &p->ett.e[s];
+		uint32_t home;
+
+		if (!(e->flags & NVX_ETT_VALID) || nvx_ett_data_disk(&p->ett, e) != (uint32_t)i) {
+			continue;
+		}
+		home = nvx_ett_slot_disk(&p->ett, s);
+		need += home == (uint32_t)i || p->ett.d[home].noalloc;
+	}
+	for (uint32_t k = 0; k < p->ett.ndisks; k++) {
+		const struct nvx_ett_disk *d = &p->ett.d[k];
+
+		if (k != (uint32_t)i && !d->noalloc && (any_tier || d->media_tier == tier)) {
+			avail += d->nfree;
+		}
+	}
+	if (need > avail) {
+		return -ENOSPC;
+	}
+	return set_state(p, (uint32_t)i, DREC_DRAINING | (any_tier ? DREC_DRAIN_ANY : 0));
+}
+
+int
+nvx_pool_undrain_disk(struct nvx_pool *p, uint16_t disk_id)
+{
+	int i = member_index(p, disk_id);
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch) {
+		return -EINVAL;
+	}
+	if (i < 0) {
+		return i;
+	}
+	return (p->d[i].state & DREC_DRAINING) ? set_state(p, (uint32_t)i, 0) : 0;
+}
+
+int
+nvx_pool_remove_disk(struct nvx_pool *p, uint16_t disk_id)
+{
+	int i = member_index(p, disk_id), rc;
+	struct pdisk *d;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch) {
+		return -EINVAL;
+	}
+	if (i < 0) {
+		return i;
+	}
+	d = &p->d[i];
+	if (!(d->state & DREC_DRAINING)) {
+		return -EINVAL; /* drain it first */
+	}
+	if (nvx_ett_disk_data(&p->ett.d[i])) {
+		return -EBUSY;
+	}
+	rc = set_state(p, (uint32_t)i, DREC_REMOVED);
+	if (rc) {
+		return rc;
+	}
+	/* From here on the pool never touches the device. */
+	free(d->bir);
+	free(d->bir_dirty);
+	d->bir = NULL;
+	d->bir_dirty = NULL;
+	memset(&d->l, 0, sizeof(d->l));
+	d->dev = &removed_dev;
+	d->unflushed = 0;
+	return 0;
+}
+
 /* ---------------------------------------------------------------- self-check */
 int
 nvx_pool_check(struct nvx_pool *p)
@@ -2924,9 +3335,12 @@ nvx_pool_check(struct nvx_pool *p)
 	if (rc == 0) {
 		rc = check_refs(p);
 	}
-	/* Per-disk counters add up. */
+	/* Per-disk counters add up; removed members hold no data. */
 	for (uint32_t k = 0; k < p->ett.ndisks; k++) {
 		nvalid += p->ett.d[k].nvalid;
+		if ((p->d[k].state & DREC_REMOVED) && nvx_ett_disk_data(&p->ett.d[k])) {
+			rc = rc ? rc : -EUCLEAN;
+		}
 	}
 	if (rc == 0 && nvalid != p->ett.nvalid) {
 		rc = -EUCLEAN;

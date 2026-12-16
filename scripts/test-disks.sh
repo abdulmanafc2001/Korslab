@@ -25,6 +25,19 @@
 #  12. kill -9 of the data plane; the pool reopens from the disks it had, and the
 #      volume's data is intact
 #
+# Drain and remove (M4.5c):
+#  13. nuvctl disk remove while a host writes the volume: the agent drains the disk
+#      (its extents move to the other NVMe disk), removes it and wipes its superblocks;
+#      every write succeeds and reads back; the disk shows as empty again and auto claim
+#      leaves it alone
+#  14. refused: another pool's disk; the only SSD without --any-tier (no room in its
+#      tier); the Tier 0 disk (journal and checkpoints)
+#  15. a drain through the data plane's RPC (nuvctl pool drain-disk), kill -9 in the
+#      middle: the pool reopens still draining and finishes on its own; remove-disk
+#      --no-wipe; the inventory shows the disk as removed but not wiped
+#  16. the removed NVMe disk joins again (nuvctl disk add); kill -9 and reopen: every
+#      byte of the volume is intact
+#
 # NVX_CORES="dataplane host" (default "1 2"); NVX_HUGE=1 uses hugepages.
 #   scripts/test-disks.sh [workdir]      default workdir: build/disks-test
 set -euo pipefail
@@ -327,6 +340,104 @@ export_v1
 dd_from rb.bin 1024
 cmp rb.bin expected.bin || fail "volume read-back differs after the restart"
 echo "  pool reopened with 4 disks; 1 GiB read back correctly"
+
+# ---------------------------------------------------------------- drain and remove (M4.5c)
+pdisk() {  # pdisk disk_id -> "state data_extents"
+  rpc nvx_pool_info | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+d = next(d for d in p["disks"] if d["disk_id"] == int(sys.argv[1]))
+print(d["state"], d["data_extents"])' "$1"
+}
+pdisk_id() {  # pdisk_id path-substring -> disk_id
+  rpc nvx_pool_info | python3 -c '
+import json, sys
+print(next(d["disk_id"] for d in json.load(sys.stdin)["disks"] if sys.argv[1] in d["path"]))' "$1"
+}
+member_paths() {  # data disks to pass to nvx_pool_open (removed members have no path)
+  rpc nvx_pool_info | python3 -c '
+import json, sys
+print(json.dumps([d["path"] for d in json.load(sys.stdin)["disks"] if not d["tier0"] and d["state"] != "removed"]))'
+}
+dpctl() { "$BUILD/nuvctl" --rpc "$WORK/dp.sock" "$@"; }
+reopen_dp() {  # kill -9, restart, reopen with the members' paths, export v1
+  local paths; paths=$(member_paths)
+  kill -9 "$DP_PID"; wait "$DP_PID" 2>/dev/null || true
+  start_dp
+  rpc nvx_pool_open "{\"path\":\"$WORK/pool.img\",\"data_paths\":$paths}" >/dev/null || fail "pool reopen"
+  export_v1
+}
+
+step "13. nuvctl disk remove while a host writes the volume"
+start_rpc_agent auto
+wait_for 10 "nvme1n1 shown as this pool's" is_state nvme1n1 member "this node's pool"
+NV1D=$(pdisk_id nvme-eui.00bb)
+rm -f -- stop writer.err writer.count
+writer &
+WRITER=$!
+sleep 2
+ctl disk remove node-a "$NV1" --wait 180s | sed 's/^/  /' || fail "nuvctl disk remove $NV1"
+touch stop
+wait "$WRITER" || fail "the host's writes failed during the drain: $(cat writer.err 2>/dev/null)"
+echo "  the host wrote $(cat writer.count) x 64 MiB during the drain; all acknowledged"
+[[ "$(pdisk "$NV1D")" == "removed 0" ]] || fail "pool disk $NV1D: $(pdisk "$NV1D")"
+[[ "$(pool_disks)" == 3 ]] || fail "pool has $(pool_disks) disks, want 3"
+grep -q 'drain complete' "$WORK/dp.log" || fail "no 'drain complete' in the data plane log"
+dd_from rb.bin 1024
+cmp rb.bin expected.bin || fail "volume read-back differs after the drain"
+probe=$(ctl disk probe "$FAKE/dev/nvme1n1")
+[[ "$probe" == *": empty"* ]] || fail "removed disk not wiped: $probe"
+wait_for 10 "nvme1n1 shown as removed" is_state nvme1n1 eligible "removed from the pool on request"
+sleep 3                                         # three rescans in auto mode
+is_state nvme1n1 eligible "removed from the pool" || fail "auto claim took the removed disk back: $(state_of nvme1n1)"
+[[ "$(pool_disks)" == 3 ]] || fail "the removed disk was added again"
+echo "  pool disk $NV1D removed; 1 GiB read back correctly; $probe"
+echo "  nvme1n1: $(state_of nvme1n1)"
+
+step "14. refusals: another pool's disk, no room in the tier, the Tier 0 disk"
+if out=$(ctl disk remove node-a "$(id_of nvme0n1)" --wait 0 2>&1); then fail "removed another pool's disk: $out"; fi
+echo "  nvme0n1: ${out##*: }"
+# v1 is not pinned to a tier and may leave sdi empty; a thick SSD volume puts data there.
+rpc nvx_vol_create '{"name":"v2","size_mb":512,"tier":"ssd","thick":true}' >/dev/null
+SDID=$(pdisk_id /sdi)
+[[ "$(pdisk "$SDID")" == "active "[1-9]* ]] || fail "sdi holds no data: $(pdisk "$SDID")"
+SDI=$(id_of sdi)
+if out=$(ctl disk remove node-a "$SDI" --wait 60s 2>&1); then fail "removed the only SSD without --any-tier: $out"; fi
+[[ "$out" == *"cannot hold its data"* ]] || fail "sdi: $out"
+echo "  sdi: ${out#*removed: }"
+[[ "$(pdisk "$SDID")" == active* ]] || fail "sdi after the refusal: $(pdisk "$SDID")"
+if out=$(dpctl pool drain-disk 0 2>&1); then fail "drained the Tier 0 disk: $out"; fi
+echo "  Tier 0 disk: $(echo "$out" | tail -1 | cut -c1-100)"
+
+step "15. drain through the RPC, kill -9 in the middle, reopen, finish, remove --no-wipe"
+before=$(pdisk "$SDID")
+dpctl pool drain-disk "$SDID" --any-tier | sed 's/^/  /'
+sleep 0.3
+mid=$(pdisk "$SDID")
+reopen_dp
+after=$(pdisk "$SDID")
+echo "  sdi (disk $SDID): before '$before', at kill -9 about '$mid', after reopen '$after'"
+[[ "$after" == draining* ]] || fail "the drain did not survive the restart: $after"
+dpctl pool drain-disk "$SDID" --any-tier --wait 120s | sed 's/^/  /' || fail "drain after restart"
+dpctl pool remove-disk "$SDID" --no-wipe | sed 's/^/  /' || fail "remove-disk"
+[[ "$(pdisk "$SDID")" == "removed 0" ]] || fail "sdi: $(pdisk "$SDID")"
+dd_from rb.bin 1024
+cmp rb.bin expected.bin || fail "volume read-back differs after the interrupted drain"
+wait_for 15 "sdi shown as removed, not wiped" is_state sdi ineligible "not wiped"
+echo "  sdi: $(state_of sdi); 1 GiB read back correctly"
+dpctl pool info | sed -n '/^ID/,$p' | sed 's/^/  /'
+
+step "16. the removed NVMe disk joins again; kill -9 and reopen"
+ctl disk add node-a "$NV1" --wait 60s | sed 's/^/  /' || fail "nuvctl disk add of the removed disk"
+wait_for 10 "nvme1n1 member again" is_state nvme1n1 member "this node's pool"
+[[ "$(pool_disks)" == 3 ]] || fail "pool has $(pool_disks) disks, want 3"
+kill "$AGENT_PID"; wait "$AGENT_PID" 2>/dev/null || true
+AGENT_PID=""
+reopen_dp
+[[ "$(pool_disks)" == 3 ]] || fail "reopened pool has $(pool_disks) disks"
+dd_from rb.bin 1024
+cmp rb.bin expected.bin || fail "volume read-back differs at the end"
+echo "  pool reopened: $(pool_disks) disks in use, 2 removed members kept in its table; 1 GiB read back correctly"
 
 echo
 echo "DISKS TEST PASSED"

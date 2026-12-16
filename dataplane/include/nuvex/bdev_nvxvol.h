@@ -51,6 +51,10 @@ int bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndat
 void bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, bool mirror,
 			       bool require_empty, struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_pool_info(struct spdk_jsonrpc_request *req);
+/* Start (or with cancel, stop) draining a member; the worker moves its data in the background. */
+void bdev_nvxvol_pool_drain_disk(uint16_t disk_id, bool any_tier, bool cancel, struct spdk_jsonrpc_request *req);
+/* Remove a drained member and close its device; wipe zeroes its first and last MiB first. */
+void bdev_nvxvol_pool_remove_disk(uint16_t disk_id, bool wipe, struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick,
 					      struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_vol_grow(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req);

@@ -173,12 +173,19 @@ const (
 )
 
 // DiskClaim is /nuvex/v1/diskclaims/<node>/<id>: an operator's request to add a disk to
-// the node's pool (nuvctl disk add). The agent deletes it once the disk is added, or
-// writes Error when it cannot be.
+// the node's pool (nuvctl disk add) or, with Action "remove", to drain it and take it out
+// (nuvctl disk remove). The agent deletes it when done, or writes Error when it cannot
+// be done; while a removal drains, it keeps Progress current.
 type DiskClaim struct {
 	Requested time.Time `json:"requested"`
+	Action    string    `json:"action,omitempty"`   // "" (add) or DiskRemove
+	AnyTier   bool      `json:"any_tier,omitempty"` // remove: the data may move to another tier
+	Progress  string    `json:"progress,omitempty"`
 	Error     string    `json:"error,omitempty"`
 }
+
+// DiskRemove is the DiskClaim action that drains a member disk and removes it.
+const DiskRemove = "remove"
 
 func DiskClaimsPrefix(node string) string { return Prefix + "/diskclaims/" + node + "/" }
 func DiskClaimKey(node, id string) string { return DiskClaimsPrefix(node) + id }

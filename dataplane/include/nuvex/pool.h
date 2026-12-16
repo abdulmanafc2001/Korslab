@@ -143,6 +143,7 @@ struct nvx_pool_stats {
 	uint64_t grain_zero_fills; /* partial first writes to fresh grains: rest zeroed, not written */
 	uint64_t flattens, flatten_grains;
 	uint64_t restores;             /* nvx_vol_restore calls that succeeded */
+	uint64_t extents_moved;        /* extents moved to another disk (drain) */
 	uint64_t grows;                /* nvx_vol_grow calls that succeeded */
 };
 
@@ -156,7 +157,10 @@ struct nvx_disk_info {
 	uint32_t slabs_total, slabs_used;
 	uint32_t extents_total, extents_used;
 	uint64_t read_ios, write_ios, flushes;
-	const struct nvx_blkdev *dev;   /* the device given to open / add_disk for this member */
+	const struct nvx_blkdev *dev;   /* the device given to open / add_disk for this member; NULL once removed */
+	uint8_t draining;          /* nvx_pool_drain_disk: no new extents, data being moved off */
+	uint8_t removed;           /* nvx_pool_remove_disk: no device; its ids live on elsewhere */
+	uint32_t data_extents;     /* extents whose data is on this disk (0: drained) */
 };
 
 struct nvx_vol_info {
@@ -205,8 +209,42 @@ int nvx_pool_add_disk(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_
  */
 int nvx_pool_add_mirror(struct nvx_pool *p, struct nvx_blkdev *dev, uint8_t media_tier, const char *label,
 			uint16_t *disk_id);
-/* Fills up to max entries (member order, Tier 0 first); returns the number of disks. */
+/* Fills up to max entries (member order, Tier 0 first, removed members included); returns the number of members. */
 int nvx_pool_list_disks(const struct nvx_pool *p, struct nvx_disk_info *out, int max);
+
+/*
+ * Disk drain and removal (spec 11.1 applied to evacuation; Phase 2 M4.5c).
+ *
+ * nvx_pool_drain_disk stops new extents on a member and marks it draining (durable:
+ * checkpoint). nvx_pool_drain_step then moves the data of up to `max` extents off it,
+ * one at a time, while volumes stay online; call it between I/O batches on the owner
+ * thread until nvx_pool_drain_pending is 0. An extent keeps its id: only its ETT
+ * location changes, so volume maps, snapshots and clones are untouched. Each move:
+ * copy the owned grains (verified against the source BIR) to a free slot of another
+ * disk of the same tier (or back to the extent's own slot), flush that disk, journal a
+ * MOVE record and flush the journal; only then do reads and writes go to the copy. A
+ * crash before the record leaves the extent where it was; after it, recovery replays the
+ * move and rescans the copied grains. Destination: the extent's home disk if it is not
+ * draining, else the same-tier disk with the most free space, else (any_tier) any disk.
+ *
+ * -ENOENT no such member (or removed), -EBUSY the Tier 0 disk or the metadata mirror
+ * (they hold the journal and checkpoints), -ENOSPC the other disks of its tier (any
+ * tier with any_tier) cannot hold its data. Draining again is a no-op.
+ * nvx_pool_undrain_disk cancels: extents already moved stay where they are.
+ *
+ * nvx_pool_remove_disk drops a drained member (-EINVAL not draining, -EBUSY data left):
+ * one checkpoint, after which the pool no longer needs the device and never touches it
+ * again (the caller may close and wipe it). The member keeps its place and its slot
+ * range in the table (extents that lived there keep their ids), so it still counts
+ * towards NVX_POOL_MAX_DISKS.
+ */
+int nvx_pool_drain_disk(struct nvx_pool *p, uint16_t disk_id, int any_tier);
+int nvx_pool_undrain_disk(struct nvx_pool *p, uint16_t disk_id);
+/* Extents still to move off draining members. */
+uint32_t nvx_pool_drain_pending(const struct nvx_pool *p);
+/* Moves up to max extents (*moved). Not inside a batch. -ENOSPC no destination left, -EIO a source block failed its CRC. */
+int nvx_pool_drain_step(struct nvx_pool *p, uint32_t max, uint32_t *moved);
+int nvx_pool_remove_disk(struct nvx_pool *p, uint16_t disk_id);
 
 /* Checkpoint (unless failed) and free. The device is not closed. */
 int nvx_pool_close(struct nvx_pool *p);

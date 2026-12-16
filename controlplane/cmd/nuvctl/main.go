@@ -54,6 +54,10 @@ commands:
   disk add NODE DISK-ID [--wait 2m]
                                add an eligible disk to the node's pool while volumes run
                                (the agent needs --disk-claim manual or auto)
+  disk remove NODE DISK-ID [--any-tier] [--wait 30m]
+                               drain a disk of the node's pool (its data moves to the other
+                               disks, same tier unless --any-tier) while volumes run, then
+                               remove it from the pool and wipe its superblocks
 
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
@@ -61,6 +65,10 @@ commands:
                                format and add a data disk to the open pool; --mirror:
                                it also keeps a second copy of the journal and checkpoints
   pool info                    pool statistics and per-disk usage
+  pool drain-disk ID [--any-tier] [--cancel] [--wait 30m]
+                               move a member's data to the other disks (background); --cancel stops
+  pool remove-disk ID [--no-wipe]
+                               drop a drained member; wipes its superblocks unless --no-wipe
 
   volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any] [--thick]
                                create a thin (or --thick) volume (SIZE: 100GiB, 1TiB, ...)
@@ -148,6 +156,9 @@ func main() {
 	case "disk add":
 		cancel() // it waits for the agent on its own deadlines
 		err = diskAdd(context.Background(), c, args[2:])
+	case "disk remove":
+		cancel()
+		err = diskRemove(c, args[2:])
 	default:
 		flag.Usage()
 		os.Exit(2)
