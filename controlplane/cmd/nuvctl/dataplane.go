@@ -63,6 +63,10 @@ func dataplaneCommand(sock string, timeout time.Duration, asJSON bool, args []st
 		return poolDrainDisk(c, asJSON, args[2:])
 	case "pool remove-disk":
 		return poolRemoveDisk(c, asJSON, args[2:])
+	case "pool mark-disk-failed":
+		return poolMarkDiskFailed(c, asJSON, args[2:])
+	case "pool replace-disk":
+		return poolReplaceDisk(c, asJSON, args[2:])
 	default:
 		return fmt.Errorf("unknown data-plane command %q %q", args[0], args[1])
 	}
@@ -421,6 +425,9 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 		fmt.Printf("DEGRADED: %d disk(s) missing (first: disk %d); data on them fails I/O until the pool is opened with them\n",
 			res.Recovery.DisksMissing, res.Recovery.MissingDiskID)
 	}
+	if res.Recovery.DisksFailed > 0 {
+		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with nuvctl pool replace-disk\n", res.Recovery.DisksFailed)
+	}
 	return nil
 }
 
@@ -497,6 +504,9 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	}
 	if p.DisksMissing > 0 {
 		fmt.Printf("DEGRADED: %d disk(s) missing\n", p.DisksMissing)
+	}
+	if p.DisksFailed > 0 {
+		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with nuvctl pool replace-disk\n", p.DisksFailed)
 	}
 	if p.DrainPending > 0 || p.ExtentsMoved > 0 || p.DrainError != "" {
 		fmt.Printf("drain: %d extents moved, %d to go", p.ExtentsMoved, p.DrainPending)
@@ -609,6 +619,57 @@ func poolRemoveDisk(c *dataplane.Client, asJSON bool, args []string) error {
 		wiped = ", wiped"
 	}
 	fmt.Printf("removed disk %d (%s%s)\n", res.DiskID, dash(res.Path), wiped)
+	return nil
+}
+
+func poolMarkDiskFailed(c *dataplane.Client, asJSON bool, args []string) error {
+	fs := newFlagSet("pool mark-disk-failed")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := diskIDArg("mark-disk-failed", pos)
+	if err != nil {
+		return err
+	}
+	var res dataplane.MarkFailedResult
+	if err := c.Call("nvx_pool_mark_disk_failed", map[string]any{"disk_id": id}, &res); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("disk %d: marked failed; replace it with nuvctl pool replace-disk\n", res.DiskID)
+	return nil
+}
+
+func poolReplaceDisk(c *dataplane.Client, asJSON bool, args []string) error {
+	fs := newFlagSet("pool replace-disk")
+	label := fs.String("label", "", "optional label for the new disk")
+	path := fs.String("path", "", "new empty disk or image")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	id, err := diskIDArg("replace-disk", pos)
+	if err != nil {
+		return err
+	}
+	if *path == "" {
+		return fmt.Errorf("pool replace-disk needs --path (the new empty disk)")
+	}
+	params := map[string]any{"disk_id": id, "path": *path, "require_empty": true}
+	if *label != "" {
+		params["label"] = *label
+	}
+	var res dataplane.ReplaceResult
+	if err := c.Call("nvx_pool_replace_disk", params, &res); err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("replaced disk %d with %s; the replicated layer rebuilds it\n", res.DiskID, res.Path)
 	return nil
 }
 

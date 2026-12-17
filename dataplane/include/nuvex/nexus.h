@@ -250,6 +250,14 @@ int nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexu
 /* An OUT member is reachable again: it becomes REBUILDING and keeps its degraded bitmap. */
 int nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /*
+ * Whole-member rebuild (disk replacement, M4.5d): every grain of the PG becomes
+ * degraded, so nvx_nexus_rebuild() copies the whole member. An IN_SYNC member is first
+ * ejected through the normal in-sync commit (never empties the set: -EIO/-ESTALE as
+ * nvx_nexus_write would), then it becomes REBUILDING. OUT and REBUILDING members just
+ * have their bitmap reset to "every grain".
+ */
+int nvx_nexus_rejoin_full(struct nvx_nexus *n, uint32_t pg, uint32_t id);
+/*
  * Copy up to max_grains degraded grains of REBUILDING member `id` from an in-sync
  * member. When none are left, the member is committed into the in-sync set. *left gets
  * the grains still to copy (0 once IN_SYNC). Runs on the owner thread between I/Os, so

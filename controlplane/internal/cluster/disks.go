@@ -133,6 +133,54 @@ func (c *Client) RequestDiskRemove(ctx context.Context, node, id string, anyTier
 	return err
 }
 
+// RequestDiskReplace asks node's agent to replace a failed/missing member disk (oldID,
+// in the node's pool) with the empty disk newID. The claim is kept on newID.
+func (c *Client) RequestDiskReplace(ctx context.Context, node, oldID, newID string) error {
+	if oldID == newID {
+		return fmt.Errorf("the failed disk and the replacement must be different disks")
+	}
+	get := func(id string) (*schema.Disk, error) {
+		resp, err := c.etcd.Get(ctx, schema.DiskKey(node, id))
+		if err != nil {
+			return nil, err
+		}
+		if len(resp.Kvs) == 0 {
+			return nil, fmt.Errorf("node %s has no disk %s in its inventory: %w", node, id, ErrNotFound)
+		}
+		var d schema.Disk
+		if err := json.Unmarshal(resp.Kvs[0].Value, &d); err != nil {
+			return nil, err
+		}
+		return &d, nil
+	}
+	old, err := get(oldID)
+	if err != nil {
+		return err
+	}
+	if old.State != schema.DiskMember && old.State != schema.DiskIneligible {
+		return fmt.Errorf("disk %s on %s is %s (%s): only a member of the node's pool can be replaced",
+			oldID, node, old.State, old.Reason)
+	}
+	if old.State == schema.DiskIneligible {
+		return fmt.Errorf("disk %s on %s is ineligible (%s): only a member of the node's pool can be replaced",
+			oldID, node, old.Reason)
+	}
+	if old.PoolDiskID == 0 {
+		return fmt.Errorf("disk %s on %s has no pool disk id", oldID, node)
+	}
+	nd, err := get(newID)
+	if err != nil {
+		return err
+	}
+	if nd.State != schema.DiskEligible {
+		return fmt.Errorf("disk %s on %s is %s (%s): only an eligible disk can replace a failed one",
+			newID, node, nd.State, nd.Reason)
+	}
+	_, err = c.etcd.Put(ctx, schema.DiskClaimKey(node, newID), mustJSON(schema.DiskClaim{
+		Requested: time.Now().UTC(), Action: schema.DiskReplace, ReplaceDiskID: old.PoolDiskID}))
+	return err
+}
+
 // UpdateDiskClaim rewrites a pending request (the agent's progress note).
 func (c *Client) UpdateDiskClaim(ctx context.Context, node, id string, req schema.DiskClaim) error {
 	_, err := c.etcd.Put(ctx, schema.DiskClaimKey(node, id), mustJSON(req))

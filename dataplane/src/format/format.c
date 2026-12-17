@@ -34,6 +34,17 @@ nvx_layout_compute(uint64_t disk_blocks, const struct nvx_format_opts *o, struct
 	if (disk_blocks < 3) {
 		return -ENOSPC;
 	}
+	if (o->geometry) {
+		const struct nvx_layout *g = o->geometry;
+
+		if (disk_blocks < g->disk_blocks ||
+		    g->data_start + (uint64_t)g->nslabs * NVX_SLAB_BLOCKS > disk_blocks - 1) {
+			return -ENOSPC;
+		}
+		*l = *g;
+		l->disk_blocks = disk_blocks;
+		return 0;
+	}
 	l->disk_blocks = disk_blocks;
 	max_slabs = disk_blocks / NVX_SLAB_BLOCKS;
 

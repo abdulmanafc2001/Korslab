@@ -40,6 +40,9 @@ struct sv_work {
 void sv_call(struct sv_work *w, sv_fn run, sv_fn done, void *arg);
 /* The pool; only for use inside `run` on the worker. */
 struct nvx_pool *sv_pool(void);
+/* Change counters for the Nexus thread: member failure and disk replacement. */
+uint64_t sv_pool_failure_epoch(void);
+uint64_t sv_pool_replace_epoch(void);
 /*
  * Reactor (app) thread: claim local volume `name` as the shard of a replicated volume.
  * It cannot be deleted until sv_shard_put. -ENOENT, -ENODEV (no pool), -EROFS (snapshot).

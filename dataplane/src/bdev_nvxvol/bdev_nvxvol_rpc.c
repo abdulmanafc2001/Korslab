@@ -145,6 +145,50 @@ rpc_nvx_pool_remove_disk(struct spdk_jsonrpc_request *req, const struct spdk_jso
 }
 SPDK_RPC_REGISTER("nvx_pool_remove_disk", rpc_nvx_pool_remove_disk, SPDK_RPC_RUNTIME)
 
+/* ---------------------------------------------------------------- nvx_pool_mark_disk_failed / replace_disk */
+static void
+rpc_nvx_pool_mark_disk_failed(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_drain r = {};
+
+	if (spdk_json_decode_object(params, rpc_remove_dec, SPDK_COUNTOF(rpc_remove_dec), &r) || r.disk_id > UINT16_MAX) {
+		invalid(req);
+		return;
+	}
+	bdev_nvxvol_pool_mark_disk_failed((uint16_t)r.disk_id, req);
+}
+SPDK_RPC_REGISTER("nvx_pool_mark_disk_failed", rpc_nvx_pool_mark_disk_failed, SPDK_RPC_RUNTIME)
+
+struct rpc_replace {
+	uint32_t disk_id;
+	char *path;
+	char *label;
+	bool require_empty;
+};
+
+static const struct spdk_json_object_decoder rpc_replace_dec[] = {
+	{"disk_id", offsetof(struct rpc_replace, disk_id), spdk_json_decode_uint32, false},
+	{"path", offsetof(struct rpc_replace, path), spdk_json_decode_string, false},
+	{"label", offsetof(struct rpc_replace, label), spdk_json_decode_string, true},
+	{"require_empty", offsetof(struct rpc_replace, require_empty), spdk_json_decode_bool, true},
+};
+
+static void
+rpc_nvx_pool_replace_disk(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_replace r = {};
+
+	if (spdk_json_decode_object(params, rpc_replace_dec, SPDK_COUNTOF(rpc_replace_dec), &r) ||
+	    r.disk_id > UINT16_MAX || (r.label && strlen(r.label) > 63)) {
+		invalid(req);
+	} else {
+		bdev_nvxvol_pool_replace_disk((uint16_t)r.disk_id, r.path, r.label, r.require_empty, req);
+	}
+	free(r.path);
+	free(r.label);
+}
+SPDK_RPC_REGISTER("nvx_pool_replace_disk", rpc_nvx_pool_replace_disk, SPDK_RPC_RUNTIME)
+
 static void
 rpc_nvx_pool_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {

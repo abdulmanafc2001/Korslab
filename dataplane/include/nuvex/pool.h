@@ -146,6 +146,7 @@ struct nvx_recovery_stats {
 	uint32_t disks_ignored;    /* devices passed in that are not members (e.g. an add that crashed) */
 	uint16_t missing_disk_id;  /* with -ENODEV (or a degraded open): the (first) member not passed in */
 	uint32_t disks_missing;    /* degraded open: members opened without a device */
+	uint32_t disks_failed;     /* persisted failed members opened without a device */
 	uint64_t grains_stale;     /* degraded open: grains to rescan once the missing member is back */
 	uint32_t meta_copies;      /* metadata members: 1, or 2 with a mirror */
 	uint16_t checkpoint_disk_id; /* member whose checkpoint image was loaded */
@@ -179,6 +180,7 @@ struct nvx_pool_stats {
 	uint64_t bg_flattens;          /* flattens done by nvx_pool_flatten_step */
 	uint32_t flatten_pending;      /* extents the background flattener would flatten */
 	uint32_t disks_missing;        /* degraded open: members without a device */
+	uint32_t disks_failed;         /* members marked failed (no I/O until replaced) */
 };
 
 struct nvx_disk_info {
@@ -195,6 +197,7 @@ struct nvx_disk_info {
 	uint8_t draining;          /* nvx_pool_drain_disk: no new extents, data being moved off */
 	uint8_t removed;           /* nvx_pool_remove_disk: no device; its ids live on elsewhere */
 	uint8_t missing;           /* degraded open: not passed in; its data cannot be read */
+	uint8_t failed;            /* I/O error or health check: no I/O until replaced */
 	uint32_t data_extents;     /* extents whose data is on this disk (0: drained) */
 };
 
@@ -283,6 +286,30 @@ int nvx_pool_drain_step(struct nvx_pool *p, uint32_t max, uint32_t *moved);
 int nvx_pool_remove_disk(struct nvx_pool *p, uint16_t disk_id);
 
 /*
+ * Failed disks (Phase 2 M4.5d). A member that hits an I/O or CRC error on the data path
+ * is marked failed: the pool stops all I/O to it and never allocates there, but keeps
+ * its slots and the extents that map to them. The failure is persisted by the next
+ * checkpoint (nvx_pool_failure_dirty reports an auto-detected failure not yet
+ * checkpointed); a failed Tier 0 disk or metadata mirror fails the whole pool (-EIO).
+ *
+ * nvx_pool_mark_disk_failed marks a member explicitly (health check / RPC) and writes a
+ * checkpoint. Reopening a pool with a persisted failed member opens degraded: the member
+ * is absent, its extents read/write -EIO, and no device matching its old uuid is used.
+ *
+ * nvx_pool_replace_disk formats dev into the failed (or missing) member's slot: same
+ * disk_id, pool UUID, tier, extent-slot geometry and base slot, a fresh disk UUID, and
+ * the state flags cleared. dev must be at least as large as the old disk; its data
+ * region keeps the old geometry so extent ids stay valid. The new member starts empty:
+ * extents mapped to it still hold their ids but their data is gone until the higher
+ * layer rebuilds the member (the whole PG member). Durable on return (checkpoint).
+ * Errors: -ENOENT no such member, -EINVAL not failed/missing or not a data member,
+ * -EBUSY a metadata member or dev is already a member, -ENOSPC device too small.
+ */
+int nvx_pool_mark_disk_failed(struct nvx_pool *p, uint16_t disk_id);
+int nvx_pool_failure_dirty(const struct nvx_pool *p);
+int nvx_pool_replace_disk(struct nvx_pool *p, uint16_t disk_id, struct nvx_blkdev *dev, const char *label);
+
+/*
  * Background flattening: flattens up to max extents (*done), between I/O batches on the
  * owner thread (not inside a batch: -EINVAL). Each one copies the grains it still reads
  * from its parent chain (first-write rule), then drops the parent. -EIO a parent block
@@ -369,6 +396,7 @@ struct nvx_read_seg {
 	uint32_t n;             /* blocks */
 	const uint32_t *crc;    /* expected CRC32C of each block */
 	void *buf;
+	uint16_t disk_id;       /* pool member the segment lives on (for failure accounting) */
 };
 /* Upper bound of the segments of a read of nblocks blocks. */
 #define NVX_READ_SEGS_MAX(nblocks) ((nblocks) / 16u + 2u)

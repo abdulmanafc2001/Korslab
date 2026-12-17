@@ -58,6 +58,9 @@ commands:
                                drain a disk of the node's pool (its data moves to the other
                                disks, same tier unless --any-tier) while volumes run, then
                                remove it from the pool and wipe its superblocks
+  disk replace NODE FAILED-DISK-ID NEW-DISK-ID [--wait 2m]
+                               replace a failed pool member with an empty disk in the same
+                               slot (same tier, at least as large)
 
   pool open --path PATH [--data PATH ...] [--create] [--checkpoint-interval-ms N]
                                open (recover) the pool; --create initializes a formatted Tier 0
@@ -69,6 +72,9 @@ commands:
                                move a member's data to the other disks (background); --cancel stops
   pool remove-disk ID [--no-wipe]
                                drop a drained member; wipes its superblocks unless --no-wipe
+  pool mark-disk-failed ID     mark a member failed (no I/O until it is replaced)
+  pool replace-disk ID --path PATH [--label LABEL]
+                               replace a failed/missing member with an empty disk (same slot)
 
   volume create --name NAME --size SIZE [--tier nvme|ssd|hdd|any] [--thick]
                                create a thin (or --thick) volume (SIZE: 100GiB, 1TiB, ...)
@@ -159,6 +165,9 @@ func main() {
 	case "disk remove":
 		cancel()
 		err = diskRemove(c, args[2:])
+	case "disk replace":
+		cancel()
+		err = diskReplace(context.Background(), c, args[2:])
 	default:
 		flag.Usage()
 		os.Exit(2)

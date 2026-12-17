@@ -1262,6 +1262,49 @@ test_repl_eject_rejoin(void)
 	}
 }
 
+/* A replaced disk's member is rebuilt as a whole, even when it was still in sync. */
+static void
+test_repl_rejoin_full(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct nvx_nexus *n;
+	uint8_t buf[8 * BS];
+	uint64_t left = 0;
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&r[i], 20 + i, blocks);
+	}
+	n = repl_nexus(blocks, 1, r, 3);
+	for (uint32_t i = 0; i < 8; i++) {
+		fill_block(buf + i * BS, 200 + i, 3);
+	}
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 0, 8, buf, 0), 0);
+	r[2].broken = true;
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 1000, 8, buf, 0), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 22), NVX_NEXUS_OUT);
+	r[2].broken = false;
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin_full(n, 0, 22), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 22), NVX_NEXUS_REBUILDING);
+	do {
+		CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 22, 16, &left), 0);
+	} while (left > 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 22), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, blocks));
+	/* Now an in-sync member: a full rejoin drops it first, then rebuilds everything. */
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin_full(n, 0, 21), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 21), NVX_NEXUS_REBUILDING);
+	do {
+		CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 21, 16, &left), 0);
+	} while (left > 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 21), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 0, blocks));
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
 /* All in-sync members fail: the write fails and nothing is committed. A refused commit fences. */
 static void
 test_repl_all_fail_and_fence(void)
@@ -2878,6 +2921,7 @@ main(void)
 	CU_add_test(s, "getters and fresh statistics", test_getters);
 	CU_add_test(s, "online grow: size and PG count", test_grow);
 	CU_add_test(s, "replication: eject before ack, rejoin copies missed grains", test_repl_eject_rejoin);
+	CU_add_test(s, "replication: full rejoin rebuilds even an in-sync member", test_repl_rejoin_full);
 	CU_add_test(s, "replication: all members fail, refused commit fences", test_repl_all_fail_and_fence);
 	CU_add_test(s, "replication: read failover from the local member", test_repl_read_failover);
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);

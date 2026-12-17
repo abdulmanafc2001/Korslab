@@ -88,6 +88,12 @@ struct nvx_format_opts {
 	uint64_t meta_blocks;    /* Tier 0 metadata area; 0 = default */
 	uint64_t ring_blocks;    /* journal ring per reactor; 0 = NVX_JOURNAL_RING_BLKS (tests use less) */
 	const char *label;
+	/*
+	 * Replacement disk: keep this geometry (data_start, nslabs, region sizes) instead
+	 * of deriving it from the device size, so the pool's extent slots keep their
+	 * offsets. dev must be at least as large as geometry->disk_blocks.
+	 */
+	const struct nvx_layout *geometry;
 };
 
 /* Compute the region layout. -ENOSPC if the disk is too small for one slab. */

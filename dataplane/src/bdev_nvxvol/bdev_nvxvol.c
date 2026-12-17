@@ -69,6 +69,8 @@ static struct {
 	bool allow_missing;            /* opened degraded: kept in the saved config */
 	char *skipped[NVX_POOL_MAX_DISKS]; /* data paths that could not be opened (degraded open) */
 	uint32_t nskipped;
+	uint64_t fail_epoch;           /* bumped when a member is marked failed */
+	uint64_t replace_epoch;        /* bumped when a member disk is replaced */
 } g = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
 	.cv = PTHREAD_COND_INITIALIZER,
@@ -157,15 +159,23 @@ run_batch(void *list)
 	}
 }
 
-/* Periodic checkpoint (spec 3.5: every 5 s), only after writes. Worker thread, no lock. */
+/*
+ * Periodic checkpoint (spec 3.5: every 5 s), after writes or as soon as a data disk
+ * failure must be persisted. Worker thread, no lock.
+ */
 static void
 periodic_checkpoint(uint64_t *last_ckpt)
 {
-	if (!g.writes_since_ckpt || now_ms() - *last_ckpt < g.ckpt_interval_ms) {
+	bool dirty = nvx_pool_failure_dirty(g.pool);
+
+	if (!dirty && (!g.writes_since_ckpt || now_ms() - *last_ckpt < g.ckpt_interval_ms)) {
 		return;
 	}
 	if (nvx_pool_checkpoint(g.pool) != 0) {
 		SPDK_ERRLOG("nvx_vol: periodic checkpoint failed\n");
+	}
+	if (dirty) {
+		__atomic_fetch_add(&g.fail_epoch, 1, __ATOMIC_RELEASE);
 	}
 	g.writes_since_ckpt = 0;
 	*last_ckpt = now_ms();
@@ -357,6 +367,18 @@ struct nvx_pool *
 sv_pool(void)
 {
 	return g.pool;
+}
+
+uint64_t
+sv_pool_failure_epoch(void)
+{
+	return __atomic_load_n(&g.fail_epoch, __ATOMIC_ACQUIRE);
+}
+
+uint64_t
+sv_pool_replace_epoch(void)
+{
+	return __atomic_load_n(&g.replace_epoch, __ATOMIC_ACQUIRE);
 }
 
 /* ---------------------------------------------------------------- I/O */
@@ -811,6 +833,10 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 		SPDK_WARNLOG("nvx_vol: DEGRADED: %u pool disk(s) missing (first: disk %u); data on them cannot be read "
 			     "or written until the pool is opened with them again\n", rs.disks_missing, rs.missing_disk_id);
 	}
+	if (rs.disks_failed) {
+		SPDK_WARNLOG("nvx_vol: DEGRADED: %u pool disk(s) failed; replace them with nvx_pool_replace_disk\n",
+			     rs.disks_failed);
+	}
 	nvx_pool_get_uuid(g.pool, g.uuid);
 	g.stop = false;
 	g.writes_since_ckpt = 0;
@@ -854,6 +880,7 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	spdk_json_write_named_uint64(w, "generation", st.generation);
 	spdk_json_write_named_uint32(w, "disks", st.disks);
 	spdk_json_write_named_uint32(w, "disks_missing", st.disks_missing);
+	spdk_json_write_named_uint32(w, "disks_failed", st.disks_failed);
 	spdk_json_write_named_uint32(w, "volumes", st.volumes);
 	spdk_json_write_named_uint32(w, "extents_total", st.extents_total);
 	spdk_json_write_named_uint32(w, "extents_used", st.extents_used);
@@ -868,6 +895,7 @@ bdev_nvxvol_pool_open(const char *path, char *const *data_paths, size_t ndata, b
 	spdk_json_write_named_uint32(w, "journal_disk_id", rs.journal_disk_id);
 	spdk_json_write_named_uint32(w, "metadata_fallbacks", rs.meta_fallbacks);
 	spdk_json_write_named_uint32(w, "disks_missing", rs.disks_missing);
+	spdk_json_write_named_uint32(w, "disks_failed", rs.disks_failed);
 	spdk_json_write_named_uint32(w, "missing_disk_id", rs.missing_disk_id);
 	spdk_json_write_named_uint64(w, "grains_stale", rs.grains_stale);
 	spdk_json_write_object_end(w);
@@ -962,6 +990,7 @@ info_done(struct sv_work *w)
 	spdk_json_write_named_uint64(j, "extents_moved", st->extents_moved);
 	spdk_json_write_named_uint32(j, "drain_pending", ir->drain_pending);
 	spdk_json_write_named_uint32(j, "disks_missing", st->disks_missing);
+	spdk_json_write_named_uint32(j, "disks_failed", st->disks_failed);
 	spdk_json_write_named_uint64(j, "unmaps", st->unmaps);
 	spdk_json_write_named_uint64(j, "unmap_grains", st->unmap_grains);
 	spdk_json_write_named_uint64(j, "unmap_extents", st->unmap_extents);
@@ -985,8 +1014,9 @@ info_done(struct sv_work *w)
 		spdk_json_write_named_string(j, "label", d->label);
 		spdk_json_write_named_uint32(j, "extents_total", d->extents_total);
 		spdk_json_write_named_uint32(j, "extents_used", d->extents_used);
+		spdk_json_write_named_bool(j, "failed", d->failed);
 		spdk_json_write_named_string(j, "state", d->removed ? "removed" : d->missing ? "missing" :
-						    d->draining ? "draining" : "active");
+						    d->failed ? "failed" : d->draining ? "draining" : "active");
 		spdk_json_write_named_uint32(j, "data_extents", d->data_extents);
 		spdk_json_write_named_uint64(j, "read_ios", d->read_ios);
 		spdk_json_write_named_uint64(j, "write_ios", d->write_ios);
@@ -1303,6 +1333,171 @@ bdev_nvxvol_pool_remove_disk(uint16_t disk_id, bool wipe, struct spdk_jsonrpc_re
 	w->disk_id = disk_id;
 	w->snap = wipe;
 	submit(w, remove_run, remove_done, req);
+}
+
+/* pool_mark_disk_failed (M4.5d): isolate a bad disk and persist the failure. */
+static void
+mark_failed_run(struct sv_work *w)
+{
+	int rc = nvx_pool_batch_end(g.pool);
+
+	if (!rc) {
+		rc = nvx_pool_mark_disk_failed(g.pool, w->disk_id);
+	}
+	if (!rc) {
+		__atomic_fetch_add(&g.fail_epoch, 1, __ATOMIC_RELEASE);
+	}
+	w->rc = rc;
+	nvx_pool_batch_begin(g.pool);
+}
+
+static void
+mark_failed_done(struct sv_work *w)
+{
+	if (w->rc) {
+		send_err(w->arg, w->rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+
+		SPDK_WARNLOG("nvx_vol: disk %u marked failed: no I/O until it is replaced\n", w->disk_id);
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_named_bool(j, "failed", true);
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+	}
+	free(w);
+}
+
+void
+bdev_nvxvol_pool_mark_disk_failed(uint16_t disk_id, struct spdk_jsonrpc_request *req)
+{
+	struct sv_work *w;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	if (g.adding) {
+		send_err(req, -EBUSY);
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	w->disk_id = disk_id;
+	submit(w, mark_failed_run, mark_failed_done, req);
+}
+
+/* pool_replace_disk (M4.5d): open the new device, then swap it into the failed slot. */
+static void
+replace_run(struct sv_work *w)
+{
+	struct nvx_disk_info di[NVX_POOL_MAX_DISKS];
+	int n, rc = w->require_empty ? dev_ends_zero(&g.devs[g.ndevs]) : 0;
+
+	if (rc) {
+		w->rc = rc;
+		return;
+	}
+	rc = nvx_pool_batch_end(g.pool);
+	w->src_id = UINT64_MAX;
+	n = nvx_pool_list_disks(g.pool, di, NVX_POOL_MAX_DISKS);
+	for (int i = 0; i < n; i++) {
+		if (di[i].disk_id == w->disk_id && di[i].dev) {
+			for (uint32_t k = 0; k < g.ndevs; k++) {
+				if (&g.devs[k] == di[i].dev) {
+					w->src_id = k;
+				}
+			}
+		}
+	}
+	if (!rc) {
+		rc = nvx_pool_replace_disk(g.pool, w->disk_id, &g.devs[g.ndevs], w->name);
+	}
+	if (!rc) {
+		__atomic_fetch_add(&g.replace_epoch, 1, __ATOMIC_RELEASE);
+	}
+	w->rc = rc;
+	nvx_pool_batch_begin(g.pool);
+}
+
+static void
+replace_done(struct sv_work *w)
+{
+	if (w->rc) {
+		nvx_blkdev_close_file(&g.devs[g.ndevs]);
+		free(g.paths[g.ndevs]);
+		g.paths[g.ndevs] = NULL;
+		send_err(w->arg, w->rc);
+	} else {
+		struct spdk_json_write_ctx *j = spdk_jsonrpc_begin_result(w->arg);
+		const char *old_path = w->src_id != UINT64_MAX ? g.paths[w->src_id] : NULL;
+		const char *new_path = g.paths[g.ndevs];
+
+		SPDK_NOTICELOG("nvx_vol: disk %u replaced (%s -> %s); rebuild is up to the replicated volume layer\n",
+			       w->disk_id, old_path ? old_path : "no device", new_path);
+		g.ndevs++;
+		spdk_json_write_object_begin(j);
+		spdk_json_write_named_uint32(j, "disk_id", w->disk_id);
+		spdk_json_write_named_string(j, "path", new_path);
+		spdk_json_write_named_bool(j, "replaced", true);
+		spdk_json_write_object_end(j);
+		spdk_jsonrpc_end_result(w->arg, j);
+		if (w->src_id != UINT64_MAX) {
+			nvx_blkdev_close_file(&g.devs[w->src_id]);
+			free(g.paths[w->src_id]);
+			g.paths[w->src_id] = NULL; /* a hole: the member lives at the new slot */
+		}
+	}
+	g.adding = false;
+	free(w);
+}
+
+void
+bdev_nvxvol_pool_replace_disk(uint16_t disk_id, const char *path, const char *label, bool require_empty,
+			      struct spdk_jsonrpc_request *req)
+{
+	struct sv_work *w;
+	uint32_t k = g.ndevs;
+	int rc;
+
+	if (!g.open) {
+		send_err(req, -ENODEV);
+		return;
+	}
+	if (g.adding || k == NVX_POOL_MAX_DISKS) {
+		send_err(req, g.adding ? -EBUSY : -E2BIG);
+		return;
+	}
+	for (uint32_t i = 0; i < g.ndevs; i++) {
+		if (g.paths[i] && strcmp(g.paths[i], path) == 0) {
+			send_err(req, -EBUSY);
+			return;
+		}
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		send_err(req, -ENOMEM);
+		return;
+	}
+	rc = nvx_blkdev_open_file(&g.devs[k], path, 0, 0);
+	if (!rc && !(g.paths[k] = strdup(path))) {
+		nvx_blkdev_close_file(&g.devs[k]);
+		rc = -ENOMEM;
+	}
+	if (rc) {
+		send_err(req, rc);
+		free(w);
+		return;
+	}
+	g.adding = true;
+	w->disk_id = disk_id;
+	w->require_empty = require_empty;
+	snprintf(w->name, sizeof(w->name), "%s", label ? label : "");
+	submit(w, replace_run, replace_done, req);
 }
 
 /* vol_create */

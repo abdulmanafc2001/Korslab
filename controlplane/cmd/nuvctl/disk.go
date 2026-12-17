@@ -144,6 +144,49 @@ func diskRemove(c *cluster.Client, args []string) error {
 	return fmt.Errorf("disk %s on %s: not removed within %s (still draining? nuvctl disk list)", id, node, *wait)
 }
 
+// diskReplace asks a node's agent to put an empty disk into a failed member's slot and
+// waits for the replacement (the replicated volume layer rebuilds it afterwards).
+func diskReplace(ctx context.Context, c *cluster.Client, args []string) error {
+	fs := flag.NewFlagSet("disk replace", flag.ContinueOnError)
+	wait := fs.Duration("wait", 2*time.Minute, "wait this long for the agent (0: do not wait)")
+	pos, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 3 {
+		return fmt.Errorf("disk replace needs NODE, FAILED-DISK-ID and NEW-DISK-ID (see nuvctl disk list)")
+	}
+	node, oldID, newID := pos[0], pos[1], pos[2]
+	if err := c.RequestDiskReplace(ctx, node, oldID, newID); err != nil {
+		return err
+	}
+	fmt.Printf("disk %s on %s: replacement of %s requested\n", newID, node, oldID)
+	if *wait == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(*wait)
+	for time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		reqs, err := c.ListDiskClaims(wctx, node)
+		ds, err2 := c.ListDisks(wctx, node)
+		cancel()
+		if err != nil || err2 != nil {
+			continue
+		}
+		if r, ok := reqs[newID]; ok && r.Error != "" {
+			return fmt.Errorf("disk %s on %s was not replaced: %s", newID, node, r.Error)
+		}
+		for _, d := range ds {
+			if _, pending := reqs[newID]; d.ID == newID && !pending && d.State == schema.DiskMember {
+				fmt.Printf("disk %s on %s: replaced %s (%s)\n", newID, node, oldID, d.Reason)
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("disk %s on %s: replacement not done within %s (is the agent running?)", newID, node, *wait)
+}
+
 // diskAdd asks a node's agent to add one eligible disk to its pool and waits for it.
 func diskAdd(ctx context.Context, c *cluster.Client, args []string) error {
 	fs := flag.NewFlagSet("disk add", flag.ContinueOnError)

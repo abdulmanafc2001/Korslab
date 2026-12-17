@@ -55,6 +55,7 @@ type Pool struct {
 	DrainPending       uint32     `json:"drain_pending"`
 	DrainError         string     `json:"drain_error,omitempty"`
 	DisksMissing       uint32     `json:"disks_missing"`
+	DisksFailed        uint32     `json:"disks_failed"`
 	Unmaps             uint64     `json:"unmaps"`
 	UnmapGrains        uint64     `json:"unmap_grains"`
 	UnmapExtents       uint64     `json:"unmap_extents"`
@@ -75,7 +76,8 @@ type PoolDisk struct {
 	Label        string `json:"label"`
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
-	State        string `json:"state"`        // active, draining, missing or removed
+	Failed       bool   `json:"failed"`
+	State        string `json:"state"`        // active, draining, missing, failed or removed
 	DataExtents  uint32 `json:"data_extents"` // extents whose data is on this disk
 	ReadIOs      uint64 `json:"read_ios"`
 	WriteIOs     uint64 `json:"write_ios"`
@@ -90,6 +92,7 @@ type OpenResult struct {
 	ExtentsTotal uint32 `json:"extents_total"`
 	ExtentsUsed  uint32 `json:"extents_used"`
 	DisksMissing uint32 `json:"disks_missing"`
+	DisksFailed  uint32 `json:"disks_failed"`
 	Recovery     struct {
 		CheckpointGeneration uint64 `json:"checkpoint_generation"`
 		JournalBlocks        uint64 `json:"journal_blocks"`
@@ -101,6 +104,7 @@ type OpenResult struct {
 		JournalDiskID        uint32 `json:"journal_disk_id"`
 		MetadataFallbacks    uint32 `json:"metadata_fallbacks"`
 		DisksMissing         uint32 `json:"disks_missing"`
+		DisksFailed          uint32 `json:"disks_failed"`
 		MissingDiskID        uint32 `json:"missing_disk_id"`
 		GrainsStale          uint64 `json:"grains_stale"`
 	} `json:"recovery"`
@@ -124,4 +128,17 @@ type RemoveResult struct {
 type AddDiskResult struct {
 	DiskID     uint32 `json:"disk_id"`
 	MetaMirror bool   `json:"metadata_mirror"`
+}
+
+// ReplaceResult is the nvx_pool_replace_disk result.
+type ReplaceResult struct {
+	DiskID   uint32 `json:"disk_id"`
+	Path     string `json:"path"`
+	Replaced bool   `json:"replaced"`
+}
+
+// MarkFailedResult is the nvx_pool_mark_disk_failed result.
+type MarkFailedResult struct {
+	DiskID uint32 `json:"disk_id"`
+	Failed bool   `json:"failed"`
 }

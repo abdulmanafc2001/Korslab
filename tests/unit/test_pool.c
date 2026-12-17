@@ -2338,6 +2338,100 @@ test_pool_degraded(void)
 	free(mn);
 }
 
+/* A failed member returns -EIO, is persisted, and is replaced in its slot by a new disk. */
+static void
+test_pool_dead_disk(void)
+{
+	/* NVMe Tier 0 (4 slabs), SSD and HDD (1 slab each). */
+	static const uint64_t blocks[4] = { DISK_BLOCKS, 2ull * NVX_SLAB_BLOCKS + 1, 2ull * NVX_SLAB_BLOCKS + 1,
+					    2ull * NVX_SLAB_BLOCKS + 1 };
+	size_t img = 2ull * NVX_EXTENT_BLOCKS * BS;
+	uint8_t *hc = calloc(1, img), *nc = calloc(1, img), one[BS];
+	struct nvx_crashsim *cs[4];
+	struct nvx_blkdev dev[4], *d[3];
+	struct nvx_disk_info di[4];
+	struct nvx_recovery_stats rs;
+	struct nvx_pool_stats st;
+	struct nvx_pool *p;
+	struct nvx_rng r;
+	uint64_t cold, newv;
+	uint16_t hdd;
+
+	nvx_rng_seed(&r, 0xdead);
+	CU_ASSERT_FATAL(hc && nc);
+	for (int i = 0; i < 4; i++) {
+		cs[i] = nvx_crashsim_create(blocks[i]);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(cs[i]);
+		nvx_blkdev_from_crashsim(&dev[i], cs[i]);
+	}
+	CU_ASSERT_EQUAL_FATAL(nvx_format(&dev[0], &g_fmt, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_create(&dev[0]), 0);
+	CU_ASSERT_EQUAL_FATAL(open1(&dev[0], NULL, &p, NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[1], NVX_TIER_SSD, "ssd", NULL), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_pool_add_disk(p, &dev[2], NVX_TIER_HDD, "hdd", &hdd), 0);
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "cold", img, NVX_TIER_HDD, &cold), 0);
+	sv_write(p, cold, hc, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	CU_ASSERT_EQUAL(nvx_pool_checkpoint(p), 0);
+
+	/* Marking failed is durable and does not lose the pool. */
+	CU_ASSERT_EQUAL(nvx_pool_mark_disk_failed(p, hdd), 0);
+	CU_ASSERT_EQUAL(nvx_pool_failure_dirty(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_mark_disk_failed(p, hdd), 0);
+	CU_ASSERT_EQUAL(nvx_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[2].failed && !di[2].missing && di[2].dev == &dev[2]);
+	CU_ASSERT_EQUAL(nvx_vol_read(p, cold, 0, 1, one), -EIO);
+	memset(one, 0x33, BS);
+	CU_ASSERT_EQUAL(nvx_vol_write(p, cold, 0, 1, one, 0), -EIO);
+	CU_ASSERT_EQUAL(nvx_pool_drain_disk(p, hdd, 0), -ENODEV);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 2);
+	CU_ASSERT_EQUAL(st.disks_failed, 1);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+
+	/* Reopen without the failed disk and without allow_missing: a persisted failure is
+	 * already degraded, so the pool opens. */
+	d[0] = &dev[0];
+	d[1] = &dev[1];
+	d[2] = NULL;
+	CU_ASSERT_EQUAL_FATAL(open_some(d, 3, 0, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 2);
+	CU_ASSERT_EQUAL(rs.disks_failed, 1);
+	CU_ASSERT_EQUAL(nvx_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[2].failed && di[2].dev == NULL);
+
+	/* Replace it with an empty disk: same slot, same tier, same geometry. */
+	CU_ASSERT_EQUAL(nvx_pool_replace_disk(p, hdd, &dev[3], "hdd-new"), 0);
+	CU_ASSERT_EQUAL(nvx_pool_list_disks(p, di, 4), 3);
+	CU_ASSERT(di[2].disk_id == hdd && !di[2].failed && !di[2].missing && !di[2].removed);
+	CU_ASSERT(di[2].dev == &dev[3] && di[2].media_tier == NVX_TIER_HDD);
+	CU_ASSERT(di[2].extents_total > 0);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.disks, 3);
+	CU_ASSERT_EQUAL(st.disks_failed, 0);
+	CU_ASSERT_EQUAL(nvx_pool_check(p), 0);
+	/* A healthy disk cannot be replaced again. */
+	CU_ASSERT_EQUAL(nvx_pool_replace_disk(p, hdd, &dev[2], "old"), -EINVAL);
+
+	/* New data on the replaced disk works and survives a reopen. */
+	CU_ASSERT_EQUAL_FATAL(nvx_vol_create_tier(p, "fresh", img, NVX_TIER_HDD, &newv), 0);
+	sv_write(p, newv, nc, &r, 0, 2 * NVX_EXTENT_BLOCKS);
+	CU_ASSERT(sv_same(p, newv, nc, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+
+	d[2] = &dev[3];
+	CU_ASSERT_EQUAL_FATAL(open_some(d, 3, 0, &p, &rs), 0);
+	CU_ASSERT_EQUAL(rs.disks, 3);
+	CU_ASSERT_EQUAL(rs.disks_failed, 0);
+	CU_ASSERT(sv_same(p, newv, nc, 0, 2 * NVX_EXTENT_BLOCKS));
+	CU_ASSERT_EQUAL(nvx_pool_close(p), 0);
+	for (int i = 0; i < 4; i++) {
+		nvx_crashsim_destroy(cs[i]);
+	}
+	free(hc);
+	free(nc);
+}
+
 /* ================================================================ pool: crash torture */
 struct vread {
 	struct nvx_pool *p;
@@ -3018,6 +3112,7 @@ main(void)
 	CU_add_test(s, "pool: TRIM of blocks, grains and extents; snapshots kept; replay", test_pool_trim);
 	CU_add_test(s, "pool: background flattening frees parents after a snapshot delete", test_pool_bg_flatten);
 	CU_add_test(s, "pool: degraded open without a data disk, then whole again", test_pool_degraded);
+	CU_add_test(s, "pool: failed disk is isolated and replaced in its slot", test_pool_dead_disk);
 	CU_add_test(s, "pool: crash torture (acceptance)", test_pool_crash_torture);
 	CU_add_test(s, "pool: crash torture, 3 disks (NVMe + SSD + HDD)", test_pool_crash_torture_multidisk);
 	CU_add_test(s, "pool: crash torture with snapshots and clones, 3 disks", test_pool_crash_torture_snapshots);

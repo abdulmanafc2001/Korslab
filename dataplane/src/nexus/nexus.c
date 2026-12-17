@@ -1574,6 +1574,38 @@ nvx_nexus_rejoin_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 	return 0;
 }
 
+static int
+nvx_nexus_rejoin_full_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	struct nx_member *mem;
+	uint32_t k;
+	int rc;
+
+	mem = find_member(n, pg, id, &k);
+	if (!mem) {
+		return -ENOENT;
+	}
+	if (mem->state == NVX_NEXUS_IN_SYNC) {
+		rc = commit_pg(n, pg, 1u << k, 0);
+		if (rc) {
+			return rc;
+		}
+	}
+	mem->state = NVX_NEXUS_REBUILDING;
+	mem->fresh = false;
+	mem->all_degraded = true;
+	mem->degraded = 0;
+	if (n->persist && n->started) {
+		uint32_t failed = hdr_put(n, 0);
+
+		if (failed) {
+			n->bad |= failed;
+			return settle(n);
+		}
+	}
+	return settle(n);
+}
+
 /* ---------------------------------------------------------------- routing */
 static bool
 in_range(const struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
@@ -3252,6 +3284,20 @@ nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 	}
 	excl_begin(n);
 	rc = nvx_nexus_rejoin_impl(n, pg, id);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_rejoin_full(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_rejoin_full_impl(n, pg, id);
 	excl_end(n);
 	return rc;
 }

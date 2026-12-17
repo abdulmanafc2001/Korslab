@@ -24,10 +24,11 @@ enum {
 
 /* Member state in disk_rec_t.flags, next to the superblock flags (enum nvx_sb_flags). */
 enum {
+	DREC_FAILED    = 0x10,  /* failed member: no device I/O, data needs a replacement + rebuild */
 	DREC_DRAIN_ANY = 0x20,  /* draining may move extents to another tier */
 	DREC_DRAINING  = 0x40,  /* no new extents; the drain moves its data to other disks */
 	DREC_REMOVED   = 0x80,  /* drained and removed: no device, ids kept (data elsewhere) */
-	DREC_STATE     = 0xe0,
+	DREC_STATE     = 0xf0,
 };
 #define MOVE_CKPT 256u   /* checkpoint after this many moves: bounds the recovery rescan (1 GiB) */
 
@@ -124,8 +125,9 @@ struct pdisk {
 	uint8_t *bir_dirty;       /* bit per BIR page */
 	int unflushed;            /* data written since this disk's last flush */
 	uint64_t read_ios, write_ios, flushes;
-	uint8_t state;            /* 0, DREC_DRAINING or DREC_REMOVED (| DREC_DRAIN_ANY) */
+	uint8_t state;            /* 0, DREC_FAILED, DREC_DRAINING or DREC_REMOVED (| DREC_DRAIN_ANY) */
 	uint8_t missing;          /* degraded open: a member that was not passed in (no device, no BIR) */
+	uint8_t failed;           /* I/O error or health check: no device use until replaced */
 };
 
 struct nvx_pool {
@@ -146,6 +148,8 @@ struct nvx_pool {
 	 */
 	uint64_t *stale;
 	uint32_t nmissing;        /* members that are missing (degraded) */
+	uint32_t nfailed;         /* members marked failed (no I/O, until replaced) */
+	int fail_dirty;           /* a failure was auto-detected and not yet checkpointed */
 	struct nvx_journal j;
 	struct vol vols[NVX_MAX_VOLUMES];
 	uint32_t nvols;
@@ -337,6 +341,58 @@ disk_flush(struct pdisk *d)
 	return rc;
 }
 
+static int
+disk_index(const struct nvx_pool *p, const struct pdisk *d)
+{
+	for (uint32_t i = 0; i < p->ndisks; i++) {
+		if (&p->d[i] == d) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static int
+disk_is_meta(const struct nvx_pool *p, uint32_t i)
+{
+	return i == 0 || (p->d[i].sb.flags & NVX_SB_TIER0) != 0;
+}
+
+/*
+ * Mark a member failed: stop all I/O to it, never allocate there again, and remember
+ * that the member table must be checkpointed. The Tier 0 disk and the metadata mirror
+ * stay fatal (-EIO): losing either loses the checkpoints or journal.
+ */
+static int
+mark_failed_internal(struct nvx_pool *p, uint32_t i)
+{
+	struct pdisk *d = &p->d[i];
+
+	if (disk_is_meta(p, i)) {
+		p->failed = 1;
+		return -EIO;
+	}
+	if (d->failed) {
+		return 0;
+	}
+	d->failed = 1;
+	d->state = (uint8_t)((d->state & ~(DREC_DRAINING | DREC_DRAIN_ANY)) | DREC_FAILED);
+	p->ett.d[i].noalloc = 1;
+	p->nfailed++;
+	p->fail_dirty = 1;
+	return 0;
+}
+
+static void
+io_failed(struct nvx_pool *p, struct pdisk *d)
+{
+	int i = disk_index(p, d);
+
+	if (i < 0 || mark_failed_internal(p, (uint32_t)i)) {
+		p->failed = 1;
+	}
+}
+
 /* ---------------------------------------------------------------- metadata members */
 /* Flush every member that holds the journal and checkpoints. */
 static int
@@ -420,41 +476,69 @@ setup_meta(struct nvx_pool *p)
 	return 0;
 }
 
-/* Flush every disk with data writes not yet flushed. */
+/* Flush every disk with data writes not yet flushed. A failed data disk is skipped. */
 static int
 flush_data(struct nvx_pool *p)
 {
-	for (uint32_t i = 0; i < p->ndisks; i++) {
-		if (p->d[i].unflushed) {
-			int rc = disk_flush(&p->d[i]);
+	int first = 0;
 
-			if (rc) {
-				p->failed = 1;
-				return rc;
-			}
+	for (uint32_t i = 0; i < p->ndisks; i++) {
+		struct pdisk *d = &p->d[i];
+		int rc;
+
+		if (d->missing || d->failed || !d->unflushed) {
+			continue;
 		}
+		rc = disk_flush(d);
+		if (!rc) {
+			continue;
+		}
+		if (disk_is_meta(p, i)) {
+			p->failed = 1;
+			return rc;
+		}
+		mark_failed_internal(p, i);
+		first = first ? first : rc;
 	}
-	return 0;
+	return first;
 }
 
 static int
-data_write(struct pdisk *d, uint64_t lba, uint32_t n, const void *buf)
+data_write(struct nvx_pool *p, struct pdisk *d, uint64_t lba, uint32_t n, const void *buf)
 {
+	int rc;
+
+	if (d->missing || d->failed) {
+		return -EIO;
+	}
 	d->unflushed = 1;
 	d->write_ios++;
-	return d->dev->write(d->dev->ctx, lba, n, buf);
+	rc = d->dev->write(d->dev->ctx, lba, n, buf);
+	if (rc) {
+		io_failed(p, d);
+	}
+	return rc;
 }
 
 /* Zero data blocks: same durability as data_write (the next flush). */
 static int
-data_zero(struct pdisk *d, uint64_t lba, uint32_t n)
+data_zero(struct nvx_pool *p, struct pdisk *d, uint64_t lba, uint32_t n)
 {
+	int rc;
+
 	if (n == 0) {
 		return 0;
 	}
+	if (d->missing || d->failed) {
+		return -EIO;
+	}
 	d->unflushed = 1;
 	d->write_ios++;
-	return nvx_blkdev_write_zeroes(d->dev, lba, n);
+	rc = nvx_blkdev_write_zeroes(d->dev, lba, n);
+	if (rc) {
+		io_failed(p, d);
+	}
+	return rc;
 }
 
 /*
@@ -475,8 +559,9 @@ attach_member(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t
 	d->dev = dev;
 	d->sb = *sb;
 	d->state = state;
-	if (!(state & DREC_REMOVED) && dev != &removed_dev) {
-		nvx_sb_to_layout(sb, &d->l);
+	d->failed = (state & DREC_FAILED) != 0;
+	nvx_sb_to_layout(sb, &d->l);
+	if (!(state & (DREC_REMOVED | DREC_FAILED)) && dev != &removed_dev) {
 		d->bir = aligned_alloc(NVX_BLOCK_SIZE, d->l.bir_blocks * NVX_BLOCK_SIZE);
 		d->bir_dirty = calloc(div_up(d->l.bir_blocks, 8), 1);
 		if (!d->bir || !d->bir_dirty) {
@@ -511,9 +596,10 @@ attach_member(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t
 	memset(&p->dirty[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
 	memset(&p->touched[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
 	memset(&p->stale[p->ett.d[idx].base], 0, (size_t)p->ett.d[idx].n * sizeof(uint64_t));
-	d->missing = !(state & DREC_REMOVED) && dev == &removed_dev;
+	d->missing = !(state & (DREC_REMOVED | DREC_FAILED)) && dev == &removed_dev;
 	p->nmissing += d->missing;
-	p->ett.d[idx].noalloc = (state & (DREC_DRAINING | DREC_REMOVED)) != 0 || d->missing;
+	p->nfailed += d->failed;
+	p->ett.d[idx].noalloc = (state & (DREC_DRAINING | DREC_REMOVED | DREC_FAILED)) != 0 || d->missing;
 	p->ndisks++;
 	return 0;
 nomem:
@@ -535,6 +621,8 @@ attach_disk(struct nvx_pool *p, struct nvx_blkdev *dev, const nvx_superblock_t *
 static int
 attach_absent(struct nvx_pool *p, const disk_rec_t *r)
 {
+	struct nvx_format_opts fo = { 0 };
+	struct nvx_layout l;
 	nvx_superblock_t sb;
 
 	memset(&sb, 0, sizeof(sb));
@@ -543,10 +631,27 @@ attach_absent(struct nvx_pool *p, const disk_rec_t *r)
 	sb.disk_id = r->disk_id;
 	sb.media_tier = r->media_tier;
 	sb.flags = r->flags & (uint8_t)~DREC_STATE;
+	sb.block_size = NVX_BLOCK_SIZE;
+	sb.slab_blocks = NVX_SLAB_BLOCKS;
 	sb.disk_blocks = r->disk_blocks;
 	sb.data_start = r->data_start;
 	sb.nslabs = r->nslabs;
-	snprintf(sb.label, sizeof(sb.label), (r->flags & DREC_REMOVED) ? "(removed)" : "(missing)");
+	/* Absent members are data disks: rebuild the full layout from their geometry. */
+	if (nvx_layout_compute(r->disk_blocks, &fo, &l) == 0 && l.data_start == r->data_start &&
+	    l.nslabs == r->nslabs) {
+		sb.bir_start = l.bir_start;
+		sb.bir_blocks = l.bir_blocks;
+		sb.smap_a_start = l.smap_a_start;
+		sb.smap_b_start = l.smap_b_start;
+		sb.smap_blocks = l.smap_blocks;
+		sb.journal_start = l.journal_start;
+		sb.journal_blocks = l.journal_blocks;
+		sb.meta_start = l.meta_start;
+		sb.meta_blocks = l.meta_blocks;
+		sb.reactors = l.reactors;
+	}
+	snprintf(sb.label, sizeof(sb.label), (r->flags & DREC_REMOVED) ? "(removed)" :
+		 (r->flags & DREC_FAILED) ? "(failed)" : "(missing)");
 	return attach_member(p, &removed_dev, &sb, r->flags & DREC_STATE);
 }
 
@@ -562,6 +667,7 @@ detach_last_disk(struct nvx_pool *p)
 	free(d->bir);
 	free(d->bir_dirty);
 	p->nmissing -= d->missing;
+	p->nfailed -= d->failed;
 	memset(d, 0, sizeof(*d));
 	p->ndisks--;
 }
@@ -659,12 +765,14 @@ grain_src(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g, nvx_ett_entry_t **
 	return 0;
 }
 
-/* Degraded open: 1 if e or an extent of its parent chain has its data on a missing member. */
+/* Degraded open: 1 if e or an extent of its parent chain has its data on an unavailable member. */
 static int
 chain_missing(struct nvx_pool *p, const nvx_ett_entry_t *e)
 {
 	for (uint32_t hop = 0; e && hop <= NVX_COW_MAX_DEPTH; hop++) {
-		if (ext_disk(p, e)->missing) {
+		struct pdisk *d = ext_disk(p, e);
+
+		if (d->missing || d->failed) {
 			return 1;
 		}
 		e = e->parent_extent_id ? nvx_ett_get(&p->ett, e->parent_extent_id) : NULL;
@@ -1008,17 +1116,47 @@ nvx_pool_checkpoint(struct nvx_pool *p)
 		return -EIO;
 	}
 	select_carry(p);
-	/* 1. Everything acknowledged so far, data (all disks) and journal, becomes durable. */
+	/*
+	 * 1. Everything acknowledged so far, data (all usable disks) and journal, becomes
+	 * durable. A data disk that fails here is marked failed and skipped: the failure
+	 * itself is what this checkpoint must persist.
+	 */
 	rc = nvx_journal_commit(&p->j);
 	for (uint32_t i = 0; i < p->ndisks && !rc; i++) {
-		rc = disk_flush(&p->d[i]);
+		struct pdisk *d = &p->d[i];
+		int e;
+
+		if (d->missing || d->failed) {
+			continue;
+		}
+		e = disk_flush(d);
+		if (e) {
+			if (disk_is_meta(p, i)) {
+				rc = e;
+			} else {
+				mark_failed_internal(p, i);
+			}
+		}
 	}
 	/* 2. BIR pages now match the data on disk (written in place on each disk). */
 	for (uint32_t i = 0; i < p->ndisks && !rc; i++) {
-		rc = bir_flush_pages(&p->d[i]);
+		struct pdisk *d = &p->d[i];
+		int e;
+
+		if (!d->bir || d->missing || d->failed) {
+			continue;
+		}
+		e = bir_flush_pages(d);
 		/* The header (on Tier 0) must not become durable before other disks' BIR pages. */
-		if (!rc && i > 0) {
-			rc = disk_flush(&p->d[i]);
+		if (!e && i > 0) {
+			e = disk_flush(d);
+		}
+		if (e) {
+			if (disk_is_meta(p, i)) {
+				rc = e;
+			} else {
+				mark_failed_internal(p, i);
+			}
 		}
 	}
 	/* 3. Image to the inactive slot, flush, header, flush. */
@@ -1050,6 +1188,7 @@ nvx_pool_checkpoint(struct nvx_pool *p)
 	}
 	nvx_ett_release_deferred(&p->ett);
 	p->moves_since_ckpt = 0;
+	p->fail_dirty = 0;
 	p->st.checkpoints++;
 	return 0;
 }
@@ -1392,7 +1531,7 @@ rescan_dirty(struct nvx_pool *p, uint64_t *grains)
 			continue;
 		}
 		d = ext_disk(p, e);
-		if (d->missing) {
+		if (d->missing || d->failed) {
 			/* Its BIR cannot be fixed now: carried until the member is back. */
 			p->stale[i] |= m;
 			continue;
@@ -1449,6 +1588,7 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 	*bad_image = 0;
 	rs->missing_disk_id = 0;
 	rs->disks_missing = 0;
+	rs->disks_failed = 0;
 	for (uint32_t i = 0; i < nc; i++) {
 		c[i].member = 0;
 	}
@@ -1459,7 +1599,8 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 	c[t0].member = 1;
 	p->d[0].state = h->disks[0].flags & DREC_STATE;
 	if (p->d[0].state) {
-		rc = -EUCLEAN; /* the Tier 0 disk is never drained or removed */
+		/* The Tier 0 disk is never drained, removed or failed. */
+		rc = (h->disks[0].flags & DREC_FAILED) ? -ENODEV : -EUCLEAN;
 		goto fail;
 	}
 	for (uint32_t k = 1; k < h->ndisks; k++) {
@@ -1475,6 +1616,19 @@ open_from_hdr(struct candidate *c, uint32_t nc, uint32_t t0, uint32_t leg, const
 			if (rc) {
 				goto fail;
 			}
+			continue;
+		}
+		if (r->flags & DREC_FAILED) {
+			/* A metadata copy cannot be failed: the pool needs it. */
+			if (r->flags & NVX_SB_TIER0) {
+				rc = -ENODEV;
+				goto fail;
+			}
+			rc = attach_absent(p, r);
+			if (rc) {
+				goto fail;
+			}
+			rs->disks_failed++;
 			continue;
 		}
 		for (i = 0; i < nc; i++) {
@@ -1693,7 +1847,7 @@ nvx_pool_open(struct nvx_blkdev *const *devs, uint32_t ndevs, const struct nvx_p
 	rs->checkpoint_generation = p->generation;
 	rs->disks = 0;
 	for (uint32_t i = 0; i < p->ndisks; i++) {
-		rs->disks += !(p->d[i].state & DREC_REMOVED) && !p->d[i].missing;
+		rs->disks += !(p->d[i].state & DREC_REMOVED) && !p->d[i].missing && !p->d[i].failed;
 	}
 	rs->disks_ignored = ndevs - rs->disks;
 
@@ -1807,9 +1961,10 @@ nvx_pool_get_stats(const struct nvx_pool *p, struct nvx_pool_stats *st)
 	st->journal_ring_blocks = p->j.ring_blocks;
 	st->disks = 0;
 	for (uint32_t i = 0; i < p->ndisks; i++) {
-		st->disks += !(p->d[i].state & DREC_REMOVED) && !p->d[i].missing;
+		st->disks += !(p->d[i].state & DREC_REMOVED) && !p->d[i].missing && !p->d[i].failed;
 	}
 	st->disks_missing = p->nmissing;
+	st->disks_failed = p->nfailed;
 	st->flatten_pending = nvx_pool_flatten_pending(p);
 }
 
@@ -1941,8 +2096,9 @@ nvx_pool_list_disks(const struct nvx_pool *p, struct nvx_disk_info *out, int max
 		o->read_ios = d->read_ios;
 		o->write_ios = d->write_ios;
 		o->flushes = d->flushes;
-		o->dev = (d->state & DREC_REMOVED) || d->missing ? NULL : d->dev;
+		o->dev = (d->state & DREC_REMOVED) || d->missing || d->dev == &removed_dev ? NULL : d->dev;
 		o->missing = d->missing;
+		o->failed = d->failed;
 		o->draining = (d->state & DREC_DRAINING) != 0;
 		o->removed = (d->state & DREC_REMOVED) != 0;
 		o->data_extents = nvx_ett_disk_data(ed);
@@ -2500,7 +2656,7 @@ check_io(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, struct v
 static int
 range_missing(struct nvx_pool *p, struct vol *v, uint64_t lba, uint32_t n)
 {
-	if (!p->nmissing) {
+	if (!p->nmissing && !p->nfailed) {
 		return 0;
 	}
 	for (uint64_t lext = lba / NVX_EXTENT_BLOCKS; lext <= (lba + n - 1) / NVX_EXTENT_BLOCKS; lext++) {
@@ -2541,6 +2697,30 @@ nvx_pool_read_done(struct nvx_pool *p, int rc)
 	return rc;
 }
 
+/*
+ * Owner thread: account a segment result. A device read error on a data disk marks
+ * that disk failed (the read still returns -EIO); a CRC mismatch means the data is
+ * damaged, not that the disk is dead. The public nvx_pool_read_done stays disk-less.
+ */
+static int
+read_seg_done(struct nvx_pool *p, const struct nvx_read_seg *s, int rc)
+{
+	int dev_err = rc == -EIO;
+
+	if (rc == -EBADMSG) {
+		p->st.crc_errors++;
+		rc = -EIO;
+	}
+	if (dev_err && s->dev != &removed_dev) {
+		int i = nvx_ett_disk_index(&p->ett, s->disk_id);
+
+		if (i >= 0 && !p->d[i].failed && !p->d[i].missing) {
+			mark_failed_internal(p, (uint32_t)i);
+		}
+	}
+	return rc;
+}
+
 /* Blocks [off, off + n) of extent e (its own blocks), verified against the BIR. */
 static int
 read_checked(struct nvx_pool *p, const nvx_ett_entry_t *e, uint64_t off, uint32_t n, void *buf)
@@ -2548,12 +2728,13 @@ read_checked(struct nvx_pool *p, const nvx_ett_entry_t *e, uint64_t off, uint32_
 	struct pdisk *d = ext_disk(p, e);
 	struct nvx_read_seg s;
 
-	if (d->missing) {
-		return -EIO; /* degraded open: its data is on a member that is not here */
+	if (d->missing || d->failed) {
+		return -EIO; /* its data is on a member that is not usable */
 	}
-	s = (struct nvx_read_seg){ d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf };
+	s = (struct nvx_read_seg){ d->dev, e->phys_ref + off, n, &d->bir[e->phys_ref + off], buf,
+				   d->sb.disk_id };
 	d->read_ios++;
-	return nvx_pool_read_done(p, nvx_read_seg_run(&s));
+	return read_seg_done(p, &s, nvx_read_seg_run(&s));
 }
 
 static int
@@ -2584,8 +2765,8 @@ read_plan(struct nvx_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf
 			uint64_t phys = e->phys_ref + off;
 			struct nvx_read_seg *last = *nsegs ? &segs[*nsegs - 1] : NULL;
 
-			if (d->missing) {
-				return -EIO; /* degraded open: its data is on a member that is not here */
+			if (d->missing || d->failed) {
+				return -EIO; /* its data is on a member that is not usable */
 			}
 			if (last && last->dev == d->dev && last->phys + last->n == phys &&
 			    (uint8_t *)last->buf + (size_t)last->n * NVX_BLOCK_SIZE == out) {
@@ -2594,7 +2775,8 @@ read_plan(struct nvx_pool *p, struct vol *v, uint64_t lba, uint32_t n, void *buf
 				if (*nsegs >= max) {
 					return -ENOSPC;
 				}
-				segs[(*nsegs)++] = (struct nvx_read_seg){ d->dev, phys, cnt, &d->bir[phys], out };
+				segs[(*nsegs)++] = (struct nvx_read_seg){ d->dev, phys, cnt, &d->bir[phys], out,
+									 d->sb.disk_id };
 				d->read_ios++;
 			}
 		}
@@ -2637,7 +2819,7 @@ nvx_vol_read(struct nvx_pool *p, uint64_t vol_id, uint64_t lba, uint32_t n, void
 
 		rc = read_plan(p, v, lba, cnt, out, segs, NVX_READ_SEGS_MAX(NVX_EXTENT_BLOCKS), &nsegs);
 		for (uint32_t i = 0; rc == 0 && i < nsegs; i++) {
-			rc = nvx_pool_read_done(p, nvx_read_seg_run(&segs[i]));
+			rc = read_seg_done(p, &segs[i], nvx_read_seg_run(&segs[i]));
 		}
 		if (rc) {
 			return rc;
@@ -2669,12 +2851,11 @@ own_grain_from_chain(struct nvx_pool *p, nvx_ett_entry_t *e, uint32_t g, int *co
 	if (rc) {
 		return rc;
 	}
-	rc = data_write(d, glba, NVX_GRAIN_BLOCKS, p->grain);
+	rc = data_write(p, d, glba, NVX_GRAIN_BLOCKS, p->grain);
 	if (!rc) {
 		rc = pend_owned(p, e->extent_id, (uint16_t)g);
 	}
 	if (rc) {
-		p->failed = 1;
 		return rc;
 	}
 	for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
@@ -2893,6 +3074,16 @@ finalize_owned(struct nvx_pool *p)
 	}
 	/* A checkpoint inside jappend clears the list: its image already covers the rest. */
 	for (uint32_t i = 0; i < p->npend; i++) {
+		nvx_ett_entry_t *e = nvx_ett_get(&p->ett, p->pend[i].extent_id);
+		struct pdisk *d;
+
+		if (!e) {
+			continue;
+		}
+		d = ext_disk(p, e);
+		if (d->missing || d->failed) {
+			continue; /* data on an unavailable disk cannot be flushed */
+		}
 		rc = jappend(p, J_OWN, p->pend[i].extent_id, 0, p->pend[i].grain, 0, 0);
 		if (rc) {
 			return rc;
@@ -2930,9 +3121,17 @@ nvx_pool_batch_begin(struct nvx_pool *p)
 int
 nvx_pool_batch_end(struct nvx_pool *p)
 {
+	int rc;
+
 	p->batch = 0;
 	if (p->failed) {
 		return -EIO;
+	}
+	if (p->fail_dirty) {
+		rc = nvx_pool_checkpoint(p);
+		if (rc) {
+			return rc;
+		}
 	}
 	return p->npend >= PEND_MAX ? finalize_owned(p) : 0;
 }
@@ -3080,22 +3279,21 @@ nvx_vol_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 				}
 			}
 			if (fresh) {
-				rc = data_write(d, glba + boff, cnt, in);
+				rc = data_write(p, d, glba + boff, cnt, in);
 				if (!rc) {
-					rc = data_zero(d, glba, boff);
+					rc = data_zero(p, d, glba, boff);
 				}
 				if (!rc) {
-					rc = data_zero(d, glba + boff + cnt, NVX_GRAIN_BLOCKS - boff - cnt);
+					rc = data_zero(p, d, glba + boff + cnt, NVX_GRAIN_BLOCKS - boff - cnt);
 				}
 				p->st.grain_zero_fills++;
 			} else {
-				rc = data_write(d, glba, NVX_GRAIN_BLOCKS, data);
+				rc = data_write(p, d, glba, NVX_GRAIN_BLOCKS, data);
 			}
 			if (!rc) {
 				rc = pend_owned(p, extent_id, (uint16_t)g);
 			}
 			if (rc) {
-				p->failed = 1;
 				return rc;
 			}
 			for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
@@ -3126,9 +3324,8 @@ nvx_vol_write(struct nvx_pool *p, uint64_t vol_id, uint64_t lba0, uint32_t n0, c
 			if (rc < 0 || (rc == 1 && (rc = sync_journal(p)) != 0)) {
 				return rc;
 			}
-			rc = data_write(d, phys, cnt, in);
+			rc = data_write(p, d, phys, cnt, in);
 			if (rc) {
-				p->failed = 1;
 				return rc;
 			}
 			p->touched[extent_id - 1] |= bit;
@@ -3389,7 +3586,7 @@ flatten_candidate(struct nvx_pool *p, const nvx_ett_entry_t *e)
 		return 0;
 	}
 	par = nvx_ett_get(&p->ett, e->parent_extent_id);
-	if (!par || (p->nmissing && chain_missing(p, e))) {
+	if (!par || ((p->nmissing || p->nfailed) && chain_missing(p, e))) {
 		return 0;
 	}
 	return par->refcount == 1 || __builtin_popcountll(e->owned_grains | e->zeroed_grains) >= (int)FLATTEN_OWNED;
@@ -3447,6 +3644,128 @@ member_index(struct nvx_pool *p, uint16_t disk_id)
 	return i < 0 || (p->d[i].state & DREC_REMOVED) ? -ENOENT : i;
 }
 
+int
+nvx_pool_mark_disk_failed(struct nvx_pool *p, uint16_t disk_id)
+{
+	int i = member_index(p, disk_id);
+	int rc;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch) {
+		return -EINVAL;
+	}
+	if (i < 0) {
+		return i;
+	}
+	if (p->d[i].missing) {
+		return -ENODEV;
+	}
+	if (p->d[i].failed) {
+		return 0;
+	}
+	rc = mark_failed_internal(p, (uint32_t)i);
+	if (rc) {
+		return rc;
+	}
+	return nvx_pool_checkpoint(p);
+}
+
+int
+nvx_pool_failure_dirty(const struct nvx_pool *p)
+{
+	return p->fail_dirty;
+}
+
+int
+nvx_pool_replace_disk(struct nvx_pool *p, uint16_t disk_id, struct nvx_blkdev *dev, const char *label)
+{
+	int i = member_index(p, disk_id), was_failed, was_missing;
+	struct pdisk *d;
+	struct nvx_format_opts o = { 0 };
+	nvx_superblock_t sb;
+	struct nvx_layout l;
+	uint32_t *bir;
+	uint8_t *bir_dirty;
+	int rc;
+
+	if (p->failed) {
+		return -EIO;
+	}
+	if (p->batch || !dev) {
+		return -EINVAL;
+	}
+	if (i < 0) {
+		return i;
+	}
+	d = &p->d[i];
+	if (i == 0 || (d->sb.flags & NVX_SB_TIER0)) {
+		return -EBUSY; /* metadata lives there */
+	}
+	if (!d->failed && !d->missing) {
+		return -EINVAL;
+	}
+	if (dev->num_blocks < d->sb.disk_blocks) {
+		return -ENOSPC;
+	}
+	for (uint32_t k = 0; k < p->ndisks; k++) {
+		if (p->d[k].dev == dev) {
+			return -EBUSY;
+		}
+	}
+	memcpy(o.pool_uuid, T0(p)->sb.pool_uuid, 16);
+	o.disk_id = disk_id;
+	o.media_tier = d->sb.media_tier;
+	o.label = label;
+	o.geometry = &d->l;
+	rc = nvx_format(dev, &o, &sb);
+	if (rc) {
+		return rc;
+	}
+	nvx_sb_to_layout(&sb, &l);
+	bir = aligned_alloc(NVX_BLOCK_SIZE, l.bir_blocks * NVX_BLOCK_SIZE);
+	bir_dirty = calloc(div_up(l.bir_blocks, 8), 1);
+	if (!bir || !bir_dirty) {
+		free(bir);
+		free(bir_dirty);
+		return -ENOMEM;
+	}
+	memset(bir, 0, l.bir_blocks * NVX_BLOCK_SIZE);
+	was_failed = d->failed;
+	was_missing = d->missing;
+	free(d->bir);
+	free(d->bir_dirty);
+	d->bir = bir;
+	d->bir_dirty = bir_dirty;
+	d->dev = dev;
+	d->sb = sb;
+	d->l = l;
+	d->state = 0;
+	d->failed = 0;
+	d->missing = 0;
+	d->unflushed = 0;
+	d->read_ios = d->write_ios = d->flushes = 0;
+	p->nfailed -= (uint32_t)was_failed;
+	p->nmissing -= (uint32_t)was_missing;
+	p->ett.d[i].noalloc = 0;
+	/* The old member's data is gone: forget its dirty/stale grains. */
+	for (uint32_t s = 0; s < p->ett.n; s++) {
+		const nvx_ett_entry_t *e = &p->ett.e[s];
+		int hit = nvx_ett_slot_disk(&p->ett, s) == (uint32_t)i;
+
+		if (!hit && (e->flags & NVX_ETT_VALID)) {
+			hit = nvx_ett_data_disk(&p->ett, e) == (uint32_t)i;
+		}
+		if (hit) {
+			p->dirty[s] = 0;
+			p->touched[s] = 0;
+			p->stale[s] = 0;
+		}
+	}
+	return nvx_pool_checkpoint(p);
+}
+
 /* Write the member table (and everything else) with member i in state st; undone on failure. */
 static int
 set_state(struct nvx_pool *p, uint32_t i, uint8_t st)
@@ -3455,7 +3774,8 @@ set_state(struct nvx_pool *p, uint32_t i, uint8_t st)
 	int rc;
 
 	p->d[i].state = st;
-	p->ett.d[i].noalloc = (st & (DREC_DRAINING | DREC_REMOVED)) != 0 || p->d[i].missing;
+	p->ett.d[i].noalloc = (st & (DREC_DRAINING | DREC_REMOVED | DREC_FAILED)) != 0 ||
+			      p->d[i].missing || p->d[i].failed;
 	rc = nvx_pool_checkpoint(p);
 	if (rc) {
 		p->d[i].state = old;
@@ -3524,9 +3844,8 @@ move_extent(struct nvx_pool *p, uint64_t id, uint32_t dest)
 		if (rc) {
 			goto undo; /* a bad block stays where it is: the drain stops here */
 		}
-		rc = data_write(dd, to + off, NVX_GRAIN_BLOCKS, p->grain);
+		rc = data_write(p, dd, to + off, NVX_GRAIN_BLOCKS, p->grain);
 		if (rc) {
-			p->failed = 1;
 			goto undo;
 		}
 		for (uint32_t b = 0; b < NVX_GRAIN_BLOCKS; b++) {
@@ -3536,7 +3855,7 @@ move_extent(struct nvx_pool *p, uint64_t id, uint32_t dest)
 	/* The copy is durable before the record that points reads and writes at it. */
 	rc = disk_flush(dd);
 	if (rc) {
-		p->failed = 1;
+		io_failed(p, dd);
 		goto undo;
 	}
 	rc = jappend(p, J_MOVE, id, 0, dd->sb.disk_id, to, 0);
@@ -3570,7 +3889,7 @@ nvx_pool_drain_pending(const struct nvx_pool *p)
 	uint32_t n = 0;
 
 	for (uint32_t i = 0; i < p->ndisks; i++) {
-		if ((p->d[i].state & DREC_DRAINING) && !p->d[i].missing) {
+		if ((p->d[i].state & DREC_DRAINING) && !p->d[i].missing && !p->d[i].failed) {
 			n += nvx_ett_disk_data(&p->ett.d[i]);
 		}
 	}
@@ -3605,7 +3924,7 @@ nvx_pool_drain_step(struct nvx_pool *p, uint32_t max, uint32_t *moved)
 			continue;
 		}
 		src = nvx_ett_data_disk(&p->ett, e);
-		if (!(p->d[src].state & DREC_DRAINING) || p->d[src].missing) {
+		if (!(p->d[src].state & DREC_DRAINING) || p->d[src].missing || p->d[src].failed) {
 			continue;
 		}
 		dest = drain_dest(p, e, src);
@@ -3637,7 +3956,7 @@ nvx_pool_drain_disk(struct nvx_pool *p, uint16_t disk_id, int any_tier)
 	if (i == 0 || (p->d[i].sb.flags & NVX_SB_TIER0)) {
 		return -EBUSY; /* journal and checkpoints live there */
 	}
-	if (p->d[i].missing) {
+	if (p->d[i].missing || p->d[i].failed) {
 		return -ENODEV; /* its data cannot be read: replace it (M4.5d) */
 	}
 	if (p->d[i].state & DREC_DRAINING) {
@@ -3682,6 +4001,9 @@ nvx_pool_undrain_disk(struct nvx_pool *p, uint16_t disk_id)
 	if (i < 0) {
 		return i;
 	}
+	if (p->d[i].missing || p->d[i].failed) {
+		return -ENODEV;
+	}
 	return (p->d[i].state & DREC_DRAINING) ? set_state(p, (uint32_t)i, 0) : 0;
 }
 
@@ -3701,6 +4023,9 @@ nvx_pool_remove_disk(struct nvx_pool *p, uint16_t disk_id)
 		return i;
 	}
 	d = &p->d[i];
+	if (d->failed || d->missing) {
+		return -ENODEV; /* replace it instead of removing it */
+	}
 	if (!(d->state & DREC_DRAINING)) {
 		return -EINVAL; /* drain it first */
 	}

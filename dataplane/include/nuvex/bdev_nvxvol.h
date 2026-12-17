@@ -57,6 +57,11 @@ void bdev_nvxvol_pool_info(struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_pool_drain_disk(uint16_t disk_id, bool any_tier, bool cancel, struct spdk_jsonrpc_request *req);
 /* Remove a drained member and close its device; wipe zeroes its first and last MiB first. */
 void bdev_nvxvol_pool_remove_disk(uint16_t disk_id, bool wipe, struct spdk_jsonrpc_request *req);
+/* Mark a member failed (no I/O until replaced) and persist it. */
+void bdev_nvxvol_pool_mark_disk_failed(uint16_t disk_id, struct spdk_jsonrpc_request *req);
+/* Replace a failed/missing member with a new device in the same slot (durable). */
+void bdev_nvxvol_pool_replace_disk(uint16_t disk_id, const char *path, const char *label, bool require_empty,
+				   struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_vol_create(const char *name, uint64_t size_bytes, uint8_t tier, int thick,
 					      struct spdk_jsonrpc_request *req);
 void bdev_nvxvol_vol_grow(const char *name, uint64_t size_bytes, struct spdk_jsonrpc_request *req);

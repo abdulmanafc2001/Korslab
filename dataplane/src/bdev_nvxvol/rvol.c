@@ -154,6 +154,7 @@ static struct {
 	ABT_mutex vlock;              /* serializes nx_vols list access and housekeeping */
 	int active;                   /* ULTs queued or running; atomic (same OS thread) */
 	bool tick_busy, conn_busy, rebuild_busy, rebuild_pending;
+	uint64_t replace_epoch;       /* last pool replacement epoch handled */
 } X = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
 	.cv = PTHREAD_COND_INITIALIZER,
@@ -591,19 +592,46 @@ rv_dispatch(struct rv_req_list *batch)
 	}
 }
 
+/* A member disk was replaced: rebuild the full local members on the new device. */
+static void
+rv_rejoin_replaced(struct rv_vol *v)
+{
+	if (nvx_nexus_is_fenced(v->nexus)) {
+		return;
+	}
+	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
+		for (uint32_t j = 0; j < v->nmem; j++) {
+			if (v->mem[j].remote || !v->mem[j].shard) {
+				continue;
+			}
+			if (nvx_nexus_rejoin_full(v->nexus, pg, v->mem[j].id) == 0) {
+				SPDK_NOTICELOG("nvx_rvol %s: local member %u rejoins PG %u after disk replacement\n",
+					       v->name, v->mem[j].id, pg);
+				__atomic_store_n(&X.rebuild_pending, true, __ATOMIC_RELEASE);
+			}
+		}
+	}
+}
+
 static void
 rv_tick_ult(void *arg)
 {
 	struct rv_vol *v;
 	uint64_t now = now_ms();
+	uint64_t epoch = sv_pool_replace_epoch();
+	bool replaced = epoch != X.replace_epoch;
 
 	(void)arg;
 	ABT_mutex_lock(X.vlock);
+	X.replace_epoch = epoch;
 	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
 		int rc = nvx_nexus_tick(v->nexus, now);
 
 		if (rc) {
 			SPDK_ERRLOG("nvx_rvol %s: tick: %s\n", v->name, spdk_strerror(-rc));
+		}
+		if (replaced) {
+			rv_rejoin_replaced(v);
 		}
 		/* A member left REBUILDING (a failed step, recovery at start): restart the copy. */
 		if (rv_needs_rebuild(v)) {

@@ -155,6 +155,8 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 				d.Reason = fmt.Sprintf("another Nuvex pool (%s, disk %d): not used", d.PoolUUID, d.PoolDiskID)
 			case ok && pd.State == "draining":
 				d.Reason = fmt.Sprintf("this node's pool, disk %d, draining: %d extents left", d.PoolDiskID, pd.DataExtents)
+			case ok && pd.State == "failed":
+				d.Reason = fmt.Sprintf("this node's pool, disk %d, failed: replace it (nuvctl disk replace)", d.PoolDiskID)
 			case ok && pd.State == "removed":
 				// Removed, but the wipe did not happen: the superblock is still there.
 				d.State, d.Reason = schema.DiskIneligible, fmt.Sprintf("removed from this node's pool (disk %d), not wiped", d.PoolDiskID)
@@ -182,6 +184,10 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 		}
 		if asked && req.Action == schema.DiskRemove {
 			inv.remove(ctx, dp, &pool, members, d, req)
+			continue
+		}
+		if asked && req.Action == schema.DiskReplace {
+			inv.replace(ctx, dp, &pool, members, d, req)
 			continue
 		}
 		if asked {
@@ -272,6 +278,54 @@ func (inv *Inventory) remove(ctx context.Context, dp *dataplane.Client, pool *da
 		d.State, d.Reason = schema.DiskIneligible, "removed from this node's pool, not wiped"
 	}
 	inv.Log.Info("disk removed", "id", d.ID, "dev", d.Path, "pool_disk_id", pd.DiskID, "wiped", res.Wiped)
+	inv.finish(ctx, d.ID, req, "")
+}
+
+// replace puts the empty disk d into the slot of the failed member req.ReplaceDiskID.
+func (inv *Inventory) replace(ctx context.Context, dp *dataplane.Client, pool *dataplane.Pool,
+	members map[uint32]dataplane.PoolDisk, d *schema.Disk, req schema.DiskClaim) {
+	pd, ok := members[uint32(req.ReplaceDiskID)]
+	if !ok || (pd.State != "failed" && pd.State != "missing") {
+		inv.finish(ctx, d.ID, req, fmt.Sprintf("pool disk %d is not failed or missing", req.ReplaceDiskID))
+		return
+	}
+	if d.State != schema.DiskEligible {
+		inv.finish(ctx, d.ID, req, fmt.Sprintf("disk is %s: %s", d.State, d.Reason))
+		return
+	}
+	path := d.Path
+	if len(d.ByID) > 0 {
+		path = filepath.Join(inv.Scan.ByIDDir, d.ByID[0])
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		inv.finish(ctx, d.ID, req, err.Error())
+		return
+	}
+	c, err := disks.Probe(f, int64(d.SizeBytes))
+	f.Close()
+	if err != nil {
+		inv.finish(ctx, d.ID, req, err.Error())
+		return
+	}
+	if !c.Empty {
+		inv.finish(ctx, d.ID, req, fmt.Sprintf("no longer empty: %s", c.What))
+		return
+	}
+	label := d.ID
+	if len(label) > 63 {
+		label = label[len(label)-63:]
+	}
+	inv.Log.Info("replacing pool disk", "id", d.ID, "dev", path, "old_pool_disk_id", pd.DiskID)
+	var res dataplane.ReplaceResult
+	if err := dp.Call("nvx_pool_replace_disk", map[string]any{"disk_id": pd.DiskID, "path": path,
+		"label": label, "require_empty": true}, &res); err != nil {
+		inv.finish(ctx, d.ID, req, "replace: "+err.Error())
+		return
+	}
+	d.State, d.PoolUUID, d.PoolDiskID = schema.DiskMember, pool.UUID, uint16(res.DiskID)
+	d.Reason = fmt.Sprintf("this node's pool, disk %d", res.DiskID)
+	inv.Log.Info("pool disk replaced", "id", d.ID, "dev", path, "pool_disk_id", res.DiskID)
 	inv.finish(ctx, d.ID, req, "")
 }
 
