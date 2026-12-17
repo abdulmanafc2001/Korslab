@@ -47,6 +47,9 @@ commands:
   rvol list                    replicated volumes: state, generation, nexus node, in sync
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
   rvol delete NAME|UUID        delete (the agents tear the volume down)
+  rvol move NAME|UUID --to NODE
+                               fail the Nexus over to NODE: new generation; the old Nexus is
+                               fenced (etcd refuses its commits, the shards its I/O)
 
   disk list [--node NODE]      every node's disks as its agent found them (korslab-agent --disks):
                                eligible (empty), ineligible (with the reason) or member
@@ -157,6 +160,8 @@ func main() {
 		err = rvolInfo(ctx, c, *jsonOut, args[2:])
 	case "rvol delete":
 		err = rvolDelete(ctx, c, args[2:])
+	case "rvol move":
+		err = rvolMove(ctx, c, args[2:])
 	case "disk list":
 		err = diskList(ctx, c, *jsonOut, args[2:])
 	case "disk add":

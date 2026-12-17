@@ -388,27 +388,6 @@ sv_ctx_size(void)
 	return sizeof(struct sv_work);
 }
 
-static int
-nexus_register_key(void *ctx, uint64_t key)
-{
-	(void)ctx;	(void)key;	/* file-backed pool: no NVMe PR device, registration always succeeds */
-	return 0;
-}
-
-static int
-nexus_reserve(void *ctx, uint64_t key, uint8_t type)
-{
-	(void)ctx;	(void)key;	(void)type;	/* file-backed pool: reservation always granted */
-	return 0;
-}
-
-static int
-nexus_preempt(void *ctx, uint64_t old_key, uint64_t new_key)
-{
-	(void)ctx;	(void)old_key;	(void)new_key;	/* file-backed pool: no holder to preempt */
-	return 0;
-}
-
 /* Nexus target callbacks: the Phase 1 target is the volume's local pool shard. */
 static int
 nexus_read(void *ctx, uint64_t lba, uint32_t nblocks, void *buf)
@@ -651,9 +630,6 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap, bool
 		.prepare_write = nexus_prepare_write,
 		.flush = nexus_flush,
 		.unmap = nexus_unmap,
-		.register_key = nexus_register_key,
-		.reserve = nexus_reserve,
-		.preempt = nexus_preempt,
 	};
 	struct nvx_nexus_opts nopts = {
 		.size_blocks = blocks,
@@ -1824,6 +1800,8 @@ delete_done(struct sv_work *w)
 	if (w->rc) {
 		send_err(w->arg, w->rc);
 	} else {
+		/* A later volume may get the same bdev uuid: it must not inherit a reservation. */
+		nvx_pr_forget(w->src_name);
 		spdk_jsonrpc_send_bool_response(w->arg, true);
 	}
 	free(w);
@@ -1869,6 +1847,7 @@ bdev_nvxvol_vol_delete(const char *name, struct spdk_jsonrpc_request *req)
 	}
 	w->vol_id = v->vol_id;
 	w->arg = req;
+	spdk_uuid_fmt_lower(w->src_name, sizeof(w->src_name), &v->bdev.uuid);
 	rc = spdk_bdev_unregister_by_name(name, &sv_if, unregistered, w);
 	if (rc) {
 		send_err(req, rc);

@@ -169,6 +169,66 @@ func TestCommitInSyncFencing(t *testing.T) {
 	}
 }
 
+// MoveNexus (failover): the old Nexus's generation is refused at once, the new node may
+// claim, the old node may not; only started volumes on known nodes move.
+func TestMoveNexus(t *testing.T) {
+	c := upCluster(t, 3)
+	ctx := context.Background()
+	v, err := c.CreateVolume(ctx, CreateVolumeOpts{Name: "m", SizeBytes: 1 << 30, Replicas: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := ""
+	for _, m := range v.Members {
+		if m.Node != v.NexusNode {
+			other = m.Node
+			break
+		}
+	}
+	if _, err := c.MoveNexus(ctx, v.Name, other); err == nil {
+		t.Fatal("a volume that never started moved")
+	}
+	a, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.MarkInitialized(ctx, v.UUID, a.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.MoveNexus(ctx, v.Name, "no-such-node"); err == nil {
+		t.Fatal("move to an unknown node accepted")
+	}
+	m, err := c.MoveNexus(ctx, v.Name, other)
+	if err != nil || m.NexusNode != other || m.Generation != a.Generation+1 {
+		t.Fatalf("move: %+v, %v", m, err)
+	}
+	// The old Nexus is fenced before the new one even starts.
+	if err := c.CommitInSync(ctx, v.UUID, a.Generation, 0, []uint32{1, 2}); !errors.Is(err, ErrStale) {
+		t.Fatalf("old generation's commit after the move: %v, want ErrStale", err)
+	}
+	if _, err := c.ClaimNexus(ctx, v.UUID, v.NexusNode); err == nil {
+		t.Fatal("the old nexus node claimed after the move")
+	}
+	b, err := c.ClaimNexus(ctx, v.UUID, other)
+	if err != nil || b.Generation != m.Generation+1 {
+		t.Fatalf("claim on the new node: %+v, %v", b, err)
+	}
+	if err := c.CommitInSync(ctx, v.UUID, b.Generation, 0, []uint32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	// Moving to where it already runs changes nothing.
+	same, err := c.MoveNexus(ctx, v.Name, other)
+	if err != nil || same.Generation != b.Generation {
+		t.Fatalf("move to the same node: %+v, %v", same, err)
+	}
+	if _, err := c.DeleteVolume(ctx, v.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.MoveNexus(ctx, v.UUID, v.NexusNode); err == nil {
+		t.Fatal("a volume being deleted moved")
+	}
+}
+
 // Many commits race with claims: a commit succeeds only for the generation current when
 // it is applied, and every successful commit is the PG's state right after it.
 func TestCommitRacesClaim(t *testing.T) {

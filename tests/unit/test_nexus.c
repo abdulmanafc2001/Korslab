@@ -541,6 +541,8 @@ struct rep {
 	bool lost;            /* lost power; the Nexus has not noticed yet */
 	uint64_t *lostb;      /* client blocks whose unflushed writes were lost */
 	uint64_t nlost, lostcap;
+	/* Fencing (spec 10.1): key of the reservation holder (0: none), reservations taken. */
+	uint64_t pr_holder, pr_takes, pr_refused;
 };
 
 /* A started, not yet waited-for command of an async member. */
@@ -1945,6 +1947,267 @@ grains_equal(struct rep *a, struct rep *b, uint64_t lba, uint64_t nblocks)
 }
 
 
+/* ---------------------------------------------------------------- fencing (spec 10.1) */
+/*
+ * One Nexus's view of a replica: its reservation key. The replica refuses reads and writes
+ * of a view whose key does not hold it (an NVMe reservation conflict, -ESTALE), and a
+ * reservation goes only to a key at least as large as the holder's (pr_acquire).
+ */
+struct pv {
+	struct rep *r;
+	uint64_t key;
+};
+
+static bool
+pv_ok(struct pv *v)
+{
+	if (v->r->pr_holder == 0 || v->r->pr_holder == v->key) {
+		return true;
+	}
+	v->r->pr_refused++;
+	return false;
+}
+
+static int
+pv_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
+{
+	struct pv *v = ctx;
+
+	return pv_ok(v) ? rep_read(v->r, lba, n, buf) : -ESTALE;
+}
+
+static int
+pv_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
+{
+	struct pv *v = ctx;
+
+	return pv_ok(v) ? rep_write(v->r, lba, n, buf, flags) : -ESTALE;
+}
+
+static int
+pv_flush(void *ctx)
+{
+	struct pv *v = ctx;
+
+	return pv_ok(v) ? rep_flush(v->r) : -ESTALE;
+}
+
+static int
+pv_acquire(void *ctx, uint64_t key)
+{
+	struct pv *v = ctx;
+
+	CU_ASSERT_EQUAL(key, v->key);
+	if (v->r->broken) {
+		return -EIO;
+	}
+	if (v->r->pr_holder > key) {
+		return -ESTALE;
+	}
+	if (v->r->pr_holder == key) {
+		return 0;
+	}
+	v->r->pr_holder = key;
+	v->r->pr_takes++;
+	return 1;
+}
+
+/* A persist-mode Nexus of generation `key` over reps (one PG), through views[]. */
+static struct nvx_nexus *
+prnexus(uint64_t blocks, struct rep *reps, struct pv *views, uint32_t nrep, uint64_t key,
+	const struct nvx_nexus_pg_in_sync *in_sync, int *start_rc)
+{
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = 1, .commit_in_sync = rep_commit,
+				    .persist = true, .pr_key = key };
+	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
+	struct nvx_nexus *n = NULL;
+	int rc;
+
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	R.n = NULL;
+	R.moff = META;
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	for (uint32_t i = 0; i < nrep; i++) {
+		views[i] = (struct pv){ .r = &reps[i], .key = key };
+		m[i] = (struct nvx_nexus_member){ .id = reps[i].id, .local = i == 0, .target = {
+				.ctx = &views[i], .read = pv_read, .write = pv_write, .flush = pv_flush,
+				.pr_acquire = pv_acquire } };
+	}
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, 0, m, nrep), 0);
+	if (!in_sync) {
+		R.cnt[0] = nrep;
+		for (uint32_t i = 0; i < nrep; i++) {
+			R.ids[0][i] = m[i].id;
+		}
+	}
+	rc = nvx_nexus_start(n, in_sync, NULL);
+	if (start_rc) {
+		*start_rc = rc;
+	} else {
+		CU_ASSERT_EQUAL_FATAL(rc, 0);
+	}
+	R.n = n;
+	return n;
+}
+
+static bool
+holds(const struct rep *r, uint32_t nrep, uint64_t key)
+{
+	for (uint32_t i = 0; i < nrep; i++) {
+		if (r[i].pr_holder != key) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+reads_ver(struct nvx_nexus *n, uint64_t lba, uint32_t cnt, uint32_t ver)
+{
+	uint8_t got[BS], want[BS];
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		fill_block(want, lba + i, ver);
+		if (nvx_nexus_read(n, lba + i, 1, got) || memcmp(got, want, BS)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Failover: a new generation takes every replica's reservation before it serves I/O; the
+ * old Nexus, which never heard of it, is refused by the replicas themselves (no ack, no
+ * ejection, no commit); an older generation can never take a replica back; a replica that
+ * was down at the takeover is taken over when it rejoins, before the rebuild writes it.
+ */
+static void
+test_pr_failover(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[3];
+	struct pv va[3], vb[3], vc[3], vd[3];
+	struct nvx_nexus *a, *b, *c, *d;
+	struct nvx_nexus_pg_in_sync is[1];
+	struct nvx_nexus_stats st;
+	uint64_t writes[3], left = 0;
+	int commits, rc;
+
+	prep_init(r, 3, blocks);
+	/* Generation 5 creates the volume and holds every replica. */
+	a = prnexus(blocks, r, va, 3, 5, NULL, NULL);
+	CU_ASSERT_TRUE(holds(r, 3, 5));
+	nvx_nexus_get_stats(a, &st);
+	CU_ASSERT_EQUAL(st.pr_acquires, 3);
+	write_ver(a, 0, 8, 1, 0);
+
+	/* Generation 6 starts on another node from the committed sets: it preempts all three. */
+	committed(1, is);
+	b = prnexus(blocks, r, vb, 3, 6, is, NULL);
+	CU_ASSERT_TRUE(holds(r, 3, 6));
+	CU_ASSERT_TRUE(reads_ver(b, 0, 8, 1));
+
+	/* The old Nexus writes on: every replica refuses it. Fenced, not acked, nobody ejected. */
+	commits = R.commits;
+	for (uint32_t i = 0; i < 3; i++) {
+		writes[i] = r[i].writes;
+	}
+	write_ver(a, 0, 8, 2, -ESTALE);
+	CU_ASSERT_TRUE(nvx_nexus_is_fenced(a));
+	CU_ASSERT_EQUAL(R.commits, commits);
+	for (uint32_t i = 0; i < 3; i++) {
+		CU_ASSERT_EQUAL(r[i].writes, writes[i]);   /* not one block reached a replica */
+	}
+	nvx_nexus_get_stats(a, &st);
+	CU_ASSERT_EQUAL(st.ejections, 0);
+	CU_ASSERT_TRUE(st.pr_conflicts >= 1);
+	{
+		uint8_t out[BS];
+
+		CU_ASSERT_EQUAL(nvx_nexus_read(a, 0, 1, out), -ESTALE);
+	}
+	CU_ASSERT_EQUAL(nvx_nexus_flush(a), -ESTALE);
+	CU_ASSERT_TRUE(reads_ver(b, 0, 8, 1));
+	write_ver(b, 8, 8, 3, 0);
+	CU_ASSERT_TRUE(reads_ver(b, 8, 8, 3));
+
+	/* An older generation (a Nexus that restarts late) can never take a replica back. */
+	committed(1, is);
+	c = prnexus(blocks, r, vc, 3, 4, is, &rc);
+	CU_ASSERT_EQUAL(rc, -ESTALE);
+	CU_ASSERT_TRUE(nvx_nexus_is_fenced(c));
+	CU_ASSERT_TRUE(holds(r, 3, 6));
+	nvx_nexus_destroy(c);
+	R.n = b;
+	write_ver(b, 16, 8, 4, 0);
+
+	/* Generation 7 starts while replica 12 is down: it holds the two it reaches, 12 goes OUT. */
+	r[2].broken = true;
+	committed(1, is);
+	d = prnexus(blocks, r, vd, 3, 7, is, NULL);
+	CU_ASSERT_EQUAL(r[0].pr_holder, 7);
+	CU_ASSERT_EQUAL(r[1].pr_holder, 7);
+	CU_ASSERT_EQUAL(r[2].pr_holder, 6);
+	CU_ASSERT_EQUAL(state_of(d, 0, 12), NVX_NEXUS_OUT);
+	/* 12 still refuses 7 (held by 6): that is not a newer owner, so 7 is not fenced. */
+	CU_ASSERT_FALSE(nvx_nexus_is_fenced(d));
+	write_ver(d, 0, 8, 5, 0);
+	/*
+	 * 12 comes back still reserved by 6, and 6 (which never heard of 7) writes: 7's replicas
+	 * refuse it, so it is fenced and never acknowledged, but 12 took what reached it.
+	 */
+	r[2].broken = false;
+	writes[2] = r[2].writes;
+	write_ver(b, 24, 8, 6, -ESTALE);
+	CU_ASSERT_TRUE(nvx_nexus_is_fenced(b));
+	CU_ASSERT_TRUE(r[2].writes > writes[2]);
+	CU_ASSERT_TRUE(degraded_of(d, 0, 12) >= 1);
+	/* Its rejoin takes the reservation over from 6, so the rebuild copies all of it. */
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(d, 0, 12), 0);
+	CU_ASSERT_EQUAL(r[2].pr_holder, 7);
+	do {
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_rebuild(d, 0, 12, 64, &left), 0);
+	} while (left > 0);
+	CU_ASSERT_EQUAL(state_of(d, 0, 12), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[2], 0, blocks));
+	CU_ASSERT_TRUE(grains_equal(&r[0], &r[1], 0, blocks));
+	CU_ASSERT_TRUE(reads_ver(d, 0, 8, 5));
+	CU_ASSERT_TRUE(reads_ver(d, 8, 8, 3));
+	CU_ASSERT_TRUE(reads_ver(d, 16, 8, 4));
+	CU_ASSERT_EQUAL(R.bad_reads, 0);
+
+	R.n = NULL;
+	nvx_nexus_destroy(a);
+	nvx_nexus_destroy(b);
+	nvx_nexus_destroy(d);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* Without a key the Nexus never asks for reservations (single node, tests). */
+static void
+test_pr_off(void)
+{
+	const uint64_t blocks = 1024;
+	struct rep r[2];
+	struct pv v[2];
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
+
+	prep_init(r, 2, blocks);
+	n = prnexus(blocks, r, v, 2, 0, NULL, NULL);
+	CU_ASSERT_TRUE(holds(r, 2, 0));
+	write_ver(n, 0, 4, 1, 0);
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.pr_acquires, 0);
+	CU_ASSERT_EQUAL(st.pr_conflicts, 0);
+	R.n = NULL;
+	nvx_nexus_destroy(n);
+	rep_fini(&r[0]);
+	rep_fini(&r[1]);
+}
+
 /* Intent chunks: one durable update covers the whole aligned chunk, which is re-synced. */
 static void
 test_persist_intent_chunk(void)
@@ -2938,6 +3201,8 @@ main(void)
 	CU_add_test(s, "persist: failed flush rebuilds everything across a restart", test_persist_flush_failure);
 	CU_add_test(s, "persist: metadata write failure ejects everywhere", test_persist_meta_failure);
 	CU_add_test(s, "persist: randomized crash model", test_persist_model);
+	CU_add_test(s, "fencing: failover by reservation, stale Nexus refused", test_pr_failover);
+	CU_add_test(s, "fencing: no key, no reservations", test_pr_off);
 	CU_add_test(s, "persist: concurrent crash model (Argobots ULTs)", test_persist_conc);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

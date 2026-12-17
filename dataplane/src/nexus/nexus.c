@@ -106,10 +106,10 @@ struct nvx_nexus {
 	uint32_t pg_count;
 	bool read_only;
 	bool fenced;
-	uint64_t generation;      /* Nexus generation: bumps on every successful commit */
-	uint64_t pr_key;          /* NVMe PR key (= generation) for this Nexus */
-	bool pr_registered;       /* key registered on the target */
-	bool pr_reserved;         /* reservation held by this Nexus */
+	uint64_t pr_key;          /* reservation key (the volume generation); 0: no reservations */
+	const void *pr_held[64];  /* targets (ctx) this Nexus holds the reservation of */
+	uint32_t pr_nheld;
+	bool pr_held_all;         /* pr_held overflowed: treat every target as held */
 	nvx_nexus_commit_fn commit;
 	void *commit_ctx;
 	uint64_t nseg;       /* length of every track's seg array */
@@ -758,12 +758,62 @@ recount(struct nvx_nexus *n)
 }
 
 /* ---------------------------------------------------------------- member I/O */
+/* Does this Nexus hold t's reservation (taken by pr_take)? Without reservations: yes. */
+static bool
+pr_holds(const struct nvx_nexus *n, const struct nvx_nexus_target *t)
+{
+	if (!n->pr_key || !t->pr_acquire || n->pr_held_all) {
+		return true;
+	}
+	for (uint32_t i = 0; i < n->pr_nheld; i++) {
+		if (n->pr_held[i] == t->ctx) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+pr_mark_held(struct nvx_nexus *n, const struct nvx_nexus_target *t)
+{
+	if (pr_holds(n, t)) {
+		return;
+	}
+	if (n->pr_nheld < sizeof(n->pr_held) / sizeof(n->pr_held[0])) {
+		n->pr_held[n->pr_nheld++] = t->ctx;
+	} else {
+		n->pr_held_all = true;
+	}
+}
+
+/*
+ * Every member result passes through here. -ESTALE: the member refused us because another
+ * Nexus holds its reservation (spec 10.1). From a member this Nexus holds, that means a newer
+ * generation took it over and owns the volume: not the member's fault (no ejection); this
+ * Nexus is fenced and fails all I/O from now on. From a member it never took (unreachable
+ * when it tried, so an older Nexus may still hold it) it says nothing about ownership: the
+ * member is just not usable yet, like any member that cannot be reached (-EIO), until a
+ * rejoin takes it over.
+ */
 static int
-m_read(const struct nvx_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, void *buf)
+tgt_rc(struct nvx_nexus *n, const struct nvx_nexus_target *t, int rc)
+{
+	if (rc == -ESTALE) {
+		n->st.pr_conflicts++;
+		if (!pr_holds(n, t)) {
+			return -EIO;
+		}
+		n->fenced = true;
+	}
+	return rc;
+}
+
+static int
+m_read(struct nvx_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t cnt, void *buf)
 {
 	const struct nvx_nexus_target *t = &mem->m.target;
 
-	return t->read ? t->read(t->ctx, n->moff + lba, cnt, buf) : -ENOTSUP;
+	return tgt_rc(n, t, t->read ? t->read(t->ctx, n->moff + lba, cnt, buf) : -ENOTSUP);
 }
 
 static int
@@ -773,7 +823,7 @@ m_write(struct nvx_nexus *n, const struct nx_member *mem, uint64_t lba, uint32_t
 	const struct nvx_nexus_target *t = &mem->m.target;
 
 	n->st.member_writes++;
-	return t->write ? t->write(t->ctx, n->moff + lba, cnt, buf, flags) : -ENOTSUP;
+	return tgt_rc(n, t, t->write ? t->write(t->ctx, n->moff + lba, cnt, buf, flags) : -ENOTSUP);
 }
 
 /*
@@ -800,7 +850,7 @@ fan_async(const struct nvx_nexus_target *t, bool flush)
 
 /* Each entry carries its own write (lba, nb, buf, flags); a flush ignores them. */
 static void
-fan_exec(struct fan *f, uint32_t c, bool flush)
+fan_exec(struct nvx_nexus *n, struct fan *f, uint32_t c, bool flush)
 {
 	for (uint32_t i = 0; i < c; i++) {
 		const struct nvx_nexus_target *t = f[i].t;
@@ -830,12 +880,14 @@ fan_exec(struct fan *f, uint32_t c, bool flush)
 		if (f[i].started) {
 			f[i].rc = f[i].t->wait(f[i].t->ctx, f[i].tag);
 		}
+		f[i].rc = tgt_rc(n, f[i].t, f[i].rc);
 	}
 }
 
 /* The same write (or a flush) on every target in f[0..c). */
 static void
-fan_run(struct fan *f, uint32_t c, bool flush, uint64_t lba, uint32_t nb, const void *buf, unsigned flags)
+fan_run(struct nvx_nexus *n, struct fan *f, uint32_t c, bool flush, uint64_t lba, uint32_t nb, const void *buf,
+	unsigned flags)
 {
 	for (uint32_t i = 0; i < c; i++) {
 		f[i].lba = lba;
@@ -843,7 +895,7 @@ fan_run(struct fan *f, uint32_t c, bool flush, uint64_t lba, uint32_t nb, const 
 		f[i].buf = buf;
 		f[i].flags = flags;
 	}
-	fan_exec(f, c, flush);
+	fan_exec(n, f, c, flush);
 }
 
 /* One entry per distinct member id (= one shard) over every PG. */
@@ -896,7 +948,7 @@ meta_put(struct nvx_nexus *n, uint64_t mlba, const void *buf, unsigned flags, ui
 		ti[nf] = d[i].ti;
 		f[nf++].t = d[i].t;
 	}
-	fan_run(f, nf, false, mlba, 1, buf, flags);
+	fan_run(n, f, nf, false, mlba, 1, buf, flags);
 	n->st.meta_writes += nf;
 	for (uint32_t i = 0; i < nf; i++) {
 		if (f[i].rc) {
@@ -1054,76 +1106,67 @@ slot_flush(struct nvx_nexus *n, uint32_t slot, unsigned flags)
 static bool
 member_fault(int rc)
 {
-	/* Request errors are identical on every member; anything else is the member's. */
-	return rc != -EINVAL && rc != -ENOTSUP && rc != -EROFS;
+	/*
+	 * Request errors are identical on every member; -ESTALE is ours (fenced, see tgt_rc);
+	 * anything else is the member's.
+	 */
+	return rc != -EINVAL && rc != -ENOTSUP && rc != -EROFS && rc != -ESTALE;
 }
 
 /*
- * Register this Nexus's generation as an NVMe PR key and reserve the storage device.
- * Called after a successful membership commit: this Nexus now owns the volume and
- * must exclude every older generation. Returns 0 on success, negative errno on
- * failure (the target may not support PR: then reservation is simply not taken).
+ * Fencing by persistent reservation (spec 10.1): make this Nexus (key n->pr_key, the volume
+ * generation) the exclusive holder of a member before anything is read from or written to
+ * it. The target preempts an older key; a newer one fences this Nexus (-ESTALE). Other
+ * failures leave the member as it is: its I/O fails, and it is handled like any member
+ * that cannot be reached.
  */
 static int
-pr_register_target(struct nvx_nexus *n)
+pr_take(struct nvx_nexus *n, const struct nvx_nexus_target *t)
 {
-    const struct nvx_nexus_target *t;
-    int rc = 0;
+	int rc;
 
-    /* Every distinct target of every PG must be registered and reserved. */
-    for (uint32_t pg = 0; pg < n->pg_count && rc == 0; pg++) {
-        struct nx_pg *p = &n->pgs[pg];
-        for (uint32_t k = 0; k < p->count && rc == 0; k++) {
-            t = &p->mem[k].m.target;
-            if (!t->register_key || !t->reserve) {
-                continue;   /* target does not support PR */
-            }
-            rc = t->register_key(t->ctx, n->pr_key);
-            if (rc == 0) {
-                n->pr_registered = true;
-                rc = t->reserve(t->ctx, n->pr_key, NVX_PR_WRITE_EXCLUSIVE);
-                if (rc == 0) {
-                    n->pr_reserved = true;
-                }
-            }
-        }
-    }
-    return rc;
+	if (!n->pr_key || !t->pr_acquire) {
+		return 0;
+	}
+	rc = t->pr_acquire(t->ctx, n->pr_key);
+	if (rc > 0) {
+		n->st.pr_acquires++;
+	}
+	if (rc >= 0) {
+		pr_mark_held(n, t);
+	} else if (rc == -ESTALE) {	/* a newer key holds it: a newer generation owns the volume */
+		n->st.pr_conflicts++;
+		n->fenced = true;
+	}
+	return rc;
 }
 
-/*
- * Preempt an older generation's reservation and take it as this Nexus's key.
- * Called when this Nexus takes over a volume after a failover: the previous
- * owner is fenced at the storage-device level before this Nexus reserves.
- */
-static int __attribute__((unused))
-pr_preempt_target(struct nvx_nexus *n, uint64_t old_key)
+/* pr_take on every distinct member target of every PG; -ESTALE once one is held by a newer key. */
+static int
+pr_take_all(struct nvx_nexus *n)
 {
-    const struct nvx_nexus_target *t;
-    int rc = 0;
+	const void *seen[64];
+	uint32_t nseen = 0;
 
-    for (uint32_t pg = 0; pg < n->pg_count && rc == 0; pg++) {
-        struct nx_pg *p = &n->pgs[pg];
-        for (uint32_t k = 0; k < p->count && rc == 0; k++) {
-            t = &p->mem[k].m.target;
-            if (!t->preempt || !t->register_key || !t->reserve) {
-                continue;
-            }
-            rc = t->preempt(t->ctx, old_key, n->pr_key);
-            if (rc == 0 || rc == -EBUSY) {
-                /* old_key no longer holds it or preempt succeeded: take it */
-                rc = t->register_key(t->ctx, n->pr_key);
-                if (rc == 0) {
-                    n->pr_registered = true;
-                    rc = t->reserve(t->ctx, n->pr_key, NVX_PR_WRITE_EXCLUSIVE);
-                    if (rc == 0) {
-                        n->pr_reserved = true;
-                    }
-                }
-            }
-        }
-    }
-    return rc;
+	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
+		for (uint32_t k = 0; k < n->pgs[pg].count; k++) {
+			const struct nvx_nexus_target *t = &n->pgs[pg].mem[k].m.target;
+			uint32_t i;
+
+			for (i = 0; i < nseen && seen[i] != t->ctx; i++) {
+			}
+			if (i < nseen) {
+				continue;
+			}
+			if (nseen < 64) {
+				seen[nseen++] = t->ctx;
+			}
+			if (pr_take(n, t) == -ESTALE) {
+				return -ESTALE;
+			}
+		}
+	}
+	return 0;
 }
 
 /*
@@ -1183,21 +1226,8 @@ commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	n->st.commits++;
 	if (n->commit && n->commit(n->commit_ctx, pg, ids, cnt) != 0) {
 		n->st.commit_failures++;
-		/* Fenced: a newer Nexus owns this volume. Preempt its reservation so it
-	   cannot write, then this Nexus fails all I/O with -ESTALE. */
-		if (n->pr_reserved && n->pr_key && n->commit_ctx) {
-			/* The winning Nexus's key is unknown here; the control plane tells us
-	     through the commit callback's side channel (generation). For now mark
-	     fenced and let the new owner reserve on its next start. */
-		}
 		n->fenced = true;
 		return -ESTALE;
-	}
-	/* Commit succeeded: this Nexus owns the volume. Bump generation and reserve. */
-	n->generation++;
-	n->pr_key = n->generation;
-	if (pr_register_target(n) != 0) {
-		n->pr_reserved = false;
 	}
 	for (uint32_t k = 0; k < p->count; k++) {
 		if (drop & (1u << k)) {
@@ -1513,10 +1543,7 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	n->self = opts->self;
 	n->sched_ctx = opts->sched_ctx;
 	n->started = !opts->persist;
-	n->generation = 0;
-	n->pr_key = 0;
-	n->pr_registered = false;
-	n->pr_reserved = false;
+	n->pr_key = opts->pr_key;
 	if (n->persist) {
 		uint64_t nseg = nseg_for(opts->size_blocks);
 		uint64_t nblk = nblk_for(nseg);
@@ -1623,6 +1650,9 @@ nvx_nexus_add_member_impl(struct nvx_nexus *n, uint32_t pg, const struct nvx_nex
 	if (find_member(n, pg, m->id, NULL)) {
 		return -EEXIST;
 	}
+	if ((rc = pr_take(n, &m->target)) < 0) {
+		return rc;
+	}
 	if ((rc = track_ensure(n, m->id))) {
 		return rc;
 	}
@@ -1648,16 +1678,34 @@ nvx_nexus_add_member_impl(struct nvx_nexus *n, uint32_t pg, const struct nvx_nex
 	return 0;
 }
 
+static int nvx_nexus_rejoin_full_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id);
+
 static int
 nvx_nexus_rejoin_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 {
 	struct nx_member *mem = find_member(n, pg, id, NULL);
+	int rc;
 
 	if (!mem) {
 		return -ENOENT;
 	}
+	if (n->fenced) {
+		return -ESTALE;
+	}
 	if (mem->state != NVX_NEXUS_OUT) {
 		return -EINVAL;
+	}
+	if ((rc = pr_take(n, &mem->m.target)) < 0) {
+		return rc;
+	}
+	if (rc > 0) {
+		/*
+		 * We had to take the member over: it was down when this Nexus started, so an older
+		 * Nexus still held it and may have written to it since, beyond what its degraded
+		 * bitmap knows (a write that failed elsewhere and was never acknowledged). Only a
+		 * whole copy makes it equal to the others.
+		 */
+		return nvx_nexus_rejoin_full_impl(n, pg, id);
 	}
 	mem->state = NVX_NEXUS_REBUILDING;
 	return 0;
@@ -1673,6 +1721,12 @@ nvx_nexus_rejoin_full_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 	mem = find_member(n, pg, id, &k);
 	if (!mem) {
 		return -ENOENT;
+	}
+	if (n->fenced) {
+		return -ESTALE;
+	}
+	if ((rc = pr_take(n, &mem->m.target)) < 0) {
+		return rc;
 	}
 	if (mem->state == NVX_NEXUS_IN_SYNC) {
 		rc = commit_pg(n, pg, 1u << k, 0);
@@ -1722,7 +1776,7 @@ same_target(const struct nvx_nexus_target *a, const struct nvx_nexus_target *b)
 	return a->ctx == b->ctx && a->read == b->read && a->write == b->write &&
 	       a->prepare_write == b->prepare_write && a->flush == b->flush &&
 	       a->start_write == b->start_write && a->start_flush == b->start_flush && a->wait == b->wait &&
-	       a->unmap == b->unmap;
+	       a->unmap == b->unmap && a->pr_acquire == b->pr_acquire;
 }
 
 /* Common entry checks of the I/O calls. */
@@ -1966,7 +2020,7 @@ write_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, const 
 		goto out;
 	}
 	c = chunk_fan(n, pg, lba, cnt, buf, flags, f, kk);
-	fan_exec(f, c, false);
+	fan_exec(n, f, c, false);
 	n->st.member_writes += c;
 	rc = chunk_done(n, pg, lba, cnt, f, kk, c);
 out:
@@ -2088,7 +2142,7 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 		}
 		goto out;
 	}
-	fan_exec(f, nfan, false);
+	fan_exec(n, f, nfan, false);
 	n->st.member_writes += nfan;
 	for (uint32_t j = 0; j < nch; j++) {
 		struct wchunk *c = &ch[j];
@@ -2348,7 +2402,7 @@ nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 			cnt = left;
 		}
 		n->st.segments++;
-		rc = mem->m.target.unmap(mem->m.target.ctx, n->moff + pos, cnt);
+		rc = tgt_rc(n, &mem->m.target, mem->m.target.unmap(mem->m.target.ctx, n->moff + pos, cnt));
 		pos += cnt;
 		left -= cnt;
 	}
@@ -2402,7 +2456,7 @@ nvx_nexus_prepare_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 			struct nx_member *mem = &p->mem[k];
 
 			if (mem->state != NVX_NEXUS_OUT && mem->m.target.prepare_write) {
-				rc = mem->m.target.prepare_write(mem->m.target.ctx, n->moff + pos, cnt);
+				rc = tgt_rc(n, &mem->m.target, mem->m.target.prepare_write(mem->m.target.ctx, n->moff + pos, cnt));
 				/* The write itself handles member faults; only report request errors. */
 				if (rc && (!member_fault(rc) || p->count == 1)) {
 					return rc;
@@ -2449,7 +2503,7 @@ do_flush(struct nvx_nexus *n)
 			}
 		}
 	}
-	fan_run(f, (uint32_t)nseen, true, 0, 0, NULL, 0);
+	fan_run(n, f, (uint32_t)nseen, true, 0, 0, NULL, 0);
 	for (size_t i = 0; i < nseen; i++) {
 		seen_rc[i] = f[i].rc;
 	}
@@ -2569,7 +2623,7 @@ meta_copy_to(struct nvx_nexus *n, const struct nx_member *mem)
 				continue;
 			}
 			bm_build(n, slot, b, n->mbuf);
-			rc = t->write ? t->write(t->ctx, bm_lba(slot, b), 1, n->mbuf, 0) : -ENOTSUP;
+			rc = tgt_rc(n, t, t->write ? t->write(t->ctx, bm_lba(slot, b), 1, n->mbuf, 0) : -ENOTSUP);
 			n->st.meta_writes++;
 			if (rc) {
 				return rc;
@@ -2648,7 +2702,7 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 		}
 	}
 	/* A crash of the member before this flush loses the copies: only now do they count. */
-	if (ndone && mem->m.target.flush && (rc = mem->m.target.flush(mem->m.target.ctx))) {
+	if (ndone && mem->m.target.flush && (rc = tgt_rc(n, &mem->m.target, mem->m.target.flush(mem->m.target.ctx)))) {
 		rebuild_failed(n, pg, mem);
 		goto out;
 	}
@@ -2670,7 +2724,7 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 	if (mem->degraded == 0) {
 		/* Copied data (and the bitmaps) must be durable on the member before it serves reads. */
 		if ((rc = meta_copy_to(n, mem)) ||
-		    (mem->m.target.flush && (rc = mem->m.target.flush(mem->m.target.ctx)))) {
+		    (mem->m.target.flush && (rc = tgt_rc(n, &mem->m.target, mem->m.target.flush(mem->m.target.ctx))))) {
 			rebuild_failed(n, pg, mem);
 			mem->all_degraded = true;
 			goto out;
@@ -2840,7 +2894,7 @@ load_header(struct nvx_nexus *n, meta_hdr_t *best)
 
 	for (uint32_t i = 0; i < c; i++) {
 		for (uint64_t copy = 0; copy < 2; copy++) {
-			int rc = d[i].t->read ? d[i].t->read(d[i].t->ctx, copy, 1, n->mbuf) : -ENOTSUP;
+			int rc = tgt_rc(n, d[i].t, d[i].t->read ? d[i].t->read(d[i].t->ctx, copy, 1, n->mbuf) : -ENOTSUP);
 
 			if (rc) {
 				if (d[i].insync) {
@@ -2914,6 +2968,10 @@ nvx_nexus_start_impl(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_
 		if (n->pgs[pg].count == 0) {
 			return -ENODEV;
 		}
+	}
+	/* Spec 10.1: hold every member before reading or writing any of them. */
+	if (pr_take_all(n) == -ESTALE) {
+		return -ESTALE;
 	}
 	if (!in_sync) {
 		rc = start_new(n, &r);
@@ -3016,7 +3074,7 @@ nvx_nexus_start_impl(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_
 			for (uint64_t b = 0; b < n->nblk; b++) {
 				int m;
 
-				if (!t->read || t->read(t->ctx, bm_lba(slot, b), 1, n->mbuf)) {
+				if (!t->read || tgt_rc(n, t, t->read(t->ctx, bm_lba(slot, b), 1, n->mbuf))) {
 					fail = true;
 					break;
 				}
@@ -3122,6 +3180,9 @@ nvx_nexus_start_impl(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_
 	n->bad |= hdr_put(n, 0);
 	rc = settle(n);
 out:
+	if (n->fenced) {	/* a member is held by a newer Nexus */
+		rc = -ESTALE;
+	}
 	if (rc && in_sync) {
 		n->started = false;
 	}
@@ -3317,18 +3378,6 @@ void
 nvx_nexus_get_stats(const struct nvx_nexus *n, struct nvx_nexus_stats *st)
 {
 	*st = n->st;
-}
-
-uint64_t
-nvx_nexus_get_generation(const struct nvx_nexus *n)
-{
-	return n->generation;
-}
-
-int
-nvx_nexus_reserve(struct nvx_nexus *n)
-{
-	return pr_register_target(n);
 }
 
 /* ---------------------------------------------------------------- locked entry points */

@@ -21,6 +21,7 @@ package agent
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,16 @@ type Agent struct {
 	NQN        string          // subsystem NQN prefix
 	Log        *slog.Logger
 	Resync     time.Duration // reconcile at least this often (default 5 s)
+	PRDir      string        // where the data plane persists reservations (spec 10.1); "" = not durable
+}
+
+// HostID is the node's NVMe host identifier: reservations (spec 10.1) belong to it, so it
+// is derived from the node id and stays the same across restarts.
+func HostID(node string) string {
+	h := sha256.Sum256([]byte("korslab-nvme-host:" + node))
+	h[6] = h[6]&0x0f | 0x50 // a name-based UUID
+	h[8] = h[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
 }
 
 // ShardName is the local volume holding node's copy of a volume.
@@ -197,12 +208,8 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var mine []schema.Volume
-	for _, v := range vols {
-		if v.NexusNode == a.Node.ID || memberID(&v, a.Node.ID) != 0 {
-			mine = append(mine, v)
-		}
-	}
+	// Every volume: one whose Nexus moved away may still run here and must be stopped.
+	mine := vols
 	if len(mine) == 0 {
 		return nil
 	}
@@ -211,6 +218,15 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("data plane: %w", err)
 	}
 	defer dp.Close()
+	// Before anything is exported or connected: the host identity owns the reservations,
+	// and a restarted data plane reads them back when a shard is exported again.
+	pc := map[string]any{"host_id": HostID(a.Node.ID)}
+	if a.PRDir != "" {
+		pc["ptpl_dir"] = a.PRDir
+	}
+	if err := dp.Call("nvx_pr_config", pc, nil); err != nil {
+		return fmt.Errorf("nvx_pr_config: %w", err)
+	}
 	l, err := a.readLocal(dp)
 	if err != nil {
 		return err
@@ -274,6 +290,13 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 			errs = append(errs, a.dropShard(ctx, l, v))
 		}
 		return errors.Join(errs...)
+	}
+	if v.NexusNode != a.Node.ID {
+		// The Nexus moved (nuvctl rvol move): an instance still running here is stale. Its
+		// shards are reserved by the new one, so it cannot do harm; free it.
+		if err := a.stopNexus(l, v); err != nil {
+			return fmt.Errorf("stale nexus: %w", err)
+		}
 	}
 	if id != 0 {
 		if err := a.ensureShard(ctx, l, v, id); err != nil {
@@ -473,7 +496,12 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			if !l.vols[ShardName(v.UUID)] {
 				return nil
 			}
-			members = append(members, map[string]any{"id": m.ID, "shard": ShardName(v.UUID)})
+			// pr_trid: the local shard's own export, for its reservation (spec 10.1).
+			prTrid, err := Trid(a.Node.Addr, a.ShardNQN(v.UUID))
+			if err != nil {
+				return err
+			}
+			members = append(members, map[string]any{"id": m.ID, "shard": ShardName(v.UUID), "pr_trid": prTrid})
 			continue
 		}
 		trid, err := Trid(addr[m.Node], a.ShardNQN(v.UUID))

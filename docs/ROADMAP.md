@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-17 (Phase 1 complete; verified on dev-22, after Phase 2 M4.5d).
+Last updated: 2026-12-17 (Phase 1 complete; verified on dev-22, after Phase 2 M5).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -15,15 +15,15 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 |---|---|---|---|---|
 | 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
 | 1 | Single-node block storage | 6–8 months | ✅ | 100% |
-| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~60% |
+| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~70% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
 | 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
 | 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
 
 Weighted by the spec's estimates (midpoints, about 46 months of work in total):
 
-- **Whole project: about 28% done** (about 12.8 of 46 months of work).
-- **First product release v1.0 (Phases 0–2): about 85% done** (about 12.8 of 15 months of work).
+- **Whole project: about 29% done** (about 13.5 of 46 months of work).
+- **First product release v1.0 (Phases 0–2): about 90% done** (about 13.5 of 15 months of work).
 
 These are estimates of work, not dates.
 
@@ -82,7 +82,7 @@ storage work and verified on dev-22.
 | M4.5b | Hot attach of eligible disks | ✅ |
 | M4.5c | Drain and remove a disk while volumes stay online | ✅ |
 | M4.5d | Dead disk: mark it failed, re-replicate its data; replace it with a new disk | ✅ |
-| M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation | ⬜ |
+| M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `nuvctl rvol move` (failover is started by hand until M6) | ✅ |
 | M6 | Node-failure rebuild: mark a node down, pick a replacement, copy and catch up, rate limits | ⬜ |
 | M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ⬜ |
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |

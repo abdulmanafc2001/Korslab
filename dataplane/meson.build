@@ -116,10 +116,11 @@ nexus_remote_dep = declare_dependency(link_with : nexus_remote_lib,
 
 bdev_nvxvol_lib = static_library('nvx_bdev_nvxvol',
   'src/bdev_nvxvol/bdev_nvxvol.c', 'src/bdev_nvxvol/bdev_nvxvol_rpc.c', 'src/bdev_nvxvol/rvol.c',
+  'src/bdev_nvxvol/pr.c',
   include_directories : nvx_inc,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
 bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.

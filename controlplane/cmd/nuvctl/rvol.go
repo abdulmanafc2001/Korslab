@@ -138,3 +138,23 @@ func rvolDelete(ctx context.Context, c *cluster.Client, args []string) error {
 	fmt.Printf("volume %s: deleting (the agents remove its shards and Nexus)\n", v.Name)
 	return nil
 }
+
+func rvolMove(ctx context.Context, c *cluster.Client, args []string) error {
+	fs := flag.NewFlagSet("rvol move", flag.ContinueOnError)
+	to := fs.String("to", "", "node that takes the Nexus over")
+	if len(args) < 1 {
+		return fmt.Errorf("rvol move needs a name or uuid and --to NODE")
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *to == "" {
+		return fmt.Errorf("rvol move needs --to NODE")
+	}
+	v, err := c.MoveNexus(ctx, args[0], *to)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("volume %s: nexus on %s, generation %d (the old Nexus is fenced)\n", v.Name, v.NexusNode, v.Generation)
+	return nil
+}

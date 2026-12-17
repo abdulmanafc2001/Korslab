@@ -43,6 +43,9 @@ struct nvx_remote_stats {
 	uint64_t errors;           /* commands completed with an NVMe error */
 	uint64_t timeouts;         /* connections failed by io_timeout */
 	uint64_t connects, connect_failures, disconnects;
+	uint64_t conflicts;        /* commands refused: another host holds the reservation */
+	uint64_t pr_acquires;      /* nvx_remote_pr_acquire calls */
+	uint64_t pr_stale;         /* ... that found a newer key holding the namespace */
 };
 
 /*
@@ -73,6 +76,24 @@ void nvx_remote_poll_all(void);
  * ABT_thread_yield). NULL restores busy-polling.
  */
 void nvx_remote_set_yield(void (*yield)(void *ctx), void *ctx);
+/*
+ * Fencing (spec 10.1). Every connection carries this node's NVMe host identifier, which
+ * owns its reservations: nvx_remote_set_host_id sets it (a UUID string, stable across
+ * restarts so persisted reservations stay ours) before the first connect; -EBUSY if a
+ * different one is already in use. Unset, a random one is made for the process.
+ */
+int nvx_remote_set_host_id(const char *uuid);
+void nvx_remote_get_host_id(char out[37]);
+/*
+ * Make this host, with key `key` (> 0), the Exclusive Access holder of the namespace:
+ * register the key (replacing an older one of ours, persist through power loss), then
+ * acquire the reservation, or preempt a holder with a smaller key. 0: it was already
+ * held with this key; 1: taken now (free before, or held by a smaller key). -ESTALE: a
+ * larger key holds it (or is ours): a newer Nexus owns the volume, nothing was changed.
+ * Other errors drop the connection (the member is unreachable until it reconnects).
+ * Commands refused for a reservation held elsewhere complete with -ESTALE.
+ */
+int nvx_remote_pr_acquire(struct nvx_remote *r, uint64_t key);
 const char *nvx_remote_trid(const struct nvx_remote *r);
 void nvx_remote_get_stats(const struct nvx_remote *r, struct nvx_remote_stats *st);
 

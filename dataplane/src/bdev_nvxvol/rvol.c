@@ -26,8 +26,14 @@
  *   reply:    {"ok":true} | {"ok":false,"stale":true|false,"error":"..."}
  *
  * JSON-RPC (all runtime):
- *   nvx_rvol_create {name, size_mb, uuid?, members: [{id, shard? | trid?}], in_sync?: [[id...] per PG],
- *                    io_timeout_ms?, no_digest?, intent_chunk_kib?, commit_socket?, generation?}
+ *   nvx_rvol_create {name, size_mb, uuid?, members: [{id, shard? | trid?, pr_trid?}],
+ *                    in_sync?: [[id...] per PG], io_timeout_ms?, no_digest?, intent_chunk_kib?,
+ *                    commit_socket?, generation?}
+ *       generation > 0 turns fencing on (spec 10.1): the Nexus takes an Exclusive Access
+ *       reservation keyed by the generation on every shard before it uses it, preempting
+ *       older generations; a newer one fences it. A local shard's reservation is taken
+ *       over its own export, pr_trid; the pool worker refuses its I/O once another host
+ *       holds it (pr.c).
  *       intent_chunk_kib: area one write-intent bit update covers (default 4096 = 4 MiB,
  *       64 = one grain, a power of two up to 65536); larger means fewer durable intent
  *       updates on the write path and a larger re-sync after a Nexus crash
@@ -95,6 +101,11 @@ struct rv_member {
 	bool claimed;
 	char *trid;                   /* remote shard, or NULL */
 	struct nvx_remote *remote;
+	/* Fencing (spec 10.1), local shard: its export (reservation commands only) and state. */
+	char *pr_trid;
+	struct nvx_remote *pr_remote;
+	struct nvx_pr_slot *pr;
+	uint64_t pr_key;              /* the Nexus's key (0: no reservations) */
 	struct rv_lop lop[RV_LOCAL_OPS];
 	struct nvx_nexus_target t;
 };
@@ -118,6 +129,7 @@ struct rv_vol {
 	uint64_t commits;
 	char *commit_sock;                      /* agent socket, NULL: commit in memory */
 	uint64_t generation;                    /* etcd generation this Nexus claimed */
+	uint64_t pr_key;                        /* reservation key: the generation, 0 = none */
 	struct spdk_jsonrpc_request *req;
 	TAILQ_ENTRY(rv_vol) app_link;           /* app thread: lookup by name */
 	TAILQ_ENTRY(rv_vol) nx_link;            /* Nexus thread: housekeeping */
@@ -209,6 +221,11 @@ lop_run(struct sv_work *w)
 	struct rv_lop *o = SPDK_CONTAINEROF(w, struct rv_lop, w);
 	struct nvx_pool *p = sv_pool();
 
+	/* Here, on the pool worker, in order with the fabric's I/O: a newer Nexus holds the shard. */
+	if (o->op != 2 && !nvx_pr_slot_allows(o->m->pr, o->m->pr_key)) {
+		w->rc = -ESTALE;
+		return;
+	}
 	switch (o->op) {
 	case 0:
 		w->rc = nvx_vol_read(p, o->m->vol_id, o->lba, o->n, o->buf);
@@ -323,6 +340,15 @@ l_flush(void *ctx)
 	int rc = l_start(ctx, 2, 0, 0, NULL, 0, &tag);
 
 	return rc ? rc : l_wait(ctx, tag);
+}
+
+/* The local shard's reservation is taken over its own export (loopback), like a remote one. */
+static int
+l_pr_acquire(void *ctx, uint64_t key)
+{
+	struct rv_member *m = ctx;
+
+	return m->pr_remote ? nvx_remote_pr_acquire(m->pr_remote, key) : -ENOTSUP;
 }
 
 /* ---------------------------------------------------------------- Nexus thread */
@@ -922,6 +948,7 @@ rv_free(struct rv_vol *v)
 		}
 		free(v->mem[i].shard);
 		free(v->mem[i].trid);
+		free(v->mem[i].pr_trid);
 	}
 	free(v->committed);
 	free(v->in_sync);
@@ -944,6 +971,8 @@ rv_teardown(struct rv_vol *v)
 	for (uint32_t i = 0; i < v->nmem; i++) {
 		nvx_remote_destroy(v->mem[i].remote);
 		v->mem[i].remote = NULL;
+		nvx_remote_destroy(v->mem[i].pr_remote);
+		v->mem[i].pr_remote = NULL;
 	}
 }
 
@@ -1105,6 +1134,7 @@ rv_create_run(struct rv_req *r)
 		.intent_chunk_grains = v->intent_chunk_grains,
 		.yield = rv_sched_yield,
 		.self = rv_sched_self,
+		.pr_key = v->pr_key,
 	};
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
@@ -1155,6 +1185,21 @@ rv_create_run(struct rv_req *r)
 				.ctx = mm, .read = l_read, .write = l_write, .flush = l_flush,
 				.start_write = l_start_write, .start_flush = l_start_flush, .wait = l_wait,
 			};
+			mm->pr_key = v->pr_key;
+			if (v->pr_key && mm->pr_trid) {
+				struct nvx_remote_opts ro = { .trid = mm->pr_trid, .io_timeout_ms = v->io_timeout_ms,
+							      .no_digest = v->no_digest };
+
+				rc = nvx_remote_create(&mm->pr_remote, &ro);
+				if (!mm->pr_remote) {
+					r->rc = rc;
+					goto fail;
+				}
+				mm->t.pr_acquire = l_pr_acquire;
+			} else if (v->pr_key) {
+				SPDK_WARNLOG("nvx_rvol %s: local member %u has no pr_trid: its shard is not reserved\n",
+					     v->name, mm->id);
+			}
 		}
 		m[i] = (struct nvx_nexus_member){ .id = mm->id, .local = mm->shard != NULL, .target = mm->t };
 	}
@@ -1321,12 +1366,14 @@ struct rpc_member {
 	uint32_t id;
 	char *shard;
 	char *trid;
+	char *pr_trid;
 };
 
 static const struct spdk_json_object_decoder rpc_member_dec[] = {
 	{"id", offsetof(struct rpc_member, id), spdk_json_decode_uint32, false},
 	{"shard", offsetof(struct rpc_member, shard), spdk_json_decode_string, true},
 	{"trid", offsetof(struct rpc_member, trid), spdk_json_decode_string, true},
+	{"pr_trid", offsetof(struct rpc_member, pr_trid), spdk_json_decode_string, true},
 };
 
 static int
@@ -1404,6 +1451,7 @@ rpc_create_free(struct rpc_create *c)
 	for (size_t i = 0; i < c->nmem; i++) {
 		free(c->mem[i].shard);
 		free(c->mem[i].trid);
+		free(c->mem[i].pr_trid);
 	}
 	free(c);
 }
@@ -1483,6 +1531,7 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
 	v->generation = c->generation;
+	v->pr_key = c->generation;      /* fencing key: the etcd generation (spec 10.1) */
 	if (c->commit_socket) {
 		if (!c->generation) {
 			goto err;       /* an etcd-backed volume needs the generation it claimed */
@@ -1526,6 +1575,24 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 				goto err;
 			}
 			m->claimed = true;
+			{
+				struct spdk_bdev *b = spdk_bdev_get_by_name(m->shard);
+				char u[SPDK_UUID_STRING_LEN];
+
+				if (!b) {
+					rc = -ENOENT;
+					goto err;
+				}
+				spdk_uuid_fmt_lower(u, sizeof(u), spdk_bdev_get_uuid(b));
+				if (!(m->pr = nvx_pr_slot_get(u))) {
+					rc = -ENOMEM;
+					goto err;
+				}
+			}
+			if (c->mem[i].pr_trid && !(m->pr_trid = strdup(c->mem[i].pr_trid))) {
+				rc = -ENOMEM;
+				goto err;
+			}
 		} else if (!(m->trid = strdup(c->mem[i].trid))) {
 			rc = -ENOMEM;
 			goto err;
@@ -1620,6 +1687,7 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "commits", v->commits);
 	spdk_json_write_named_uint64(w, "generation", v->generation);
 	spdk_json_write_named_bool(w, "etcd", v->commit_sock != NULL);
+	spdk_json_write_named_uint64(w, "pr_key", v->pr_key);
 	spdk_json_write_named_array_begin(w, "members");
 	for (uint32_t i = 0; i < v->nmem; i++) {
 		struct rv_member *m = &v->mem[i];
@@ -1638,6 +1706,7 @@ rv_info_run(struct rv_req *r)
 			spdk_json_write_named_uint64(w, "errors", rs.errors);
 			spdk_json_write_named_uint64(w, "connects", rs.connects);
 			spdk_json_write_named_uint64(w, "disconnects", rs.disconnects);
+			spdk_json_write_named_uint64(w, "conflicts", rs.conflicts);
 		}
 		spdk_json_write_object_end(w);
 	}
@@ -1680,6 +1749,8 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "intent_persists", st.intent_persists);
 	spdk_json_write_named_uint64(w, "intent_clears", st.intent_clears);
 	spdk_json_write_named_uint64(w, "meta_failures", st.meta_failures);
+	spdk_json_write_named_uint64(w, "pr_acquires", st.pr_acquires);
+	spdk_json_write_named_uint64(w, "pr_conflicts", st.pr_conflicts);
 	spdk_json_write_object_end(w);
 	spdk_json_write_named_object_begin(w, "recovery");
 	spdk_json_write_named_uint64(w, "header_seq", v->rec.header_seq);

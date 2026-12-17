@@ -8,8 +8,11 @@
 #include "spdk/nvme.h"
 #include "spdk/string.h"
 #include "spdk/util.h"
+#include "spdk/uuid.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/queue.h>
@@ -50,6 +53,53 @@ struct nvx_remote {
 	struct nvx_remote_stats st;
 	TAILQ_ENTRY(nvx_remote) link;
 };
+
+/*
+ * This node's NVMe host identifier (spec 10.1): reservations belong to it, so it must be the
+ * same in every connection and survive restarts (PTPL). Set once, before the first connect.
+ */
+static pthread_mutex_t g_hostid_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct spdk_uuid g_hostid;      /* configured */
+static bool g_hostid_set;
+static struct spdk_uuid g_hostid_tmp;  /* until then: one for this process */
+static bool g_hostid_tmp_made;
+
+int
+nvx_remote_set_host_id(const char *uuid)
+{
+	struct spdk_uuid u;
+	int rc = 0;
+
+	if (!uuid || spdk_uuid_parse(&u, uuid) != 0 || spdk_uuid_is_null(&u)) {
+		return -EINVAL;
+	}
+	pthread_mutex_lock(&g_hostid_lock);
+	if (g_hostid_set && spdk_uuid_compare(&u, &g_hostid) != 0) {
+		rc = -EBUSY;
+	} else {
+		g_hostid = u;
+		g_hostid_set = true;
+	}
+	pthread_mutex_unlock(&g_hostid_lock);
+	return rc;
+}
+
+void
+nvx_remote_get_host_id(char out[SPDK_UUID_STRING_LEN])
+{
+	pthread_mutex_lock(&g_hostid_lock);
+	if (g_hostid_set) {
+		spdk_uuid_fmt_lower(out, SPDK_UUID_STRING_LEN, &g_hostid);
+	} else {
+		/* Not configured (yet): one for this process; reservations do not survive a restart. */
+		if (!g_hostid_tmp_made) {
+			spdk_uuid_generate(&g_hostid_tmp);
+			g_hostid_tmp_made = true;
+		}
+		spdk_uuid_fmt_lower(out, SPDK_UUID_STRING_LEN, &g_hostid_tmp);
+	}
+	pthread_mutex_unlock(&g_hostid_lock);
+}
 
 /* Every remote of the owner thread (one Nexus thread per process). */
 TAILQ_HEAD(remote_list, nvx_remote);
@@ -221,6 +271,15 @@ nvx_remote_connect(struct nvx_remote *r)
 	r->copts.header_digest = r->digest;
 	r->copts.data_digest = r->digest;
 	r->copts.keep_alive_timeout_ms = 10000;
+	{
+		char id[SPDK_UUID_STRING_LEN];
+		struct spdk_uuid u;
+
+		nvx_remote_get_host_id(id);
+		spdk_uuid_parse(&u, id);
+		memcpy(r->copts.extended_host_id, &u, sizeof(r->copts.extended_host_id));
+		snprintf(r->copts.hostnqn, sizeof(r->copts.hostnqn), "nqn.2014-08.org.nvmexpress:uuid:%s", id);
+	}
 	r->attached = NULL;
 	r->probe = spdk_nvme_connect_async(&r->trid, &r->copts, attach_cb);
 	if (!r->probe) {
@@ -361,7 +420,13 @@ cmd_done(void *arg, const struct spdk_nvme_cpl *cpl)
 
 	if (spdk_nvme_cpl_is_error(cpl)) {
 		r->st.errors++;
-		s->rc = -EIO;
+		/* Another host holds the namespace's reservation: we were fenced (spec 10.1). */
+		if (cpl->status.sct == SPDK_NVME_SCT_GENERIC && cpl->status.sc == SPDK_NVME_SC_RESERVATION_CONFLICT) {
+			r->st.conflicts++;
+			s->rc = -ESTALE;
+		} else {
+			s->rc = -EIO;
+		}
 	} else if (s->then_flush && r->qp) {
 		int rc;
 
@@ -544,6 +609,154 @@ r_flush(void *ctx)
 	return rc ? rc : r_wait(ctx, tag);
 }
 
+/* ---------------------------------------------------------------- reservations (spec 10.1) */
+enum pr_op { PR_REGISTER, PR_ACQUIRE, PR_PREEMPT, PR_REPORT };
+
+struct pr_report {
+	struct spdk_nvme_reservation_status_extended_data h;
+	struct spdk_nvme_registered_ctrlr_extended_data c[16];
+};
+
+/* One reservation command, waited for. A conflict comes back as -ESTALE (cmd_done). */
+static int
+pr_cmd(struct nvx_remote *r, enum pr_op op, uint64_t a, uint64_t b, struct pr_report *rep, bool ptpl)
+{
+	struct spdk_nvme_reservation_register_data reg = { .crkey = 0, .nrkey = a };
+	struct spdk_nvme_reservation_acquire_data acq = { .crkey = a, .prkey = b };
+	struct slot *s;
+	uint64_t tag;
+	int rc;
+
+	if (!r->qp) {
+		return -EIO;
+	}
+	if ((rc = slot_wait(r, &tag, &s))) {
+		return rc;
+	}
+	switch (op) {
+	case PR_REGISTER:
+		/* Register, or replace whatever key this host had (IEKEY); persist through power loss. */
+		rc = spdk_nvme_ns_cmd_reservation_register(r->ns, r->qp, &reg, true, SPDK_NVME_RESERVE_REPLACE_KEY,
+				ptpl ? SPDK_NVME_RESERVE_PTPL_PERSIST_POWER_LOSS : SPDK_NVME_RESERVE_PTPL_NO_CHANGES,
+				cmd_done, s);
+		break;
+	case PR_ACQUIRE:
+	case PR_PREEMPT:
+		rc = spdk_nvme_ns_cmd_reservation_acquire(r->ns, r->qp, &acq, false,
+				op == PR_ACQUIRE ? SPDK_NVME_RESERVE_ACQUIRE : SPDK_NVME_RESERVE_PREEMPT,
+				SPDK_NVME_RESERVE_EXCLUSIVE_ACCESS, cmd_done, s);
+		break;
+	default:
+		memset(rep, 0, sizeof(*rep));
+		rc = spdk_nvme_ns_cmd_reservation_report(r->ns, r->qp, rep, sizeof(*rep), cmd_done, s);
+	}
+	if ((rc = submit_rc(r, s, rc))) {
+		return rc;
+	}
+	return r_wait(r, tag);
+}
+
+/* Who holds the namespace: *rtype 0 = nobody; else *hkey and whether it is this host. */
+static int
+pr_state(struct nvx_remote *r, uint8_t *rtype, uint64_t *hkey, bool *mine, uint64_t *mykey)
+{
+	struct pr_report rep;
+	struct spdk_uuid me;
+	char id[SPDK_UUID_STRING_LEN];
+	uint32_t n;
+	int rc;
+
+	if ((rc = pr_cmd(r, PR_REPORT, 0, 0, &rep, false))) {
+		return rc;
+	}
+	nvx_remote_get_host_id(id);
+	spdk_uuid_parse(&me, id);
+	*rtype = rep.h.data.rtype;
+	*hkey = 0;
+	*mine = false;
+	*mykey = 0;
+	n = rep.h.data.regctl < 16 ? rep.h.data.regctl : 16;
+	for (uint32_t i = 0; i < n; i++) {
+		bool self = memcmp(rep.c[i].hostid, &me, sizeof(rep.c[i].hostid)) == 0;
+
+		if (self) {
+			*mykey = rep.c[i].rkey;
+		}
+		if (rep.c[i].rcsts.status) {
+			*hkey = rep.c[i].rkey;
+			*mine = self;
+		}
+	}
+	return 0;
+}
+
+int
+nvx_remote_pr_acquire(struct nvx_remote *r, uint64_t key)
+{
+	bool ptpl = true, changed = false;
+	int rc = -EIO;
+
+	if (!r || key == 0) {
+		return -EINVAL;
+	}
+	r->st.pr_acquires++;
+	if (!r->qp && (rc = connect_wait(r, CREATE_WAIT_MS))) {
+		return rc;
+	}
+	for (int attempt = 0; attempt < 5; attempt++) {
+		uint64_t hkey, mykey;
+		uint8_t rtype;
+		bool mine;
+
+		if ((rc = pr_state(r, &rtype, &hkey, &mine, &mykey))) {
+			break;
+		}
+		if (rtype && mine && hkey == key && rtype == SPDK_NVME_RESERVE_EXCLUSIVE_ACCESS) {
+			return changed ? 1 : 0;
+		}
+		/* A larger key, held or only registered by us, belongs to a newer Nexus: never undo it. */
+		if ((rtype && hkey > key) || (rtype && hkey == key && !mine) || mykey > key) {
+			r->st.pr_stale++;
+			return -ESTALE;
+		}
+		rc = pr_cmd(r, PR_REGISTER, key, 0, NULL, ptpl);
+		if (rc == -EIO && ptpl) {
+			/* The target cannot persist reservations: hold it anyway, but say so. */
+			SPDK_ERRLOG("korslab remote %s: no persist-through-power-loss, reservation is not durable\n",
+				    r->trid_str);
+			ptpl = false;
+			rc = pr_cmd(r, PR_REGISTER, key, 0, NULL, false);
+		}
+		if (rc) {
+			break;
+		}
+		/* Acquire when free; otherwise preempt the older holder (its registration goes too). */
+		changed = true;
+		if (rtype && mine) {
+			continue;       /* ours, under an older key of this host: the register replaced it */
+		}
+		rc = pr_cmd(r, rtype ? PR_PREEMPT : PR_ACQUIRE, key, hkey, NULL, false);
+		if (rc && rc != -ESTALE) {
+			break;
+		}
+		/* -ESTALE here: the holder changed meanwhile; look again. */
+	}
+	if (rc == 0 || rc == -ESTALE) {
+		rc = -EAGAIN;   /* never settled */
+	}
+	SPDK_ERRLOG("korslab remote %s: reservation for key %" PRIu64 " failed (%s)\n", r->trid_str, key,
+		    spdk_strerror(-rc));
+	/* Treat the member as unreachable: it reconnects and tries again later. */
+	fail_conn(r, "reservation");
+	return rc;
+}
+
+static int
+r_pr_acquire(void *ctx, uint64_t key)
+{
+	return nvx_remote_pr_acquire(ctx, key);
+}
+
 void
 nvx_remote_target(struct nvx_remote *r, struct nvx_nexus_target *t)
 {
@@ -555,4 +768,5 @@ nvx_remote_target(struct nvx_remote *r, struct nvx_nexus_target *t)
 	t->start_write = r_start_write;
 	t->start_flush = r_start_flush;
 	t->wait = r_wait;
+	t->pr_acquire = r_pr_acquire;
 }

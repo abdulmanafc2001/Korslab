@@ -51,6 +51,7 @@ ETCD_BIN="${NVX_ETCD_BIN:-$ROOT/.tools/bin/etcd}"
 EP=127.0.0.1:23791
 FAKE="$WORK/host"
 ETCD_PID="" AGENT_PID="" DP_PID=""
+STARTED=()   # every data plane started: kill -9 leaves its /dev/shm trace file behind
 read -r CD CH _ <<<"${NVX_CORES:-1 2}"
 if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
 NQN=nqn.2026-12.io.korslab:vol-v1
@@ -61,7 +62,7 @@ cleanup() {
   [[ -n "$ETCD_PID" ]] && kill "$ETCD_PID" 2>/dev/null
   [[ -n "$DP_PID" ]] && kill -9 "$DP_PID" 2>/dev/null
   wait 2>/dev/null
-  [[ -n "$DP_PID" ]] && rm -f -- /dev/shm/*_trace.pid"$DP_PID"
+  for p in "${STARTED[@]}"; do rm -f -- /dev/shm/*_trace.pid"$p"; done
   true
 }
 trap cleanup EXIT
@@ -209,7 +210,7 @@ SPDK_DD="$SPDK/build/bin/spdk_dd"
 start_dp() {
   rm -f -- "$WORK/dp.sock"
   "$BUILD/korslab-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/dp.sock" -m "$(printf '0x%x' $((1 << CD)))" >>"$WORK/dp.log" 2>&1 &
-  DP_PID=$!
+  DP_PID=$!; STARTED+=("$!")
   for _ in $(seq 100); do
     [[ -S "$WORK/dp.sock" ]] && rpc spdk_get_version >/dev/null 2>&1 && return 0
     kill -0 "$DP_PID" 2>/dev/null || fail "data plane died"

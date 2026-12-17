@@ -52,4 +52,15 @@ void sv_shard_put(uint64_t vol_id);
 /* Move the calling pthread off the reactor cores (see bdev_nvxvol.c). */
 void sv_leave_reactor_cores(void);
 
+/*
+ * Reservation state of an exported volume (pr.c, spec 10.1), by bdev uuid string. The
+ * slot lives for the process. nvx_pr_slot_allows (any thread): may the Nexus with key
+ * `key` (0: none) read or write the volume locally? Yes when nobody holds a reservation,
+ * or this host holds it with that key. nvx_pr_forget: the volume is gone.
+ */
+struct nvx_pr_slot;
+struct nvx_pr_slot *nvx_pr_slot_get(const char *bdev_uuid);
+bool nvx_pr_slot_allows(const struct nvx_pr_slot *s, uint64_t key);
+void nvx_pr_forget(const char *bdev_uuid);
+
 #endif

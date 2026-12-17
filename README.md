@@ -28,7 +28,7 @@ server can fail without losing data or stopping I/O.
 |---|---|---|
 | 0 | Foundations: tooling, crash simulator, test harness | done |
 | 1 | Single-node pool: journal, volumes, multi-disk tiers, snapshots/clones, online grow, TRIM, background flattener, degraded open | done |
-| 2 | Replicated block: Nexus engine, persistent bitmaps, remote copies, etcd control plane, disk add/drain/remove/dead-disk replace (done); fencing, node rebuild, CSI, QoS, encryption (planned) | in progress (~65%) |
+| 2 | Replicated block: Nexus engine, persistent bitmaps, remote copies, etcd control plane, disk add/drain/remove/dead-disk replace, fencing and Nexus failover (done); node rebuild, CSI, QoS, encryption (planned) | in progress (~70%) |
 | 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | planned |
 | 4 | Tiering, erasure coding, HDD GC | planned |
 | 5 | Direct client (vhost/ublk), live migration, ANA standby | planned |

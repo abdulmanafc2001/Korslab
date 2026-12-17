@@ -21,7 +21,13 @@
 #      from the in-sync sets in etcd; the data is intact
 #   8. A's agent restarts while the Nexus runs: the generation is not bumped (a claim
 #      would fence a healthy Nexus)
-#   9. nuvctl rvol delete: every shard, export and record is gone
+#   9. failover (spec 10.1): A's agent stops, so A's Nexus runs on unaware (a node cut off
+#      from the control plane); nuvctl rvol move hands vol1 to B. B's Nexus takes every
+#      shard's reservation (A's own included) before serving; a write through A fails at
+#      once, refused by the shards (not after the 15 s commit timeout) and nothing of it
+#      lands; the data reads back through B; A's agent comes back and drops its stale
+#      Nexus; C's data plane restarts and its shard is still reserved by B (persisted)
+#  10. nuvctl rvol delete: every shard, export and record is gone
 #
 # NVX_CORES="a b c host" (default "1 2 3 4"); NVX_HUGE=1 uses hugepages.
 #   scripts/test-cluster.sh [workdir]      default workdir: build/cluster-test
@@ -101,7 +107,8 @@ start_dp() {  # start_dp a|b|c
 start_agent() {  # start_agent a|b|c
   local n=$1
   "$BUILD/korslab-agent" --etcd "$EP" --id "node-$n" --rack "rack-$n" --addr "127.0.0.1:${PORT[$n]}" \
-    --rpc "$WORK/$n.sock" --commit-socket "$WORK/$n.agent.sock" --ttl 3s >>"$WORK/agent-$n.log" 2>&1 &
+    --rpc "$WORK/$n.sock" --commit-socket "$WORK/$n.agent.sock" --pr-dir "$WORK/$n.pr" --ttl 3s \
+    >>"$WORK/agent-$n.log" 2>&1 &
   AGENT[$n]=$!
 }
 
@@ -111,22 +118,26 @@ kill_dp() { kill -9 "${PID[$1]}"; wait "${PID[$1]}" 2>/dev/null || true; PID[$1]
 mkdir -p "$WORK"
 cd "$WORK"
 rm -f -- ./*.img ./*.log ./*.bin ./*.json ./*.sock
-rm -f -r -- etcd-data
-cat >init-vol.json <<EOF
+rm -f -r -- etcd-data ./*.pr
+client_json() {  # client_json node: the host's spdk_dd config for vol1 exported by node
+  cat >"init-$1.json" <<EOF
 {"subsystems":[{"subsystem":"bdev","config":[{"method":"bdev_nvme_set_options","params":{"enable_flush":true}},
  {"method":"bdev_nvme_attach_controller",
- "params":{"name":"Nvme0","trtype":"tcp","adrfam":"ipv4","traddr":"127.0.0.1","trsvcid":"${PORT[a]}","subnqn":"$NQN:vol-vol1"}}]}]}
+ "params":{"name":"Nvme0","trtype":"tcp","adrfam":"ipv4","traddr":"127.0.0.1","trsvcid":"${PORT[$1]}","subnqn":"$NQN:vol-vol1"}}]}]}
 EOF
+}
+for n in a b c; do client_json "$n"; done
+VIA=a     # the node whose export of vol1 the host uses
 truncate -s "${VOL_MB}M" expected.bin
 hostcore() { printf '0x%x' $((1 << CH)); }
 dd_to() {  # dd_to infile seek_mb -> 0 on success
   # spdk_dd ignores failed bdev writes and still exits 0: an I/O-queue error completion
   # in its log is the only sign, so treat one as a failed write.
-  "$SPDK/build/bin/spdk_dd" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json init-vol.json --if "$1" --ob Nvme0n1 \
+  "$SPDK/build/bin/spdk_dd" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json "init-$VIA.json" --if "$1" --ob Nvme0n1 \
     --bs 1048576 --seek "$2" >dd.log 2>&1 && ! grep -q 'print_completion.*qid:[1-9]' dd.log
 }
 dd_from() {  # dd_from outfile skip_mb count_mb
-  "$SPDK/build/bin/spdk_dd" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json init-vol.json --ib Nvme0n1 --of "$1" \
+  "$SPDK/build/bin/spdk_dd" "${NOHUGE[@]}" -s 512 -m "$(hostcore)" --json "init-$VIA.json" --ib Nvme0n1 --of "$1" \
     --bs 1048576 --skip "$2" --count "$3" >dd.log 2>&1 || { tail -20 dd.log; fail "read over NVMe/TCP"; }
 }
 put() {  # put name size_mb offset_mb
@@ -139,10 +150,22 @@ expect() {  # expect mb: vol1 [0, mb) equals expected.bin
   cmp -n "$(($1 << 20))" rb.bin expected.bin || fail "vol1 read-back differs"
   echo "  vol1 [0, $1 MiB) reads back correctly"
 }
-exported() { rpc a nvmf_get_subsystems | grep -q "$NQN:vol-vol1"; }
-nexus_ok() {  # running, not fenced, etcd-backed, generation as in etcd
+exported() { rpc "${1:-a}" nvmf_get_subsystems | grep -q "$NQN:vol-vol1"; }
+nexus_ok() {  # nexus_ok [node]: running, not fenced, etcd-backed, generation as in etcd
   local g; g=$(vol 'v["generation"]')
-  rpc a nvx_rvol_info '{"name":"vol1"}' | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (not d['fenced'] and d['etcd'] and d['generation']==$g) else 1)"
+  rpc "${1:-a}" nvx_rvol_info '{"name":"vol1"}' | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (not d['fenced'] and d['etcd'] and d['generation']==$g) else 1)"
+}
+rinfo() {  # rinfo node PYEXPR: evaluate on node's nvx_rvol_info vol1 (as d)
+  rpc "$1" nvx_rvol_info '{"name":"vol1"}' | python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$2"
+}
+no_rvol() { ! rpc "$1" nvx_rvol_info '{"name":"vol1"}' >/dev/null 2>&1; }
+# shard_held node host_id key: node's shard of vol1 is reserved by host_id with key (spec 10.1)
+shard_held() {
+  rpc "$1" nvx_pr_info | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+ns = [n for n in d['namespaces'] if n['bdev'] == 's-$UUID']
+sys.exit(0 if ns and ns[0]['holder'] == '$2' and ns[0]['key'] == $3 and ns[0]['rtype'] == 2 else 1)"
 }
 full_sync() { [[ "$(vol 'in_sync()')" == "[1, 2, 3]" ]]; }
 three_up() { ctl node list | grep -q '3 nodes, 3 up'; }
@@ -247,7 +270,50 @@ nexus_ok || fail "the Nexus is not running after an agent restart"
 echo "  generation stays $G0"
 expect 224
 
-step "9. nuvctl rvol delete: shards, exports and records are gone"
+step "9. failover: A cut off from the control plane, vol1 moves to B; the shards fence A"
+UUID=$(vol 'v["uuid"]')
+G0=$(vol 'v["generation"]')
+HB=$(rpc b nvx_pr_config '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["host_id"])')
+HA=$(rpc a nvx_pr_config '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["host_id"])')
+[[ -n "$HB" && "$HA" != "$HB" ]] || fail "host ids: a=$HA b=$HB"
+for n in a b c; do shard_held "$n" "$HA" "$G0" || fail "node $n: shard not reserved by A with key $G0"; done
+echo "  before: every shard reserved by A (host $HA), key = generation $G0"
+stop_agent a
+ctl rvol move vol1 --to node-b | sed 's/^/  /'
+wait_for 60 "B's Nexus running" nexus_ok b
+wait_for 30 "vol1 exported by B" exported b
+GB=$(vol 'v["generation"]')
+(( GB == G0 + 2 )) || fail "generation $GB after the move, want $((G0 + 2)) (move, then B's claim)"
+for n in a b c; do shard_held "$n" "$HB" "$GB" || fail "node $n: shard not reserved by B with key $GB"; done
+echo "  B's Nexus (generation $GB) holds every shard's reservation, A's own shard included"
+head -c $((16 << 20)) /dev/urandom >stale.bin
+t0=$(date +%s)
+if dd_to stale.bin 768; then fail "the stale Nexus on A acknowledged a write after the failover"; fi
+dt=$(( $(date +%s) - t0 ))
+(( dt < 10 )) || fail "the stale write took ${dt}s to fail: fenced by the commit timeout, not by the shards"
+[[ "$(rinfo a 'd["fenced"]')" == True ]] || fail "A's Nexus is not fenced after a refused write"
+(( $(rinfo a 'd["stats"]["pr_conflicts"]') > 0 )) || fail "A's Nexus saw no reservation conflict"
+echo "  a write through A failed after ${dt}s: refused by the shards ($(rinfo a 'd["stats"]["pr_conflicts"]') conflicts), A fenced"
+VIA=b
+dd_from stale-rb.bin 768 16
+cmp -s stale-rb.bin <(head -c $((16 << 20)) /dev/zero) || fail "the refused write reached a shard: [768, 784) MiB is not zeroes"
+echo "  nothing of it landed: [768, 784) MiB still reads as zeroes through B"
+expect 224
+put d4 32 224
+expect 256
+start_agent a
+wait_for 30 "A drops its stale Nexus" no_rvol a
+! exported a || fail "A still exports vol1"
+echo "  A's agent is back: it stopped the stale Nexus and its export"
+kill_dp c
+start_dp c
+wait_for 60 "C's shard exported again" shard_held c "$HB" "$GB"
+echo "  C restarted: its shard is still reserved by B with key $GB (persisted)"
+wait_for 90 "every member in sync" full_sync
+expect 256
+(( $(rinfo b 'd["stats"]["pr_conflicts"]') == 0 )) || fail "B's Nexus saw a reservation conflict"
+
+step "10. nuvctl rvol delete: shards, exports and records are gone"
 UUID=$(vol 'v["uuid"]')
 ctl rvol delete vol1 | sed 's/^/  /'
 wait_for 30 "vol1 records gone" vol_gone
@@ -255,7 +321,7 @@ for n in a b c; do
   wait_for 20 "node $n shard deleted" shard_gone "$n" "$UUID"
   ! rpc "$n" nvmf_get_subsystems | grep -q "$UUID" || fail "node $n still exports a shard of vol1"
 done
-! rpc a nvmf_get_subsystems | grep -q "vol-vol1" || fail "vol1 still exported"
+for n in a b c; do ! rpc "$n" nvmf_get_subsystems | grep -q "vol-vol1" || fail "vol1 still exported by $n"; done
 echo "  no shard, export or record of vol1 left"
 for n in a b c; do { grep -h 'in-sync commit' "agent-$n.log" || true; } | sed 's/^.*msg=//' ; done | sort | uniq -c | sed 's/^/  /'
 

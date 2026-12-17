@@ -38,6 +38,7 @@ func main() {
 		ttl       = flag.Duration("ttl", 10*time.Second, "liveness lease TTL")
 		rpc       = flag.String("rpc", "", "data-plane JSON-RPC socket: run this node's part of replicated volumes")
 		commit    = flag.String("commit-socket", "/var/tmp/korslab-agent.sock", "socket the Nexus sends in-sync commits to")
+		prDir     = flag.String("pr-dir", "/var/lib/korslab/pr", "directory where the data plane keeps shard reservations across restarts")
 		nqn       = flag.String("nqn", agent.DefaultNQN, "NQN prefix of exported subsystems")
 
 		diskOn    = flag.Bool("disks", false, "discover this node's disks and publish the inventory to etcd (read-only)")
@@ -95,7 +96,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, inv)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, inv)
 		if ctx.Err() != nil {
 			break
 		}
@@ -110,7 +111,7 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
-	rpc, commitSock, nqn string, inv *agent.Inventory) error {
+	rpc, commitSock, nqn, prDir string, inv *agent.Inventory) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -141,7 +142,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		if n.Addr == "" {
 			return errors.New("--rpc needs --addr (the NVMe/TCP listen address host:port)")
 		}
-		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log}
+		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)

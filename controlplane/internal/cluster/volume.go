@@ -246,6 +246,45 @@ func (c *Client) ClaimNexus(ctx context.Context, uuid, node string) (schema.Volu
 	}, nil)
 }
 
+// MoveNexus makes node the volume's Nexus node: a failover (spec 10.1). The generation
+// goes up in the same compare-and-swap, so every in-sync commit of the Nexus that ran so
+// far is refused from now on. node's agent then claims the next generation and its Nexus
+// takes every shard's reservation over before it serves I/O, which fences the old one at
+// the storage level too (its reads and writes fail), even if it never talks to etcd again.
+// Only a started volume moves: a new one has no metadata to start from. Moving to the
+// node that already runs the Nexus changes nothing.
+func (c *Client) MoveNexus(ctx context.Context, ref, node string) (schema.Volume, error) {
+	s, err := c.GetVolume(ctx, ref)
+	if err != nil {
+		return schema.Volume{}, err
+	}
+	nodes, err := c.ListNodes(ctx)
+	if err != nil {
+		return schema.Volume{}, err
+	}
+	if !slices.ContainsFunc(nodes, func(n NodeStatus) bool { return n.ID == node }) {
+		return schema.Volume{}, fmt.Errorf("no node %q", node)
+	}
+	errSame := errors.New("same node")
+	v, err := c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+		switch {
+		case v.State == schema.VolDeleting:
+			return fmt.Errorf("volume %s is being deleted", v.Name)
+		case !v.Initialized:
+			return fmt.Errorf("volume %s has not started yet: nothing to fail over", v.Name)
+		case v.NexusNode == node:
+			return errSame
+		}
+		v.NexusNode = node
+		v.Generation++
+		return nil
+	}, nil)
+	if errors.Is(err, errSame) {
+		return v, nil
+	}
+	return v, err
+}
+
 // MarkInitialized records that the Nexus of generation gen wrote fresh metadata: later
 // starts must pass the committed in-sync sets.
 func (c *Client) MarkInitialized(ctx context.Context, uuid string, gen uint64) error {
