@@ -26,7 +26,7 @@
 #ifndef NVX_ETT_H
 #define NVX_ETT_H
 
-#include "nuvex/format.h"
+#include "korslab/format.h"
 
 #include <stdint.h>
 

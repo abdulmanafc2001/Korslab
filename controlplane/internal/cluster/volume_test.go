@@ -11,7 +11,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
 // upCluster starts etcd and n registered, heartbeating nodes in racks r0..r(n-1).

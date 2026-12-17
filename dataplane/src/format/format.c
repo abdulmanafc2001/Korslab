@@ -1,5 +1,5 @@
-#include "nuvex/format.h"
-#include "nuvex/slabmap.h"
+#include "korslab/format.h"
+#include "korslab/slabmap.h"
 
 #include "spdk/crc32.h"
 

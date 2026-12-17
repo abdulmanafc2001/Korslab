@@ -5,7 +5,7 @@
  * 256 MiB segments to placement groups, and each PG points at its volume shard. In
  * Phase 1 every PG of a volume points at that same local shard (single replica).
  *
- * Threading: the pool engine (nuvex/pool.h) is synchronous and single-owner. It runs on
+ * Threading: the pool engine (korslab/pool.h) is synchronous and single-owner. It runs on
  * a dedicated worker thread; reactors only queue requests (bdev_io driver context, no
  * allocation) and receive completions by spdk_thread_send_msg. Reactors never block.
  *

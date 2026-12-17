@@ -24,7 +24,7 @@
 #ifndef NVX_NEXUS_REMOTE_H
 #define NVX_NEXUS_REMOTE_H
 
-#include "nuvex/nexus.h"
+#include "korslab/nexus.h"
 
 #include <stdbool.h>
 #include <stdint.h>

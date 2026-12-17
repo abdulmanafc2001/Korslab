@@ -1,25 +1,25 @@
 /*
- * nuvex-disk: offline disk tool for on-disk format v1.
+ * korslab-disk: offline disk tool for on-disk format v1.
  *
- *   nuvex-disk format  <dev> [--size 10G] [--disk-id N] [--tier nvme|ssd|hdd] [--tier0]
+ *   korslab-disk format  <dev> [--size 10G] [--disk-id N] [--tier nvme|ssd|hdd] [--tier0]
  *                          [--reactors N] [--ring-mb N] [--meta-mb N] [--label TEXT] [--yes]
- *   nuvex-disk inspect <dev>
- *   nuvex-disk pool-create <dev>          initialise an empty pool (Tier 0 disk)
- *   nuvex-disk pool-info   <dev> [dev...] open the pool (all members, any order; runs recovery),
+ *   korslab-disk inspect <dev>
+ *   korslab-disk pool-create <dev>          initialise an empty pool (Tier 0 disk)
+ *   korslab-disk pool-info   <dev> [dev...] open the pool (all members, any order; runs recovery),
  *                                       list disks and volumes
- *   nuvex-disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd [--label TEXT]
+ *   korslab-disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd [--label TEXT]
  *                          [--size 10G] [--yes]
  *                                       format <new-dev> as a data disk of the pool and add it
- *   nuvex-disk alloc   <dev> [count]      allocate slabs (testing)
- *   nuvex-disk free    <dev> <slab>
+ *   korslab-disk alloc   <dev> [count]      allocate slabs (testing)
+ *   korslab-disk free    <dev> <slab>
  *
  * <dev> is a block device or an image file (--size creates/extends a sparse file).
- * Never run against a disk that a running nuvex-dataplane has open.
+ * Never run against a disk that a running korslab-dataplane has open.
  */
-#include "nuvex/blkdev.h"
-#include "nuvex/format.h"
-#include "nuvex/pool.h"
-#include "nuvex/slabmap.h"
+#include "korslab/blkdev.h"
+#include "korslab/format.h"
+#include "korslab/pool.h"
+#include "korslab/slabmap.h"
 
 #include <errno.h>
 #include <getopt.h>
@@ -166,7 +166,7 @@ cmd_format(int argc, char **argv)
 		}
 	}
 	if (optind != argc - 1) {
-		fprintf(stderr, "usage: nuvex-disk format <dev> [options]\n");
+		fprintf(stderr, "usage: korslab-disk format <dev> [options]\n");
 		return 2;
 	}
 	rc = nvx_blkdev_open_file(&dev, argv[optind], size != 0, size);
@@ -271,7 +271,7 @@ cmd_pool(const char *cmd, char **paths, int npaths)
 	int rc;
 
 	if (npaths < 1 || npaths > (int)NVX_POOL_MAX_DISKS || (!strcmp(cmd, "pool-create") && npaths != 1)) {
-		fprintf(stderr, "usage: nuvex-disk pool-create <tier0-dev> | pool-info <dev> [dev...]\n");
+		fprintf(stderr, "usage: korslab-disk pool-create <tier0-dev> | pool-info <dev> [dev...]\n");
 		return 2;
 	}
 	if (open_all(paths, npaths, devs, pdevs)) {
@@ -335,7 +335,7 @@ cmd_pool_add(int argc, char **argv)
 	}
 	n = argc - optind;
 	if (!add || tier < 0 || n < 1 || n >= (int)NVX_POOL_MAX_DISKS) {
-		fprintf(stderr, "usage: nuvex-disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd "
+		fprintf(stderr, "usage: korslab-disk pool-add-disk <pool devs...> --add <new-dev> --tier nvme|ssd|hdd "
 			"[--label TEXT] [--size 10G] [--yes]\n");
 		return 2;
 	}
@@ -386,7 +386,7 @@ main(int argc, char **argv)
 	int rc;
 
 	if (argc < 3) {
-		fprintf(stderr, "usage: nuvex-disk format|inspect|alloc|free|pool-create|pool-info|pool-add-disk <dev> ...\n");
+		fprintf(stderr, "usage: korslab-disk format|inspect|alloc|free|pool-create|pool-info|pool-add-disk <dev> ...\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "format")) {

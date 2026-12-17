@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Call any JSON-RPC method on an SPDK-based daemon (including our own methods).
 
-  scripts/rpc_call.py -s /tmp/nuvex.sock bdev_crashsim_crash '{"name":"Crash0","seed":1}'
+  scripts/rpc_call.py -s /tmp/korslab.sock bdev_crashsim_crash '{"name":"Crash0","seed":1}'
 """
 import argparse
 import json

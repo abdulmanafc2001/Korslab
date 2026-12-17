@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"nuvex/controlplane/internal/dataplane"
+	"korslab/controlplane/internal/dataplane"
 )
 
 func TestParseSize(t *testing.T) {

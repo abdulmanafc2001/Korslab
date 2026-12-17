@@ -1,5 +1,5 @@
 /*
- * Nexus engine (see nuvex/nexus.h): segments -> PGs -> replicated members.
+ * Nexus engine (see korslab/nexus.h): segments -> PGs -> replicated members.
  *
  * Degraded bitmaps are kept per member id ("track"), not per PG: a segment belongs to
  * exactly one PG, so the bits of one id in different PGs never overlap, and a node that
@@ -15,7 +15,7 @@
  *                 or slot 1 + i (degraded bitmap of track i). Interleaving keeps every
  *                 slot of a small volume inside the first 4 MiB extent of a thin shard.
  */
-#include "nuvex/nexus.h"
+#include "korslab/nexus.h"
 
 #include <assert.h>
 #include <errno.h>

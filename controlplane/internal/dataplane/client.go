@@ -1,4 +1,4 @@
-// Package dataplane talks to nuvex-dataplane's SPDK JSON-RPC socket.
+// Package dataplane talks to korslab-dataplane's SPDK JSON-RPC socket.
 //
 // The protocol is one JSON object per line over a Unix stream socket. Requests carry a
 // numeric id and the server echoes it in the response. Notifications (objects without

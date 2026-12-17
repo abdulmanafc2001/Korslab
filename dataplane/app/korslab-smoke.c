@@ -2,7 +2,7 @@
  * Week-1 smoke test: start SPDK, open a bdev, write one 4 KB block with a known
  * pattern, read it back and compare CRC32C. Exit code 0 on success.
  *
- *   nuvex-smoke --no-huge -s 512 --json tests/smoke/malloc.json [-b Malloc0]
+ *   korslab-smoke --no-huge -s 512 --json tests/smoke/malloc.json [-b Malloc0]
  */
 #include "spdk/stdinc.h"
 #include "spdk/bdev.h"
@@ -153,7 +153,7 @@ main(int argc, char **argv)
 	int rc;
 
 	spdk_app_opts_init(&opts, sizeof(opts));
-	opts.name = "nuvex-smoke";
+	opts.name = "korslab-smoke";
 	rc = spdk_app_parse_args(argc, argv, &opts, "b:", NULL, parse_arg, usage);
 	if (rc != SPDK_APP_PARSE_ARGS_SUCCESS) {
 		return rc == SPDK_APP_PARSE_ARGS_HELP ? 0 : 1;

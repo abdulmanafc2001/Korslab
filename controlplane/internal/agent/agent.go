@@ -31,16 +31,16 @@ import (
 	"strings"
 	"time"
 
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/dataplane"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/dataplane"
+	"korslab/controlplane/internal/schema"
 )
 
 // MetaMB is the Nexus metadata in front of every shard (NVX_NEXUS_META_BLOCKS x 4 KiB).
 const MetaMB = 4356
 
 // DefaultNQN is the NQN prefix of every subsystem the agent exports.
-const DefaultNQN = "nqn.2026-12.io.nuvex"
+const DefaultNQN = "nqn.2026-12.io.korslab"
 
 // Agent reconciles one node.
 type Agent struct {
@@ -313,7 +313,7 @@ func (a *Agent) export(l *local, nqn, bdev string) error {
 	}
 	serial := fmt.Sprintf("NVX%013d", time.Now().UnixNano()%1e13)
 	if err := l.dp.Call("nvmf_create_subsystem", map[string]any{"nqn": nqn, "allow_any_host": true,
-		"serial_number": serial, "model_number": "Nuvex"}, nil); err != nil {
+		"serial_number": serial, "model_number": "Korslab"}, nil); err != nil {
 		return fmt.Errorf("nvmf_create_subsystem: %w", err)
 	}
 	if err := l.dp.Call("nvmf_subsystem_add_ns", map[string]any{"nqn": nqn,

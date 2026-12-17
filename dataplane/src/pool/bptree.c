@@ -1,5 +1,5 @@
-#include "nuvex/bptree.h"
-#include "nuvex/journal.h" /* nvx_crc32c */
+#include "korslab/bptree.h"
+#include "korslab/journal.h" /* nvx_crc32c */
 
 #include <errno.h>
 #include <stdlib.h>

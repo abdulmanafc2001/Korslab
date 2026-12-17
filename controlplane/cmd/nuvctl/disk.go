@@ -8,9 +8,9 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/disks"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/disks"
+	"korslab/controlplane/internal/schema"
 )
 
 // Disk inventory (Phase 2 M4.5): what each agent found, from etcd.
@@ -57,8 +57,8 @@ func diskProbe(args []string) error {
 		return err
 	}
 	switch {
-	case c.Nuvex:
-		fmt.Printf("%s: Nuvex pool disk (pool %s, disk %d, tier %d)\n", args[0], c.PoolUUID, c.DiskID, c.Tier)
+	case c.Korslab:
+		fmt.Printf("%s: Korslab pool disk (pool %s, disk %d, tier %d)\n", args[0], c.PoolUUID, c.DiskID, c.Tier)
 	case c.Empty:
 		fmt.Printf("%s: empty (%s): eligible\n", args[0], human(uint64(size)))
 	default:

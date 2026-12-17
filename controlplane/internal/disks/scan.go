@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
-// Policy says which disks of a node Nuvex may consider. A disk that fails it is listed
+// Policy says which disks of a node Korslab may consider. A disk that fails it is listed
 // as ineligible without being opened.
 type Policy struct {
 	Tiers   []string       // allowed tiers (nvme, ssd, hdd); empty: all
@@ -24,7 +24,7 @@ type Policy struct {
 	ByID    []string       // glob patterns over /dev/disk/by-id names; empty: any
 }
 
-// MinDiskBytes is the smallest disk Nuvex formats (a few slabs past its metadata).
+// MinDiskBytes is the smallest disk Korslab formats (a few slabs past its metadata).
 const MinDiskBytes = 1 << 30
 
 // Scanner reads a node's devices. The roots are fields so tests can point them at a
@@ -173,9 +173,9 @@ func (s *Scanner) probe(d *schema.Disk) {
 	switch {
 	case err != nil:
 		d.Reason = "cannot read: " + err.Error()
-	case c.Nuvex:
+	case c.Korslab:
 		d.State, d.PoolUUID, d.PoolDiskID = schema.DiskMember, c.PoolUUID, c.DiskID
-		d.Reason = fmt.Sprintf("Nuvex pool %s, disk %d", c.PoolUUID, c.DiskID)
+		d.Reason = fmt.Sprintf("Korslab pool %s, disk %d", c.PoolUUID, c.DiskID)
 	case c.Empty:
 		d.State = schema.DiskEligible
 	default:

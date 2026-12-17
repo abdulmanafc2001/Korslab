@@ -1,7 +1,7 @@
-#include "nuvex/pool.h"
-#include "nuvex/bptree.h"
-#include "nuvex/ett.h"
-#include "nuvex/journal.h"
+#include "korslab/pool.h"
+#include "korslab/bptree.h"
+#include "korslab/ett.h"
+#include "korslab/journal.h"
 
 #include <errno.h>
 #include <stdio.h>

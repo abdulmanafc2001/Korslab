@@ -1,4 +1,4 @@
-#include "nuvex/journal.h"
+#include "korslab/journal.h"
 
 #include "spdk/crc32.h"
 

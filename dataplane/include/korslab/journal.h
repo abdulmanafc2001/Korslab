@@ -19,7 +19,7 @@
 #ifndef NVX_JOURNAL_H
 #define NVX_JOURNAL_H
 
-#include "nuvex/blkdev.h"
+#include "korslab/blkdev.h"
 
 #include <stddef.h>
 #include <stdint.h>

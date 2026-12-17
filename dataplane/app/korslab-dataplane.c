@@ -1,10 +1,10 @@
 /*
- * nuvex-dataplane: the storage node daemon. An SPDK target with the standard bdev
+ * korslab-dataplane: the storage node daemon. An SPDK target with the standard bdev
  * modules, the pool/volume module (nvx_pool_open, nvx_vol_*), the NVMe-oF target
  * (nvmf_* RPCs, TCP transport) and the crash-simulator bdev (development builds),
  * driven entirely over JSON-RPC. Later phases add replication and the Nexus.
  *
- *   nuvex-dataplane [SPDK options] -r /path/to/rpc.sock
+ *   korslab-dataplane [SPDK options] -r /path/to/rpc.sock
  */
 #include "spdk/stdinc.h"
 #include "spdk/event.h"
@@ -14,7 +14,7 @@ static void
 started(void *arg)
 {
 	(void)arg;
-	SPDK_NOTICELOG("nuvex-dataplane ready\n");
+	SPDK_NOTICELOG("korslab-dataplane ready\n");
 }
 
 int
@@ -24,7 +24,7 @@ main(int argc, char **argv)
 	int rc;
 
 	spdk_app_opts_init(&opts, sizeof(opts));
-	opts.name = "nuvex-dataplane";
+	opts.name = "korslab-dataplane";
 	rc = spdk_app_parse_args(argc, argv, &opts, NULL, NULL, NULL, NULL);
 	if (rc != SPDK_APP_PARSE_ARGS_SUCCESS) {
 		return rc == SPDK_APP_PARSE_ARGS_HELP ? 0 : 1;

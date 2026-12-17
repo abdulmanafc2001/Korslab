@@ -1,4 +1,4 @@
-#include "nuvex/ett.h"
+#include "korslab/ett.h"
 
 #include <errno.h>
 #include <stdlib.h>

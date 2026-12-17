@@ -1,5 +1,5 @@
-#include "nuvex/ackcheck.h"
-#include "nuvex/crashsim.h"
+#include "korslab/ackcheck.h"
+#include "korslab/crashsim.h"
 
 #include "spdk/crc32.h"
 

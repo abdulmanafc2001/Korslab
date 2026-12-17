@@ -11,7 +11,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
 // SyncDisks makes node's inventory in etcd equal to disks: new and changed records are

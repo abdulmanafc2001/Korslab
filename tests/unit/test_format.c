@@ -1,9 +1,9 @@
 /* Unit and crash tests for on-disk format v1: layout, superblocks, slab allocator. */
-#include "nuvex/blkdev.h"
-#include "nuvex/crashsim.h"
-#include "nuvex/format.h"
-#include "nuvex/rng.h"
-#include "nuvex/slabmap.h"
+#include "korslab/blkdev.h"
+#include "korslab/crashsim.h"
+#include "korslab/format.h"
+#include "korslab/rng.h"
+#include "korslab/slabmap.h"
 
 #include <CUnit/Basic.h>
 #include <errno.h>

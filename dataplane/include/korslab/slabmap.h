@@ -10,8 +10,8 @@
 #ifndef NVX_SLABMAP_H
 #define NVX_SLABMAP_H
 
-#include "nuvex/blkdev.h"
-#include "nuvex/format.h"
+#include "korslab/blkdev.h"
+#include "korslab/format.h"
 
 #include <stdint.h>
 

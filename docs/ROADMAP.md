@@ -1,8 +1,8 @@
-# Nuvex roadmap
+# Korslab roadmap
 
 Where the project stands, what each release will contain, and what is left.
 The phases and their scope come from the design specification
-(`docs/Low-Level Architecture_ Nuvex Distributed Storage System v4.3.pdf`, section "Phases").
+(`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
 Last updated: 2026-12-17 (Phase 1 complete; verified on dev-22, after Phase 2 M4.5d).

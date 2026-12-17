@@ -2,8 +2,8 @@
  * SPDK bdev module for the crash simulator. TEST INFRASTRUCTURE ONLY: it uses a mutex
  * and malloc on the I/O path, which production data-plane code must never do.
  */
-#include "nuvex/bdev_crashsim.h"
-#include "nuvex/crashsim.h"
+#include "korslab/bdev_crashsim.h"
+#include "korslab/crashsim.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/bdev_module.h"

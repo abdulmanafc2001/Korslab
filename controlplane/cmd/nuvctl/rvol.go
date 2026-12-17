@@ -9,8 +9,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/schema"
 )
 
 // Replicated volumes: records in etcd, built by the agents (internal/agent).

@@ -1,5 +1,5 @@
-#include "nuvex/bdev_crashsim.h"
-#include "nuvex/crashsim.h"
+#include "korslab/bdev_crashsim.h"
+#include "korslab/crashsim.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/bdev.h"

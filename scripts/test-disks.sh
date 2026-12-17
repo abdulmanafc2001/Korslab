@@ -4,8 +4,8 @@
 # is opened, so it is safe on any machine.
 #
 #   1. disks: an empty one, one with a real ext4 (mkfs.ext4, or its magic), one with
-#      partitions, one held by device-mapper, one mounted, a real Nuvex pool disk
-#      (nuvex-disk format), a loop device and a removable one (not listed)
+#      partitions, one held by device-mapper, one mounted, a real Korslab pool disk
+#      (korslab-disk format), a loop device and a removable one (not listed)
 #   2. the agent publishes the inventory; nuvctl disk list shows each state and reason
 #   3. hot add: a new empty disk appears as eligible within a rescan
 #   4. a disk gets written (data in its first MiB): it turns ineligible
@@ -53,7 +53,7 @@ FAKE="$WORK/host"
 ETCD_PID="" AGENT_PID="" DP_PID=""
 read -r CD CH _ <<<"${NVX_CORES:-1 2}"
 if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
-NQN=nqn.2026-12.io.nuvex:vol-v1
+NQN=nqn.2026-12.io.korslab:vol-v1
 PORT=4430
 
 cleanup() {
@@ -108,13 +108,13 @@ disk() {
   truncate -s "$(($2))M" "$FAKE/dev/$1"
 }
 start_agent() {  # start_agent [extra flags]
-  "$BUILD/nuvex-agent" --etcd "$EP" --id node-a --rack rack-a --ttl 3s --disks --disk-root "$FAKE" \
+  "$BUILD/korslab-agent" --etcd "$EP" --id node-a --rack rack-a --ttl 3s --disks --disk-root "$FAKE" \
     --disk-rescan 1s "$@" >>"$WORK/agent.log" 2>&1 &
   AGENT_PID=$!
 }
 
-[[ -x "$ETCD_BIN" && -x "$BUILD/nuvctl" && -x "$BUILD/nuvex-agent" && -x "$BUILD/nuvex-disk" ]] ||
-  { echo "need $ETCD_BIN and build/{nuvctl,nuvex-agent,nuvex-disk} (make dataplane controlplane)"; exit 2; }
+[[ -x "$ETCD_BIN" && -x "$BUILD/nuvctl" && -x "$BUILD/korslab-agent" && -x "$BUILD/korslab-disk" ]] ||
+  { echo "need $ETCD_BIN and build/{nuvctl,korslab-agent,korslab-disk} (make dataplane controlplane)"; exit 2; }
 rm -f -r -- "$WORK"
 mkdir -p "$WORK" "$FAKE/sys/block" "$FAKE/dev/disk/by-id" "$FAKE/proc"
 cd "$WORK"
@@ -134,8 +134,8 @@ mkdir -p "$FAKE/sys/block/sdd/sdd1" && echo 1 >"$FAKE/sys/block/sdd/sdd1/partiti
 disk sde 2048 8:64                        # held by device-mapper (LVM)
 mkdir -p "$FAKE/sys/block/sde/holders/dm-3"
 disk sdf 2048 8:80                        # mounted
-disk nvme0n1 4096 259:0                   # a real Nuvex pool disk
-"$BUILD/nuvex-disk" format "$FAKE/dev/nvme0n1" --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label disks-test --yes >/dev/null
+disk nvme0n1 4096 259:0                   # a real Korslab pool disk
+"$BUILD/korslab-disk" format "$FAKE/dev/nvme0n1" --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label disks-test --yes >/dev/null
 ln -s ../../nvme0n1 "$FAKE/dev/disk/by-id/nvme-eui.00aa"
 disk nvme1n1 4096 259:1                   # empty NVMe
 ln -s ../../nvme1n1 "$FAKE/dev/disk/by-id/nvme-eui.00bb"
@@ -161,7 +161,7 @@ is_state sdc ineligible "ext2/3/4" || fail "sdc (ext4): $(state_of sdc)"
 is_state sdd ineligible "has partitions: sdd1" || fail "sdd (partitions): $(state_of sdd)"
 is_state sde ineligible "held by dm-3" || fail "sde (dm): $(state_of sde)"
 is_state sdf ineligible "mounted on /var/lib/docker" || fail "sdf (mounted): $(state_of sdf)"
-is_state nvme0n1 member "Nuvex pool" || fail "nvme0n1 (pool disk): $(state_of nvme0n1)"
+is_state nvme0n1 member "Korslab pool" || fail "nvme0n1 (pool disk): $(state_of nvme0n1)"
 is_gone loop0 || fail "loop0 listed"
 is_gone sdz || fail "removable sdz listed"
 ctl --json disk list | python3 -c '
@@ -208,7 +208,7 @@ rpc() { "$ROOT/scripts/rpc_call.py" -s "$WORK/dp.sock" "$@"; }
 SPDK_DD="$SPDK/build/bin/spdk_dd"
 start_dp() {
   rm -f -- "$WORK/dp.sock"
-  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/dp.sock" -m "$(printf '0x%x' $((1 << CD)))" >>"$WORK/dp.log" 2>&1 &
+  "$BUILD/korslab-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/dp.sock" -m "$(printf '0x%x' $((1 << CD)))" >>"$WORK/dp.log" 2>&1 &
   DP_PID=$!
   for _ in $(seq 100); do
     [[ -S "$WORK/dp.sock" ]] && rpc spdk_get_version >/dev/null 2>&1 && return 0
@@ -241,7 +241,7 @@ import json, sys
 print(next(d["id"] for d in json.load(sys.stdin) if d["name"] == sys.argv[1]))' "$1"
 }
 claim_error() {
-  "${ETCD_BIN%/etcd}/etcdctl" --endpoints "$EP" get --print-value-only "/nuvex/v1/diskclaims/node-a/$1" 2>/dev/null |
+  "${ETCD_BIN%/etcd}/etcdctl" --endpoints "$EP" get --print-value-only "/korslab/v1/diskclaims/node-a/$1" 2>/dev/null |
     python3 -c 'import json,sys; t=sys.stdin.read(); print(json.loads(t).get("error","") if t.strip() else "")'
 }
 claim_answered() { [[ -n "$(claim_error "$1")" ]]; }
@@ -251,14 +251,14 @@ start_rpc_agent() {  # start_rpc_agent manual|auto
 
 step "8. a data plane with a pool and an exported volume; the agent with --rpc"
 kill "$AGENT_PID"; wait "$AGENT_PID" 2>/dev/null || true
-"$BUILD/nuvex-disk" format "$WORK/pool.img" --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label disks-pool --yes >/dev/null
-"$BUILD/nuvex-disk" pool-create "$WORK/pool.img" >/dev/null
+"$BUILD/korslab-disk" format "$WORK/pool.img" --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label disks-pool --yes >/dev/null
+"$BUILD/korslab-disk" pool-create "$WORK/pool.img" >/dev/null
 start_dp
 rpc nvx_pool_open "{\"path\":\"$WORK/pool.img\"}" >/dev/null
 rpc nvx_vol_create '{"name":"v1","size_mb":1024}' >/dev/null
 export_v1
 start_rpc_agent manual
-wait_for 10 "the other pool's disk marked" is_state nvme0n1 member "another Nuvex pool"
+wait_for 10 "the other pool's disk marked" is_state nvme0n1 member "another Korslab pool"
 echo "  nvme0n1: $(state_of nvme0n1)"
 [[ "$(pool_disks)" == 1 ]] || fail "pool has $(pool_disks) disks, want 1"
 

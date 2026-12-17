@@ -8,7 +8,7 @@
  * An I/O that crosses a segment boundary is split into one child I/O per segment, so
  * Phase 2 can place the segments on different nodes without changing this layer.
  *
- * The engine is synchronous and single-owner, like nuvex/pool.h: it is called from the
+ * The engine is synchronous and single-owner, like korslab/pool.h: it is called from the
  * pool worker thread, never from a reactor. It provides the routing, the hashes that
  * the Go control plane already uses (controlplane/placement) and the in-sync set
  * replication rules below. Encryption, CRC generation, QoS and reservation fencing
@@ -59,7 +59,7 @@
 #ifndef NVX_NEXUS_H
 #define NVX_NEXUS_H
 
-#include "nuvex/blkdev.h"
+#include "korslab/blkdev.h"
 
 #include <stdbool.h>
 #include <stdint.h>

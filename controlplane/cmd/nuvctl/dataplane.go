@@ -10,7 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"nuvex/controlplane/internal/dataplane"
+	"korslab/controlplane/internal/dataplane"
 )
 
 func dataplaneCommand(sock string, timeout time.Duration, asJSON bool, args []string) error {
@@ -598,7 +598,7 @@ func poolDrainDisk(c *dataplane.Client, asJSON bool, args []string) error {
 
 func poolRemoveDisk(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("pool remove-disk")
-	noWipe := fs.Bool("no-wipe", false, "keep its superblocks (the disk still looks like a Nuvex disk)")
+	noWipe := fs.Bool("no-wipe", false, "keep its superblocks (the disk still looks like a Korslab disk)")
 	pos, err := parseAnywhere(fs, args)
 	if err != nil {
 		return err

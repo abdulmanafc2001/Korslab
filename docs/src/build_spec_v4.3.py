@@ -219,7 +219,7 @@ def diagram2():
 
 # ------------------------------------------------------------------ cover
 P("LOW-LEVEL SYSTEM ARCHITECTURE &amp; DESIGN SPECIFICATION (MASTER)", "kicker")
-P("Nuvex: C / SPDK Distributed Storage Engine", "title")
+P("Korslab: C / SPDK Distributed Storage Engine", "title")
 P("Unified Block &amp; ReadWriteMany (RWX) Storage Platform for VMs and Kubernetes", "sub")
 P("<b>Version:</b> 4.3 (Direct Client Access Revision) &nbsp;&nbsp; <b>Data Plane:</b> C11/C17 + SPDK &nbsp;&nbsp; "
   "<b>Control Plane:</b> Go + etcd (Raft) + gRPC<br/>"
@@ -1176,14 +1176,14 @@ class NumberedCanvas(rl_canvas.Canvas):
             self.line(20 * mm, 15 * mm, A4[0] - 20 * mm, 15 * mm)
             self.setFont("Helvetica", 7.8)
             self.setFillColor(GREY)
-            self.drawString(20 * mm, 10.5 * mm, f"Nuvex Distributed Storage Architecture ({VER})")
+            self.drawString(20 * mm, 10.5 * mm, f"Korslab Distributed Storage Architecture ({VER})")
             self.drawRightString(A4[0] - 20 * mm, 10.5 * mm, f"Page {self._pageNumber} of {n}")
             super().showPage()
         super().save()
 
 
 doc = BaseDocTemplate(OUT, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=18 * mm,
-                      bottomMargin=22 * mm, title="Nuvex: C / SPDK Distributed Storage Engine - v4.3 Master",
+                      bottomMargin=22 * mm, title="Korslab: C / SPDK Distributed Storage Engine - v4.3 Master",
                       author="Architecture Team", subject="Low-level architecture & design specification")
 frame = Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height, id="f")
 doc.addPageTemplates([PageTemplate(id="p", frames=[frame])])

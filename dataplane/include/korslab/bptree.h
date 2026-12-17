@@ -16,7 +16,7 @@
 #ifndef NVX_BPTREE_H
 #define NVX_BPTREE_H
 
-#include "nuvex/blkdev.h"
+#include "korslab/blkdev.h"
 
 #include <stdint.h>
 

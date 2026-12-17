@@ -3,8 +3,8 @@
  * per-PG target routing, group-commit preparation, flush de-duplication and errors;
  * replication: in-sync set, ejection, fencing, read failover, rebuild (spec 5.5-5.8).
  */
-#include "nuvex/nexus.h"
-#include "nuvex/rng.h"
+#include "korslab/nexus.h"
+#include "korslab/rng.h"
 
 #include <CUnit/Basic.h>
 #include <abt.h>

@@ -1,4 +1,4 @@
-project('nuvex-dataplane', 'c',
+project('korslab-dataplane', 'c',
   version : '0.0.1',
   default_options : ['c_std=c11', 'warning_level=2', 'werror=true', 'buildtype=debugoptimized'])
 
@@ -20,7 +20,7 @@ spdk = [
 spdk_libdir = run_command('pkg-config', '--variable=libdir', 'spdk_event', check : true).stdout().strip()
 dpdk_libdir = run_command('pkg-config', '--variable=libdir', 'libdpdk', check : false).stdout().strip()
 
-executable('nuvex-smoke', 'app/nuvex-smoke.c',
+executable('korslab-smoke', 'app/korslab-smoke.c',
   include_directories : include_directories('include'),
   dependencies : spdk,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
@@ -125,10 +125,10 @@ bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.
 spdk_nvmf_deps = [dependency('spdk_event_nvmf'), dependency('spdk_nvmf'), dependency('spdk_sock_posix'),
   dependency('spdk_event_sock'), dependency('spdk_sock')]
-executable('nuvex-dataplane', 'app/nuvex-dataplane.c',
+executable('korslab-dataplane', 'app/korslab-dataplane.c',
   dependencies : [bdev_crashsim_dep, bdev_nvxvol_dep, spdk_nvmf_deps],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 
-executable('nuvex-disk', 'app/nuvex-disk.c',
+executable('korslab-disk', 'app/korslab-disk.c',
   dependencies : pool_dep,
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))

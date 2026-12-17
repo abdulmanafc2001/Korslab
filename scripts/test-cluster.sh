@@ -36,7 +36,7 @@ if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ETCD_BIN="${NVX_ETCD_BIN:-$ROOT/.tools/bin/etcd}"
 EP=127.0.0.1:23790
-NQN=nqn.2026-12.io.nuvex
+NQN=nqn.2026-12.io.korslab
 VOL_MB=1024
 declare -A PORT=([a]=4420 [b]=4421 [c]=4422) CORE=([a]=$CA [b]=$CB [c]=$CC) PID=() AGENT=()
 STARTED=()
@@ -87,7 +87,7 @@ wait_for() {  # wait_for seconds description command...
 start_dp() {  # start_dp a|b|c
   local n=$1
   rm -f -- "$WORK/$n.sock"
-  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
+  "$BUILD/korslab-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
     >>"$WORK/$n.log" 2>&1 &
   PID[$n]=$!; STARTED+=("$!")
   for _ in $(seq 100); do
@@ -100,7 +100,7 @@ start_dp() {  # start_dp a|b|c
 
 start_agent() {  # start_agent a|b|c
   local n=$1
-  "$BUILD/nuvex-agent" --etcd "$EP" --id "node-$n" --rack "rack-$n" --addr "127.0.0.1:${PORT[$n]}" \
+  "$BUILD/korslab-agent" --etcd "$EP" --id "node-$n" --rack "rack-$n" --addr "127.0.0.1:${PORT[$n]}" \
     --rpc "$WORK/$n.sock" --commit-socket "$WORK/$n.agent.sock" --ttl 3s >>"$WORK/agent-$n.log" 2>&1 &
   AGENT[$n]=$!
 }
@@ -160,8 +160,8 @@ step "1. etcd and three nodes (pool, data plane, agent each)"
 ETCD_PID=$!
 wait_for 20 "etcd" ctl node list
 for n in a b c; do
-  "$BUILD/nuvex-disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
-  "$BUILD/nuvex-disk" pool-create "$n.img" >/dev/null
+  "$BUILD/korslab-disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
+  "$BUILD/korslab-disk" pool-create "$n.img" >/dev/null
   start_dp "$n"
   start_agent "$n"
 done
@@ -214,7 +214,7 @@ expect 224
 
 step "6. generation bumped in etcd behind the Nexus: the agent replaces the stale instance"
 G0=$(vol 'v["generation"]')
-KEY="/nuvex/v1/volumes/$(vol 'v["uuid"]')"
+KEY="/korslab/v1/volumes/$(vol 'v["uuid"]')"
 ETCDCTL="${ETCD_BIN%/etcd}/etcdctl"
 "$ETCDCTL" --endpoints "$EP" get --print-value-only "$KEY" |
   python3 -c 'import json,sys; v=json.load(sys.stdin); v["generation"]+=1; print(json.dumps(v))' >bumped.json

@@ -1,4 +1,4 @@
-// Package disks finds a node's block devices and decides which ones Nuvex may claim
+// Package disks finds a node's block devices and decides which ones Korslab may claim
 // (Phase 2 M4.5, spec 3.2 and 11). The rule is the one of Ceph's ceph-volume and Rook:
 // only a completely empty disk is eligible. A disk with partitions, a filesystem, LVM,
 // RAID or Ceph signature, a mount, a holder (device-mapper, md) or any non-zero byte in
@@ -19,20 +19,20 @@ import (
 )
 
 // ProbeSpan is how much of each end of a disk is read: every partition table, volume
-// manager, RAID and filesystem label Nuvex knows of lies within it (the backup GPT,
+// manager, RAID and filesystem label Korslab knows of lies within it (the backup GPT,
 // md 0.90/1.0 and ZFS labels at the end; the rest at the start).
 const ProbeSpan = 1 << 20
 
 const nvxBlock = 4096
 
-// NuvexMagic is NVX_SB_MAGIC ("SDSPOOL1" little-endian) at offset 0 of the superblock,
+// KorslabMagic is NVX_SB_MAGIC ("SDSPOOL1" little-endian) at offset 0 of the superblock,
 // which is in the first and the last 4 KiB block of every pool disk.
-const NuvexMagic = 0x314C4F4F50534453
+const KorslabMagic = 0x314C4F4F50534453
 
 // Content is what a probe found.
 type Content struct {
 	Empty    bool   // every probed byte is zero
-	Nuvex    bool   // a Nuvex superblock: PoolUUID, DiskID, Tier are set
+	Korslab    bool   // a Korslab superblock: PoolUUID, DiskID, Tier are set
 	PoolUUID string // 8-4-4-4-12
 	DiskID   uint16
 	Tier     uint8
@@ -87,11 +87,11 @@ func Probe(r io.ReaderAt, size int64) (Content, error) {
 
 func probeBuf(head, tail []byte, size int64) Content {
 	for _, b := range [][]byte{head, tail[len(tail)-min(len(tail), nvxBlock):]} {
-		if len(b) >= 64 && binary.LittleEndian.Uint64(b) == NuvexMagic {
+		if len(b) >= 64 && binary.LittleEndian.Uint64(b) == KorslabMagic {
 			u := b[16:32]
-			return Content{Nuvex: true, DiskID: binary.LittleEndian.Uint16(b[48:]), Tier: b[50],
+			return Content{Korslab: true, DiskID: binary.LittleEndian.Uint16(b[48:]), Tier: b[50],
 				PoolUUID: fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16]),
-				What:     "Nuvex pool disk"}
+				What:     "Korslab pool disk"}
 		}
 	}
 	for _, s := range sigs {

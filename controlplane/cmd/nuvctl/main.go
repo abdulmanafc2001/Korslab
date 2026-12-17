@@ -20,9 +20,9 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/placement"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/placement"
+	"korslab/controlplane/internal/schema"
 )
 
 const usage = `usage: nuvctl [global flags] <command>
@@ -48,7 +48,7 @@ commands:
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
   rvol delete NAME|UUID        delete (the agents tear the volume down)
 
-  disk list [--node NODE]      every node's disks as its agent found them (nuvex-agent --disks):
+  disk list [--node NODE]      every node's disks as its agent found them (korslab-agent --disks):
                                eligible (empty), ineligible (with the reason) or member
   disk probe PATH              read-only check of one device or image on this machine
   disk add NODE DISK-ID [--wait 2m]

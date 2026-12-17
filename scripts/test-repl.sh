@@ -31,7 +31,7 @@ WORK="${1:-$BUILD/repl-test}"
 read -r CA CB CC CH <<<"${NVX_CORES:-1 2 3 4}"
 if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-NQN=nqn.2026-12.io.nuvex
+NQN=nqn.2026-12.io.korslab
 VOL_MB=1024
 META_MB=4356                      # NVX_NEXUS_META_BLOCKS * 4 KiB
 SHARD_MB=$((VOL_MB + META_MB))
@@ -55,7 +55,7 @@ rpc() { local n=$1; shift; "$ROOT/scripts/rpc_call.py" -s "$WORK/$n.sock" "$@"; 
 start_node() {  # start_node a|b|c [create]
   local n=$1
   rm -f -- "$WORK/$n.sock"
-  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
+  "$BUILD/korslab-dataplane" "${NOHUGE[@]}" -s 1024 -r "$WORK/$n.sock" -m "$(printf '0x%x' $((1 << ${CORE[$n]})))" \
     >>"$WORK/$n.log" 2>&1 &
   PID[$n]=$!; STARTED+=("$!")
   for _ in $(seq 100); do
@@ -70,7 +70,7 @@ start_node() {  # start_node a|b|c [create]
 }
 
 export_bdev() {  # export_bdev node nqn-suffix bdev
-  rpc "$1" nvmf_create_subsystem "{\"nqn\":\"$NQN:$2\",\"allow_any_host\":true,\"serial_number\":\"NVX$RANDOM\",\"model_number\":\"Nuvex\"}" >/dev/null
+  rpc "$1" nvmf_create_subsystem "{\"nqn\":\"$NQN:$2\",\"allow_any_host\":true,\"serial_number\":\"NVX$RANDOM\",\"model_number\":\"Korslab\"}" >/dev/null
   rpc "$1" nvmf_subsystem_add_ns "{\"nqn\":\"$NQN:$2\",\"namespace\":{\"bdev_name\":\"$3\"}}" >/dev/null
   rpc "$1" nvmf_subsystem_add_listener "{\"nqn\":\"$NQN:$2\",\"listen_address\":{\"trtype\":\"tcp\",\"adrfam\":\"ipv4\",\"traddr\":\"127.0.0.1\",\"trsvcid\":\"${PORT[$1]}\"}}" >/dev/null
 }
@@ -176,8 +176,8 @@ for n in a b c; do initiator "init-$n.json" "${PORT[$n]}" "shard-$n"; done
 
 step "1. three nodes, one pool and one ${SHARD_MB} MiB thin shard each"
 for n in a b c; do
-  "$BUILD/nuvex-disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
-  "$BUILD/nuvex-disk" pool-create "$n.img" >/dev/null
+  "$BUILD/korslab-disk" format "$n.img" --size 8G --tier0 --ring-mb 64 --meta-mb 256 --label "node-$n" --yes >/dev/null
+  "$BUILD/korslab-disk" pool-create "$n.img" >/dev/null
   start_node "$n" create
 done
 echo "  nodes up: A port ${PORT[a]}, B port ${PORT[b]}, C port ${PORT[c]}"

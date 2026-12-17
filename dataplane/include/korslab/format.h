@@ -18,7 +18,7 @@
 #ifndef NVX_FORMAT_H
 #define NVX_FORMAT_H
 
-#include "nuvex/blkdev.h"
+#include "korslab/blkdev.h"
 
 #include <stdint.h>
 

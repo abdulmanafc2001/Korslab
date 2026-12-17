@@ -3,7 +3,7 @@
 # NVMe/TCP, survive a target crash; a clone diverges without touching the snapshot.
 #
 #   1. format a sparse Tier 0 (NVMe) pool image, create the pool
-#   2. start nuvex-dataplane, open the pool, add a second (HDD) disk image and a third
+#   2. start korslab-dataplane, open the pool, add a second (HDD) disk image and a third
 #      (NVMe) one as the metadata mirror, create a thin volume (its extents spread over
 #      the disks), export it over NVMe/TCP
 #   3. build an ext4 filesystem image with test files (mkfs.ext4 -d, no root needed)
@@ -34,11 +34,11 @@ SPDK="$ROOT/third_party/spdk"
 BUILD="$ROOT/build"
 NVX_CTL="$BUILD/nuvctl"
 WORK="${1:-$BUILD/nvmf-test}"
-SOCK="$WORK/nuvex.sock"
+SOCK="$WORK/korslab.sock"
 PORT="${NVX_NVMF_PORT:-4420}"
 # NVX_HUGE=1 uses real hugepages (a server or k8s pod); the default --no-huge suits WSL.
 if [[ "${NVX_HUGE:-0}" == 1 ]]; then NOHUGE=(); else NOHUGE=(--no-huge); fi
-NQN="nqn.2026-12.io.nuvex:vol1"
+NQN="nqn.2026-12.io.korslab:vol1"
 RPC=("$ROOT/scripts/rpc_call.py" -s "$SOCK")
 export LD_LIBRARY_PATH="$SPDK/build/lib:$SPDK/dpdk/build/lib:$SPDK/isa-l/.libs:$SPDK/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 PATH="$PATH:/usr/sbin:/sbin"
@@ -46,7 +46,7 @@ PATH="$PATH:/usr/sbin:/sbin"
 for t in mkfs.ext4 e2fsck debugfs; do
   command -v "$t" >/dev/null || { echo "missing $t (apt install e2fsprogs)"; exit 2; }
 done
-[[ -x "$BUILD/nuvex-dataplane" && -x "$NVX_CTL" && -x "$SPDK/build/bin/spdk_dd" ]] || {
+[[ -x "$BUILD/korslab-dataplane" && -x "$NVX_CTL" && -x "$SPDK/build/bin/spdk_dd" ]] || {
   echo "build first: make spdk dataplane controlplane"; exit 2
 }
 
@@ -66,7 +66,7 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
 
 start_target() {
-  "$BUILD/nuvex-dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
+  "$BUILD/korslab-dataplane" "${NOHUGE[@]}" -s 1024 -r "$SOCK" -m 0x1 >>"$WORK/target.log" 2>&1 &
   TGT_PID=$!; STARTED+=("$!")
   for _ in $(seq 100); do
     [[ -S "$SOCK" ]] && "${RPC[@]}" spdk_get_version >/dev/null 2>&1 && return 0
@@ -82,7 +82,7 @@ add_ns() {  # namespaces are numbered in the order they are added: vol1 n1, snap
 
 export_volume() {  # export_volume bdev...
   "${RPC[@]}" nvmf_create_transport '{"trtype":"TCP"}' >/dev/null
-  "${RPC[@]}" nvmf_create_subsystem "{\"nqn\":\"$NQN\",\"allow_any_host\":true,\"serial_number\":\"NVX00000000000001\",\"model_number\":\"Nuvex Thin Volume\"}" >/dev/null
+  "${RPC[@]}" nvmf_create_subsystem "{\"nqn\":\"$NQN\",\"allow_any_host\":true,\"serial_number\":\"NVX00000000000001\",\"model_number\":\"Korslab Thin Volume\"}" >/dev/null
   for b in "$@"; do add_ns "$b"; done
   "${RPC[@]}" nvmf_subsystem_add_listener "{\"nqn\":\"$NQN\",\"listen_address\":{\"trtype\":\"tcp\",\"adrfam\":\"ipv4\",\"traddr\":\"127.0.0.1\",\"trsvcid\":\"$PORT\"}}" >/dev/null
   echo "exported $* as $NQN on 127.0.0.1:$PORT"
@@ -145,8 +145,8 @@ cat >initiator.json <<EOF
 EOF
 
 step "1. format a 4 GiB sparse pool image and create the pool"
-"$BUILD/nuvex-disk" format pool.img --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label nvmf-test --yes | tail -2
-"$BUILD/nuvex-disk" pool-create pool.img | head -1
+"$BUILD/korslab-disk" format pool.img --size 4G --tier0 --ring-mb 64 --meta-mb 256 --label nvmf-test --yes | tail -2
+"$BUILD/korslab-disk" pool-create pool.img | head -1
 
 disks() {
   "${RPC[@]}" nvx_pool_info | python3 -c "$(cat <<'PY'

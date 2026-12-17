@@ -1,7 +1,7 @@
-// nuvex-agent runs on every storage node. It registers the node in etcd and keeps a
+// korslab-agent runs on every storage node. It registers the node in etcd and keeps a
 // liveness lease. With --rpc it also runs the node's part of every replicated volume
 // (internal/agent): shards, NVMe/TCP exports, the Nexus, and the in-sync commits the
-// Nexus sends on --commit-socket. Later phases add: supervising nuvex-dataplane,
+// Nexus sends on --commit-socket. Later phases add: supervising korslab-dataplane,
 // quota/QoS leases and the CSI node service.
 package main
 
@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"nuvex/controlplane/internal/agent"
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/disks"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/agent"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/disks"
+	"korslab/controlplane/internal/schema"
 )
 
 var version = "dev"
@@ -37,11 +37,11 @@ func main() {
 		addr      = flag.String("addr", "", "data-plane address host:port (NVMe-oF)")
 		ttl       = flag.Duration("ttl", 10*time.Second, "liveness lease TTL")
 		rpc       = flag.String("rpc", "", "data-plane JSON-RPC socket: run this node's part of replicated volumes")
-		commit    = flag.String("commit-socket", "/var/tmp/nuvex-agent.sock", "socket the Nexus sends in-sync commits to")
+		commit    = flag.String("commit-socket", "/var/tmp/korslab-agent.sock", "socket the Nexus sends in-sync commits to")
 		nqn       = flag.String("nqn", agent.DefaultNQN, "NQN prefix of exported subsystems")
 
 		diskOn    = flag.Bool("disks", false, "discover this node's disks and publish the inventory to etcd (read-only)")
-		diskTiers = flag.String("disk-tiers", "", "comma-separated tiers Nuvex may consider (nvme,ssd,hdd); empty: all")
+		diskTiers = flag.String("disk-tiers", "", "comma-separated tiers Korslab may consider (nvme,ssd,hdd); empty: all")
 		diskMin   = flag.String("disk-min-size", "", "smallest disk to consider, e.g. 100GiB")
 		diskMax   = flag.String("disk-max-size", "", "largest disk to consider")
 		diskModel = flag.String("disk-model", "", "regular expression the disk model must match")

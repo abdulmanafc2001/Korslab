@@ -8,10 +8,10 @@
  * --tear  tear 512 B sectors at each crash and EXPECT the checker to find damage
  *     (proves the checker works end to end). Exit 0 = expectation met.
  */
-#include "nuvex/ackcheck.h"
-#include "nuvex/bdev_crashsim.h"
-#include "nuvex/crashsim.h"
-#include "nuvex/rng.h"
+#include "korslab/ackcheck.h"
+#include "korslab/bdev_crashsim.h"
+#include "korslab/crashsim.h"
+#include "korslab/rng.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/bdev.h"

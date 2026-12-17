@@ -97,8 +97,8 @@
 #ifndef NVX_POOL_H
 #define NVX_POOL_H
 
-#include "nuvex/blkdev.h"
-#include "nuvex/format.h"
+#include "korslab/blkdev.h"
+#include "korslab/format.h"
 
 #include <stdint.h>
 

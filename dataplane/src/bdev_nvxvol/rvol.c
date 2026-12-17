@@ -1,10 +1,10 @@
 /*
  * SPDK bdev module "nvx_rvol": replicated volumes (spec 5.4-5.8, Phase 2 M3).
  *
- * A replicated volume is a persist-mode Nexus (nuvex/nexus.h) whose members are volume
+ * A replicated volume is a persist-mode Nexus (korslab/nexus.h) whose members are volume
  * shards: the local one (a nvx_vol volume of this pool, reached through the pool worker)
  * and remote ones (nvx_vol volumes of other nodes, exported over NVMe/TCP and reached with
- * the SPDK initiator, nuvex/nexus_remote.h). Each shard holds NVX_NEXUS_META_BLOCKS of
+ * the SPDK initiator, korslab/nexus_remote.h). Each shard holds NVX_NEXUS_META_BLOCKS of
  * metadata in front of the client data, so it must be that much larger than the volume.
  *
  * Threading: every replicated volume runs on one "Nexus thread" per process, never on the
@@ -37,9 +37,9 @@
  *   nvx_rvol_info   {name}   members, per-PG states and degraded grains, committed sets, stats
  */
 #include "bdev_nvxvol_internal.h"
-#include "nuvex/nexus.h"
-#include "nuvex/nexus_remote.h"
-#include "nuvex/pool.h"
+#include "korslab/nexus.h"
+#include "korslab/nexus_remote.h"
+#include "korslab/pool.h"
 
 #include "spdk/bdev_module.h"
 #include "spdk/json.h"
@@ -1281,7 +1281,7 @@ rv_create_done(struct rv_req *r)
 
 	if (rc == 0) {
 		v->bdev.name = v->name;
-		v->bdev.product_name = "Nuvex Replicated Volume";
+		v->bdev.product_name = "Korslab Replicated Volume";
 		v->bdev.module = &rv_if;
 		v->bdev.blocklen = NVX_BLOCK_SIZE;
 		v->bdev.blockcnt = v->size_blocks;

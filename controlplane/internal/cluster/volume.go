@@ -12,8 +12,8 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"nuvex/controlplane/internal/placement"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/placement"
+	"korslab/controlplane/internal/schema"
 )
 
 // Errors of the volume operations.

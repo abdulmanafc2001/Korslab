@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
 // startEtcd runs a throwaway single-member etcd. Skips if no etcd binary is found

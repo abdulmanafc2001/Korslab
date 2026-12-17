@@ -9,7 +9,7 @@ import (
 )
 
 // Prefix is the root of every key this system writes.
-const Prefix = "/nuvex/v1"
+const Prefix = "/korslab/v1"
 
 // Node admin states. "in" nodes receive new placements; "out" nodes are drained.
 const (
@@ -17,7 +17,7 @@ const (
 	AdminOut = "out"
 )
 
-// Node is the persistent membership record: /nuvex/v1/nodes/<id>.
+// Node is the persistent membership record: /korslab/v1/nodes/<id>.
 // It survives restarts and crashes, so a dead node stays visible as "down".
 type Node struct {
 	ID         string    `json:"id"`
@@ -28,7 +28,7 @@ type Node struct {
 	Registered time.Time `json:"registered"`
 }
 
-// Alive is the liveness record: /nuvex/v1/alive/<id>, bound to an etcd lease (TTL).
+// Alive is the liveness record: /korslab/v1/alive/<id>, bound to an etcd lease (TTL).
 // It disappears on its own when the agent stops renewing.
 type Alive struct {
 	ID      string    `json:"id"`
@@ -55,7 +55,7 @@ type Member struct {
 	Node string `json:"node"`
 }
 
-// Volume is /nuvex/v1/volumes/<uuid> (spec 5.3). In Phase 2 every PG of a volume has
+// Volume is /korslab/v1/volumes/<uuid> (spec 5.3). In Phase 2 every PG of a volume has
 // the same member set; per-PG sets (striping over different nodes) come in Phase 3.
 //
 // Generation is the fencing token: a Nexus claims the volume by incrementing it, and
@@ -87,7 +87,7 @@ func (v *Volume) MemberNode(id uint32) string {
 	return ""
 }
 
-// PG is /nuvex/v1/pgs/<uuid>/<n>: the committed in-sync set (member ids). Members of
+// PG is /korslab/v1/pgs/<uuid>/<n>: the committed in-sync set (member ids). Members of
 // the volume that are not in it are out or rebuilding; their degraded bitmaps live on
 // the in-sync replicas. Epoch counts commits.
 type PG struct {
@@ -95,7 +95,7 @@ type PG struct {
 	Epoch  uint64   `json:"epoch"`
 }
 
-// Shard is /nuvex/v1/shards/<uuid>/<node>: a member's local shard, exported over
+// Shard is /korslab/v1/shards/<uuid>/<node>: a member's local shard, exported over
 // NVMe/TCP. Written by that node's agent once the shard exists and is exported.
 type Shard struct {
 	Node  string `json:"node"`
@@ -137,10 +137,10 @@ func ValidID(id string) error {
 const (
 	DiskEligible   = "eligible"   // matches the node's filter and is completely empty
 	DiskIneligible = "ineligible" // in use, holds data, or fails the filter: never touched
-	DiskMember     = "member"     // carries a Nuvex superblock (this or another pool)
+	DiskMember     = "member"     // carries a Korslab superblock (this or another pool)
 )
 
-// Disk is /nuvex/v1/disks/<node>/<id>: one block device of a node, as its agent last
+// Disk is /korslab/v1/disks/<node>/<id>: one block device of a node, as its agent last
 // saw it. ID is stable across reboots (WWN, NVMe EUI or serial; the kernel name only
 // when the device reports none).
 type Disk struct {
@@ -172,7 +172,7 @@ const (
 	ClaimAuto   = "auto"   // add every eligible disk
 )
 
-// DiskClaim is /nuvex/v1/diskclaims/<node>/<id>: an operator's request to add a disk to
+// DiskClaim is /korslab/v1/diskclaims/<node>/<id>: an operator's request to add a disk to
 // the node's pool (nuvctl disk add), with Action "remove" to drain it and take it out
 // (nuvctl disk remove), or with Action "replace" to put this (empty) disk into a failed
 // member's slot (nuvctl disk replace). The agent deletes it when done, or writes Error

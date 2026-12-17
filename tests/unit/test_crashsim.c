@@ -1,7 +1,7 @@
 /* Unit tests for the crash simulator and the acknowledged-write checker. */
-#include "nuvex/ackcheck.h"
-#include "nuvex/crashsim.h"
-#include "nuvex/rng.h"
+#include "korslab/ackcheck.h"
+#include "korslab/crashsim.h"
+#include "korslab/rng.h"
 
 #include "spdk/crc32.h"
 

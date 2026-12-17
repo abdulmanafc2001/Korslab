@@ -1,4 +1,4 @@
-module nuvex/controlplane
+module korslab/controlplane
 
 go 1.26.0
 

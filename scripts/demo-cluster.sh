@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cmd="${1:-}"; shift || true
 node=""; [[ "$cmd" == kill ]] && { node="$1"; shift; }
-DIR="${1:-${TMPDIR:-/tmp}/nuvex-demo}"
+DIR="${1:-${TMPDIR:-/tmp}/korslab-demo}"
 EP=127.0.0.1:23790
 
 case "$cmd" in
@@ -23,7 +23,7 @@ start)
   i=0
   while read -r id rack tb; do
     i=$((i + 1))
-    "$ROOT/build/nuvex-agent" --etcd "$EP" --id "$id" --rack "$rack" --weight-tb "$tb" \
+    "$ROOT/build/korslab-agent" --etcd "$EP" --id "$id" --rack "$rack" --weight-tb "$tb" \
       --addr "10.0.0.$i:4420" --ttl 3s >"$DIR/$id.log" 2>&1 &
     echo $! >"$DIR/$id.pid"
   done <<'NODES'

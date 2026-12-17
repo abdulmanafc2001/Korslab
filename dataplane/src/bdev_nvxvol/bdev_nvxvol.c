@@ -1,7 +1,7 @@
 /*
- * SPDK bdev module "nvx_vol" (see nuvex/bdev_nvxvol.h). Thin volumes served over
+ * SPDK bdev module "nvx_vol" (see korslab/bdev_nvxvol.h). Thin volumes served over
  * NVMe/TCP. One pool per process (one Tier 0 disk plus data disks); the pool engine
- * runs on one worker pthread. Every bdev is a Nexus (nuvex/nexus.h): client I/O is split
+ * runs on one worker pthread. Every bdev is a Nexus (korslab/nexus.h): client I/O is split
  * at 256 MiB segment boundaries and routed through the volume's PGs to its local shard
  * (Phase 1 is single-replica, so every PG names the same shard).
  *
@@ -11,11 +11,11 @@
  *   - one worker thread serialises all I/O of the pool. It runs on every CPU of the
  *     process except the reactor cores (see sv_leave_reactor_cores).
  */
-#include "nuvex/bdev_nvxvol.h"
+#include "korslab/bdev_nvxvol.h"
 #include "bdev_nvxvol_internal.h"
-#include "nuvex/blkdev.h"
-#include "nuvex/nexus.h"
-#include "nuvex/pool.h"
+#include "korslab/blkdev.h"
+#include "korslab/nexus.h"
+#include "korslab/pool.h"
 
 #include "spdk/bdev_module.h"
 #include "spdk/env.h"
@@ -116,7 +116,7 @@ static void io_run(struct sv_work *w);
 TAILQ_HEAD(sv_work_list, sv_work);
 
 /*
- * Group commit (nuvex/pool.h): DIRTY marks of every queued write are journaled and
+ * Group commit (korslab/pool.h): DIRTY marks of every queued write are journaled and
  * flushed once (none for grains already dirty or carried by the last checkpoint), then
  * requests run in order. First writes to grains are flushed, and their OWN records
  * journaled, at the next FLUSH command or checkpoint, not at the end of every batch: the
@@ -213,7 +213,7 @@ sv_leave_reactor_cores(void)
 }
 
 /*
- * Background drain (nuvex/pool.h): one extent per call, between batches. Idle, back to
+ * Background drain (korslab/pool.h): one extent per call, between batches. Idle, back to
  * back; under client I/O, at most one per DRAIN_BUSY_GAP_MS. An error (no room left, a
  * bad block on the source) stops it until the next drain request. Worker only.
  */
@@ -247,7 +247,7 @@ drain_tick(bool idle)
 }
 
 /*
- * Background flattener (spec 4.2, nuvex/pool.h): one extent per call, between batches.
+ * Background flattener (spec 4.2, korslab/pool.h): one extent per call, between batches.
  * Idle, back to back while there is work (a scan at most once a second when there is
  * none); under client I/O, at most one per FLATTEN_BUSY_GAP_MS. Worker only.
  */
@@ -648,7 +648,7 @@ vol_register(uint64_t vol_id, const char *name, uint64_t blocks, bool snap, bool
 	v->snap = snap;
 	v->thick = thick;
 	target.ctx = v;
-	v->bdev.product_name = thick ? "Nuvex Thick Volume" : snap ? "Nuvex Snapshot" : "Nuvex Thin Volume";
+	v->bdev.product_name = thick ? "Korslab Thick Volume" : snap ? "Korslab Snapshot" : "Korslab Thin Volume";
 	v->bdev.module = &sv_if;
 	v->bdev.blocklen = NVX_BLOCK_SIZE;
 	v->bdev.blockcnt = blocks;
@@ -1177,7 +1177,7 @@ bdev_nvxvol_pool_add_disk(const char *path, uint8_t tier, const char *label, boo
 }
 
 /*
- * pool_drain_disk / pool_remove_disk (nuvex/pool.h). The drain itself runs in the
+ * pool_drain_disk / pool_remove_disk (korslab/pool.h). The drain itself runs in the
  * background on the worker (drain_tick); remove takes the device out of use and, with
  * wipe, zeroes its first and last MiB (both superblock copies) so the disk reads as empty.
  */

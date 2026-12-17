@@ -1,7 +1,7 @@
 /*
- * Remote Nexus member over the SPDK NVMe/TCP initiator (see nuvex/nexus_remote.h).
+ * Remote Nexus member over the SPDK NVMe/TCP initiator (see korslab/nexus_remote.h).
  */
-#include "nuvex/nexus_remote.h"
+#include "korslab/nexus_remote.h"
 
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -102,7 +102,7 @@ fail_conn(struct nvx_remote *r, const char *why)
 	if (!r->qp) {
 		return;
 	}
-	SPDK_ERRLOG("nuvex remote %s: connection failed (%s)\n", r->trid_str, why);
+	SPDK_ERRLOG("korslab remote %s: connection failed (%s)\n", r->trid_str, why);
 	/* Aborts every outstanding command; the transport touches no buffer afterwards. */
 	spdk_nvme_ctrlr_free_io_qpair(r->qp);
 	r->qp = NULL;
@@ -128,7 +128,7 @@ release_ctrlr(struct spdk_nvme_ctrlr *c)
 {
 	spdk_nvme_ctrlr_fail(c);
 	if (spdk_nvme_detach_async(c, &g_detach) != 0) {
-		SPDK_ERRLOG("nuvex remote: detach failed\n");
+		SPDK_ERRLOG("korslab remote: detach failed\n");
 	}
 }
 
@@ -163,7 +163,7 @@ connect_finish(struct nvx_remote *r)
 	r->attached = NULL;
 	ns = spdk_nvme_ctrlr_get_ns(r->ctrlr, r->nsid);
 	if (!ns || !spdk_nvme_ns_is_active(ns) || spdk_nvme_ns_get_sector_size(ns) != NVX_BLOCK_SIZE) {
-		SPDK_ERRLOG("nuvex remote %s: namespace %u missing or not 4 KiB blocks\n", r->trid_str, r->nsid);
+		SPDK_ERRLOG("korslab remote %s: namespace %u missing or not 4 KiB blocks\n", r->trid_str, r->nsid);
 		drop_ctrlr(r);
 		r->st.connect_failures++;
 		return -ENODEV;
@@ -185,7 +185,7 @@ connect_finish(struct nvx_remote *r)
 	r->blocks = spdk_nvme_ns_get_num_sectors(ns);
 	r->last_admin_ms = now_ms();
 	r->st.connects++;
-	SPDK_NOTICELOG("nuvex remote %s: connected\n", r->trid_str);
+	SPDK_NOTICELOG("korslab remote %s: connected\n", r->trid_str);
 	return 0;
 }
 

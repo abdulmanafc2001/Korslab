@@ -61,7 +61,7 @@ dataplane: $(BUILD_DIR)/build.ninja
 	$(ENV) ninja -C $(BUILD_DIR)
 
 smoke: dataplane
-	$(BUILD_DIR)/nuvex-smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
+	$(BUILD_DIR)/korslab-smoke --no-huge -s 512 --json $(ROOT)/tests/smoke/malloc.json
 
 test: dataplane controlplane
 	$(ENV) meson test -C $(BUILD_DIR) --print-errorlogs

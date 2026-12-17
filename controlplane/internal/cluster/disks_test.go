@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
 func TestSyncDisks(t *testing.T) {
@@ -111,7 +111,7 @@ func TestDiskRemoveRequests(t *testing.T) {
 	if _, _, err := c.SyncDisks(ctx, "n1", []schema.Disk{
 		{ID: "e1", Name: "sdb", State: schema.DiskEligible},
 		{ID: "m1", Name: "sdc", State: schema.DiskMember, Reason: "this node's pool, disk 2"},
-		{ID: "o1", Name: "sdd", State: schema.DiskMember, Reason: "another Nuvex pool (x, disk 0): not used"},
+		{ID: "o1", Name: "sdd", State: schema.DiskMember, Reason: "another Korslab pool (x, disk 0): not used"},
 	}); err != nil {
 		t.Fatal(err)
 	}

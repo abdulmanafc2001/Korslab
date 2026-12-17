@@ -3,15 +3,15 @@
  * crash-recovery torture test (acceptance: 10,000 random power cuts, zero lost
  * acknowledged-and-flushed data). Cycle count: NVX_POOL_CRASH_CYCLES (default 10000).
  */
-#include "nuvex/ackcheck.h"
-#include "nuvex/blkdev.h"
-#include "nuvex/bptree.h"
-#include "nuvex/crashsim.h"
-#include "nuvex/ett.h"
-#include "nuvex/format.h"
-#include "nuvex/journal.h"
-#include "nuvex/pool.h"
-#include "nuvex/rng.h"
+#include "korslab/ackcheck.h"
+#include "korslab/blkdev.h"
+#include "korslab/bptree.h"
+#include "korslab/crashsim.h"
+#include "korslab/ett.h"
+#include "korslab/format.h"
+#include "korslab/journal.h"
+#include "korslab/pool.h"
+#include "korslab/rng.h"
 
 #include <CUnit/Basic.h>
 #include <errno.h>

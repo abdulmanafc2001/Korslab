@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"nuvex/controlplane/internal/cluster"
-	"nuvex/controlplane/internal/dataplane"
-	"nuvex/controlplane/internal/disks"
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/dataplane"
+	"korslab/controlplane/internal/disks"
+	"korslab/controlplane/internal/schema"
 )
 
 // Inventory keeps the node's disk records in etcd current (Phase 2 M4.5 discovery): a
@@ -152,7 +152,7 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 			pd, ok := members[uint32(d.PoolDiskID)]
 			switch {
 			case d.PoolUUID != pool.UUID:
-				d.Reason = fmt.Sprintf("another Nuvex pool (%s, disk %d): not used", d.PoolUUID, d.PoolDiskID)
+				d.Reason = fmt.Sprintf("another Korslab pool (%s, disk %d): not used", d.PoolUUID, d.PoolDiskID)
 			case ok && pd.State == "draining":
 				d.Reason = fmt.Sprintf("this node's pool, disk %d, draining: %d extents left", d.PoolDiskID, pd.DataExtents)
 			case ok && pd.State == "failed":
@@ -198,7 +198,7 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 		}
 		switch {
 		case asked && inv.Claim == schema.ClaimOff:
-			inv.finish(ctx, d.ID, req, "disk claiming is off on this node (nuvex-agent --disk-claim manual|auto)")
+			inv.finish(ctx, d.ID, req, "disk claiming is off on this node (korslab-agent --disk-claim manual|auto)")
 		case asked && d.State != schema.DiskEligible:
 			inv.finish(ctx, d.ID, req, fmt.Sprintf("disk is %s: %s", d.State, d.Reason))
 		case d.State != schema.DiskEligible || inv.Claim == schema.ClaimOff:

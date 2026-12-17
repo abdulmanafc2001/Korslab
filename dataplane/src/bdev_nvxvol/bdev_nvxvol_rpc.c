@@ -1,6 +1,6 @@
-#include "nuvex/bdev_nvxvol.h"
-#include "nuvex/ett.h"
-#include "nuvex/pool.h"
+#include "korslab/bdev_nvxvol.h"
+#include "korslab/ett.h"
+#include "korslab/pool.h"
 
 #include "spdk/json.h"
 #include "spdk/jsonrpc.h"

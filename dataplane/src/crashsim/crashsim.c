@@ -1,5 +1,5 @@
-#include "nuvex/crashsim.h"
-#include "nuvex/rng.h"
+#include "korslab/crashsim.h"
+#include "korslab/rng.h"
 
 #include <errno.h>
 #include <stdbool.h>

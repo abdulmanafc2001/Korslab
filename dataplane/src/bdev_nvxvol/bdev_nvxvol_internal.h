@@ -5,7 +5,7 @@
 #ifndef NVX_BDEV_NVXVOL_INTERNAL_H
 #define NVX_BDEV_NVXVOL_INTERNAL_H
 
-#include "nuvex/pool.h"
+#include "korslab/pool.h"
 
 #include "spdk/stdinc.h"
 #include "spdk/queue.h"

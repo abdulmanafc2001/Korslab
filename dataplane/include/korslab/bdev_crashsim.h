@@ -1,5 +1,5 @@
 /*
- * bdev_crashsim: SPDK block device backed by the crash simulator (nuvex/crashsim.h).
+ * bdev_crashsim: SPDK block device backed by the crash simulator (korslab/crashsim.h).
  * Reports a volatile write cache, so upper layers must FLUSH for durability.
  *
  * RPCs:

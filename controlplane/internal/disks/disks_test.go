@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"nuvex/controlplane/internal/schema"
+	"korslab/controlplane/internal/schema"
 )
 
 const gib = int64(1) << 30
@@ -38,9 +38,9 @@ func image(t *testing.T, path string, size int64, at map[int64][]byte) string {
 	return path
 }
 
-func nuvexSB(disk uint16) []byte {
+func korslabSB(disk uint16) []byte {
 	b := make([]byte, 4096)
-	binary.LittleEndian.PutUint64(b, NuvexMagic)
+	binary.LittleEndian.PutUint64(b, KorslabMagic)
 	for i := range 16 {
 		b[16+i] = byte(0xa0 + i)
 	}
@@ -71,7 +71,7 @@ func TestProbeSignatures(t *testing.T) {
 	cases := []struct {
 		name string
 		at   map[int64][]byte
-		want string // "" empty, "nuvex", or a substring of What
+		want string // "" empty, "korslab", or a substring of What
 	}{
 		{"empty", nil, ""},
 		{"data-in-the-middle", map[int64][]byte{size / 2: []byte("x")}, ""}, // only the ends are read
@@ -90,23 +90,23 @@ func TestProbeSignatures(t *testing.T) {
 		{"md-0.90", map[int64][]byte{md: {0xfc, 0x4e, 0x2b, 0xa9}}, "md RAID member (0.90/1.0)"},
 		{"junk-head", map[int64][]byte{777: {1}}, "unrecognized data at byte 777"},
 		{"junk-tail", map[int64][]byte{-1: {1}}, fmt.Sprintf("unrecognized data at byte %d", size-1)},
-		{"nuvex", map[int64][]byte{0: nuvexSB(3)}, "nuvex"},
-		{"nuvex-backup-only", map[int64][]byte{-4096: nuvexSB(4)}, "nuvex"},
+		{"korslab", map[int64][]byte{0: korslabSB(3)}, "korslab"},
+		{"korslab-backup-only", map[int64][]byte{-4096: korslabSB(4)}, "korslab"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := probeFile(t, image(t, filepath.Join(dir, tc.name), size, tc.at))
 			switch tc.want {
 			case "":
-				if !c.Empty || c.Nuvex {
+				if !c.Empty || c.Korslab {
 					t.Fatalf("want empty, got %+v", c)
 				}
-			case "nuvex":
-				if !c.Nuvex || c.Empty || c.PoolUUID != "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf" || c.Tier != 2 {
-					t.Fatalf("want a Nuvex disk, got %+v", c)
+			case "korslab":
+				if !c.Korslab || c.Empty || c.PoolUUID != "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf" || c.Tier != 2 {
+					t.Fatalf("want a Korslab disk, got %+v", c)
 				}
 			default:
-				if c.Empty || c.Nuvex || !strings.Contains(c.What, tc.want) {
+				if c.Empty || c.Korslab || !strings.Contains(c.What, tc.want) {
 					t.Fatalf("want %q, got %+v", tc.want, c)
 				}
 			}
@@ -244,7 +244,7 @@ func TestScan(t *testing.T) {
 		"sdd":       {size: 4 * gib, dev: "8:48", rot: true, model: "HDD 4T", serial: "S1"},
 		"nvme0n1":   {size: 8 * gib, dev: "259:0", byID: []string{"nvme-eui.0011", "nvme-Model_X_123"}},
 		"sde":       {size: 4 * gib, dev: "8:64", at: map[int64][]byte{1080: {0x53, 0xef}}},
-		"sdf":       {size: 4 * gib, dev: "8:80", at: map[int64][]byte{0: nuvexSB(2), -4096: nuvexSB(2)}},
+		"sdf":       {size: 4 * gib, dev: "8:80", at: map[int64][]byte{0: korslabSB(2), -4096: korslabSB(2)}},
 		"sdg":       {size: 512 << 20, dev: "8:96", noDev: true},
 		"sdh":       {size: 4 * gib, dev: "8:112", rem: true, noDev: true},
 		"sdi":       {size: 4 * gib, dev: "8:128", noDev: true},
@@ -273,7 +273,7 @@ func TestScan(t *testing.T) {
 		"sdd":     {schema.DiskEligible, ""},
 		"nvme0n1": {schema.DiskEligible, ""},
 		"sde":     {schema.DiskIneligible, "not empty: ext2/3/4"},
-		"sdf":     {schema.DiskMember, "Nuvex pool a0a1a2a3"},
+		"sdf":     {schema.DiskMember, "Korslab pool a0a1a2a3"},
 		"sdg":     {schema.DiskIneligible, "below the minimum"},
 		"sdi":     {schema.DiskIneligible, "in use as swap"},
 		"sdj":     {schema.DiskIneligible, "sdj1 is mounted on /mnt/x"},
