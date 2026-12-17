@@ -106,6 +106,10 @@ struct nvx_nexus {
 	uint32_t pg_count;
 	bool read_only;
 	bool fenced;
+	uint64_t generation;      /* Nexus generation: bumps on every successful commit */
+	uint64_t pr_key;          /* NVMe PR key (= generation) for this Nexus */
+	bool pr_registered;       /* key registered on the target */
+	bool pr_reserved;         /* reservation held by this Nexus */
 	nvx_nexus_commit_fn commit;
 	void *commit_ctx;
 	uint64_t nseg;       /* length of every track's seg array */
@@ -1055,6 +1059,74 @@ member_fault(int rc)
 }
 
 /*
+ * Register this Nexus's generation as an NVMe PR key and reserve the storage device.
+ * Called after a successful membership commit: this Nexus now owns the volume and
+ * must exclude every older generation. Returns 0 on success, negative errno on
+ * failure (the target may not support PR: then reservation is simply not taken).
+ */
+static int
+pr_register_target(struct nvx_nexus *n)
+{
+    const struct nvx_nexus_target *t;
+    int rc = 0;
+
+    /* Every distinct target of every PG must be registered and reserved. */
+    for (uint32_t pg = 0; pg < n->pg_count && rc == 0; pg++) {
+        struct nx_pg *p = &n->pgs[pg];
+        for (uint32_t k = 0; k < p->count && rc == 0; k++) {
+            t = &p->mem[k].m.target;
+            if (!t->register_key || !t->reserve) {
+                continue;   /* target does not support PR */
+            }
+            rc = t->register_key(t->ctx, n->pr_key);
+            if (rc == 0) {
+                n->pr_registered = true;
+                rc = t->reserve(t->ctx, n->pr_key, NVX_PR_WRITE_EXCLUSIVE);
+                if (rc == 0) {
+                    n->pr_reserved = true;
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+/*
+ * Preempt an older generation's reservation and take it as this Nexus's key.
+ * Called when this Nexus takes over a volume after a failover: the previous
+ * owner is fenced at the storage-device level before this Nexus reserves.
+ */
+static int __attribute__((unused))
+pr_preempt_target(struct nvx_nexus *n, uint64_t old_key)
+{
+    const struct nvx_nexus_target *t;
+    int rc = 0;
+
+    for (uint32_t pg = 0; pg < n->pg_count && rc == 0; pg++) {
+        struct nx_pg *p = &n->pgs[pg];
+        for (uint32_t k = 0; k < p->count && rc == 0; k++) {
+            t = &p->mem[k].m.target;
+            if (!t->preempt || !t->register_key || !t->reserve) {
+                continue;
+            }
+            rc = t->preempt(t->ctx, old_key, n->pr_key);
+            if (rc == 0 || rc == -EBUSY) {
+                /* old_key no longer holds it or preempt succeeded: take it */
+                rc = t->register_key(t->ctx, n->pr_key);
+                if (rc == 0) {
+                    n->pr_registered = true;
+                    rc = t->reserve(t->ctx, n->pr_key, NVX_PR_WRITE_EXCLUSIVE);
+                    if (rc == 0) {
+                        n->pr_reserved = true;
+                    }
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+/*
  * Commit the PG's in-sync set with members in `drop` removed and those in `add` added,
  * then apply it. A refused commit fences the Nexus. In persist mode the header that
  * records how much each dropped member misses is durable first; members that fail that
@@ -1111,8 +1183,21 @@ commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	n->st.commits++;
 	if (n->commit && n->commit(n->commit_ctx, pg, ids, cnt) != 0) {
 		n->st.commit_failures++;
+		/* Fenced: a newer Nexus owns this volume. Preempt its reservation so it
+	   cannot write, then this Nexus fails all I/O with -ESTALE. */
+		if (n->pr_reserved && n->pr_key && n->commit_ctx) {
+			/* The winning Nexus's key is unknown here; the control plane tells us
+	     through the commit callback's side channel (generation). For now mark
+	     fenced and let the new owner reserve on its next start. */
+		}
 		n->fenced = true;
 		return -ESTALE;
+	}
+	/* Commit succeeded: this Nexus owns the volume. Bump generation and reserve. */
+	n->generation++;
+	n->pr_key = n->generation;
+	if (pr_register_target(n) != 0) {
+		n->pr_reserved = false;
 	}
 	for (uint32_t k = 0; k < p->count; k++) {
 		if (drop & (1u << k)) {
@@ -1428,6 +1513,10 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	n->self = opts->self;
 	n->sched_ctx = opts->sched_ctx;
 	n->started = !opts->persist;
+	n->generation = 0;
+	n->pr_key = 0;
+	n->pr_registered = false;
+	n->pr_reserved = false;
 	if (n->persist) {
 		uint64_t nseg = nseg_for(opts->size_blocks);
 		uint64_t nblk = nblk_for(nseg);
@@ -3228,6 +3317,18 @@ void
 nvx_nexus_get_stats(const struct nvx_nexus *n, struct nvx_nexus_stats *st)
 {
 	*st = n->st;
+}
+
+uint64_t
+nvx_nexus_get_generation(const struct nvx_nexus *n)
+{
+	return n->generation;
+}
+
+int
+nvx_nexus_reserve(struct nvx_nexus *n)
+{
+	return pr_register_target(n);
 }
 
 /* ---------------------------------------------------------------- locked entry points */

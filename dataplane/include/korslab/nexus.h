@@ -71,6 +71,10 @@
 #define NVX_NEXUS_MAX_TRACKED    16u    /* distinct members with a degraded bitmap */
 #define NVX_NEXUS_GRAIN_BLOCKS   16u    /* 64 KiB: degraded / rebuild unit (spec 3.1) */
 #define NVX_NEXUS_FUA            1u     /* write flag: durable on completion (= NVX_IO_FUA) */
+#define NVX_PR_WRITE_EXCLUSIVE         1u     /* NVMe PR: write exclusive */
+#define NVX_PR_WRITE_EXCLUSIVE_ALL     2u     /* NVMe PR: write exclusive all registrants */
+#define NVX_PR_WRITE_EXCLUSIVE_REG_ONLY 3u    /* NVMe PR: write exclusive registrants only */
+#define NVX_PR_WRITE_EXCLUSIVE_ALL_REGS 4u    /* NVMe PR: write exclusive all registrants */
 
 /* Persist mode: hidden range at the front of every member (2 headers + 17 bitmap slots). */
 #define NVX_NEXUS_META_BLOCKS        1115136ull     /* 4.25 GiB of thin address space */
@@ -102,6 +106,22 @@ struct nvx_nexus_target {
 	int (*wait)(void *ctx, uint64_t tag);
 	/* Optional: TRIM, the range reads as zeroes afterwards (see nvx_nexus_unmap). */
 	int (*unmap)(void *ctx, uint64_t lba, uint32_t nblocks);
+	/*
+	 * NVMe Persistent Reservations (spec 10.1: fencing keyed by generation).
+	 * All optional; NULL means the target cannot reserve, and the Nexus never fences
+	 * at the storage-device level (only the generation commit fences at the PG level).
+	 *
+	 * register_key: associate a 64-bit key (the Nexus generation) with this I/O
+	 *   nexus context. Returns 0 or a negative errno.
+	 * reserve: claim exclusive write access with PR key `key` and type
+	 *   (NVX_PR_WRITE_EXCLUSIVE=1, NVX_PR_WRITE_EXCLUSIVE_ALL=2, ...). Returns 0
+	 *   or a negative errno; -EBUSY means another key holds it.
+	 * preempt: preempt reservation holder `old_key` and take it as `new_key`.
+	 *   Returns 0 or a negative errno; -EBUSY when old_key no longer holds it.
+	 */
+	int (*register_key)(void *ctx, uint64_t key);
+	int (*reserve)(void *ctx, uint64_t key, uint8_t type);
+	int (*preempt)(void *ctx, uint64_t old_key, uint64_t new_key);
 };
 
 enum nvx_nexus_member_state {
@@ -304,6 +324,12 @@ int nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks);
 
 uint32_t nvx_nexus_get_pg_count(const struct nvx_nexus *n);
 uint64_t nvx_nexus_get_size_blocks(const struct nvx_nexus *n);
+/* Current Nexus generation (bumps on every successful membership commit). */
+uint64_t nvx_nexus_get_generation(const struct nvx_nexus *n);
+/* Register this Nexus's generation as an NVMe PR key and reserve every member target.
+   Called by the control plane after it wins a volume election (takeover/failover).
+   Returns 0 or a negative errno. */
+int nvx_nexus_reserve(struct nvx_nexus *n);
 /*
  * Online grow (spec 4.4): new size in blocks, never smaller (-EINVAL). pg_count grows
  * to what spec 5.1 gives for the new size; new PGs get PG 0's target.
