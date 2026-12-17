@@ -6,17 +6,17 @@
 #   1. disks: an empty one, one with a real ext4 (mkfs.ext4, or its magic), one with
 #      partitions, one held by device-mapper, one mounted, a real Korslab pool disk
 #      (korslab-disk format), a loop device and a removable one (not listed)
-#   2. the agent publishes the inventory; nuvctl disk list shows each state and reason
+#   2. the agent publishes the inventory; korsctl disk list shows each state and reason
 #   3. hot add: a new empty disk appears as eligible within a rescan
 #   4. a disk gets written (data in its first MiB): it turns ineligible
 #   5. hot remove: the disk's record is deleted
 #   6. a filter (--disk-tiers nvme) lists the other disks as filtered
-#   7. nuvctl disk probe on the images (read-only check on this machine)
+#   7. korsctl disk probe on the images (read-only check on this machine)
 #
 # Hot attach (M4.5b): a data plane with a pool (its Tier 0 disk outside the fake host)
 # and a volume exported over NVMe/TCP; the agent runs with --rpc.
 #   8. the formatted image of step 1 shows as another pool's disk, not this one's
-#   9. --disk-claim manual: nuvctl disk add of an ineligible disk is refused; of an
+#   9. --disk-claim manual: korsctl disk add of an ineligible disk is refused; of an
 #      eligible one while a host writes the volume: the disk joins the pool, every
 #      write succeeds and reads back; the inventory shows it as this pool's disk
 #  10. a disk written between the scan and the claim is not added (agent re-probe), and
@@ -26,16 +26,16 @@
 #      volume's data is intact
 #
 # Drain and remove (M4.5c):
-#  13. nuvctl disk remove while a host writes the volume: the agent drains the disk
+#  13. korsctl disk remove while a host writes the volume: the agent drains the disk
 #      (its extents move to the other NVMe disk), removes it and wipes its superblocks;
 #      every write succeeds and reads back; the disk shows as empty again and auto claim
 #      leaves it alone
 #  14. refused: another pool's disk; the only SSD without --any-tier (no room in its
 #      tier); the Tier 0 disk (journal and checkpoints)
-#  15. a drain through the data plane's RPC (nuvctl pool drain-disk), kill -9 in the
+#  15. a drain through the data plane's RPC (korsctl pool drain-disk), kill -9 in the
 #      middle: the pool reopens still draining and finishes on its own; remove-disk
 #      --no-wipe; the inventory shows the disk as removed but not wiped
-#  16. the removed NVMe disk joins again (nuvctl disk add); kill -9 and reopen: every
+#  16. the removed NVMe disk joins again (korsctl disk add); kill -9 and reopen: every
 #      byte of the volume is intact
 #
 # NVX_CORES="dataplane host" (default "1 2"); NVX_HUGE=1 uses hugepages.
@@ -71,10 +71,10 @@ fail() {
   echo "FAILED: $*"
   echo "--- agent"; tail -20 "$WORK/agent.log" 2>/dev/null
   echo "--- data plane"; grep -E 'nvx_|ERROR' "$WORK/dp.log" 2>/dev/null | tail -12
-  echo "--- nuvctl disk list"; ctl disk list 2>&1 || true
+  echo "--- korsctl disk list"; ctl disk list 2>&1 || true
   exit 1
 }
-ctl() { "$BUILD/nuvctl" --etcd "$EP" "$@"; }
+ctl() { "$BUILD/korsctl" --etcd "$EP" "$@"; }
 wait_for() {  # wait_for secs what cmd...
   local t=$1 what=$2; shift 2
   for ((i = 0; i < t * 5; i++)); do
@@ -114,8 +114,8 @@ start_agent() {  # start_agent [extra flags]
   AGENT_PID=$!
 }
 
-[[ -x "$ETCD_BIN" && -x "$BUILD/nuvctl" && -x "$BUILD/korslab-agent" && -x "$BUILD/korslab-disk" ]] ||
-  { echo "need $ETCD_BIN and build/{nuvctl,korslab-agent,korslab-disk} (make dataplane controlplane)"; exit 2; }
+[[ -x "$ETCD_BIN" && -x "$BUILD/korsctl" && -x "$BUILD/korslab-agent" && -x "$BUILD/korslab-disk" ]] ||
+  { echo "need $ETCD_BIN and build/{korsctl,korslab-agent,korslab-disk} (make dataplane controlplane)"; exit 2; }
 rm -f -r -- "$WORK"
 mkdir -p "$WORK" "$FAKE/sys/block" "$FAKE/dev/disk/by-id" "$FAKE/proc"
 cd "$WORK"
@@ -198,10 +198,10 @@ is_state nvme1n1 eligible || fail "nvme1n1 not eligible under --disk-tiers nvme"
 is_state sdc ineligible "ext2/3/4" && fail "sdc was probed although the filter excludes it"
 echo "  sdb: $(state_of sdb); nvme1n1 still eligible"
 
-step "7. nuvctl disk probe"
-"$BUILD/nuvctl" disk probe "$FAKE/dev/sdb" | sed 's/^/  /'
-"$BUILD/nuvctl" disk probe "$FAKE/dev/nvme0n1" | sed 's/^/  /'
-if out=$("$BUILD/nuvctl" disk probe "$FAKE/dev/sdc"); then fail "probe called ext4 empty: $out"; fi
+step "7. korsctl disk probe"
+"$BUILD/korsctl" disk probe "$FAKE/dev/sdb" | sed 's/^/  /'
+"$BUILD/korsctl" disk probe "$FAKE/dev/nvme0n1" | sed 's/^/  /'
+if out=$("$BUILD/korsctl" disk probe "$FAKE/dev/sdc"); then fail "probe called ext4 empty: $out"; fi
 echo "  $out"
 
 # ---------------------------------------------------------------- hot attach (M4.5b)
@@ -265,7 +265,7 @@ echo "  nvme0n1: $(state_of nvme0n1)"
 
 step "9. manual claim while a host writes the volume"
 SDC=$(id_of sdc)
-if out=$(ctl disk add node-a "$SDC" 2>&1); then fail "nuvctl disk add of the ext4 disk succeeded: $out"; fi
+if out=$(ctl disk add node-a "$SDC" 2>&1); then fail "korsctl disk add of the ext4 disk succeeded: $out"; fi
 echo "  ext4 disk refused: ${out##*: }"
 truncate -s 1G expected.bin
 writer() {  # 64 MiB chunks over the volume until ./stop exists
@@ -284,7 +284,7 @@ writer &
 WRITER=$!
 sleep 2
 NV1=$(id_of nvme1n1)
-ctl disk add node-a "$NV1" --wait 60s | sed 's/^/  /' || fail "nuvctl disk add $NV1"
+ctl disk add node-a "$NV1" --wait 60s | sed 's/^/  /' || fail "korsctl disk add $NV1"
 sleep 2
 touch stop
 wait "$WRITER" || fail "the host's writes failed while the disk was added: $(cat writer.err 2>/dev/null)"
@@ -360,7 +360,7 @@ member_paths() {  # data disks to pass to nvx_pool_open (removed members have no
 import json, sys
 print(json.dumps([d["path"] for d in json.load(sys.stdin)["disks"] if not d["tier0"] and d["state"] != "removed"]))'
 }
-dpctl() { "$BUILD/nuvctl" --rpc "$WORK/dp.sock" "$@"; }
+dpctl() { "$BUILD/korsctl" --rpc "$WORK/dp.sock" "$@"; }
 reopen_dp() {  # kill -9, restart, reopen with the members' paths, export v1
   local paths; paths=$(member_paths)
   kill -9 "$DP_PID"; wait "$DP_PID" 2>/dev/null || true
@@ -369,7 +369,7 @@ reopen_dp() {  # kill -9, restart, reopen with the members' paths, export v1
   export_v1
 }
 
-step "13. nuvctl disk remove while a host writes the volume"
+step "13. korsctl disk remove while a host writes the volume"
 start_rpc_agent auto
 wait_for 10 "nvme1n1 shown as this pool's" is_state nvme1n1 member "this node's pool"
 NV1D=$(pdisk_id nvme-eui.00bb)
@@ -377,7 +377,7 @@ rm -f -- stop writer.err writer.count
 writer &
 WRITER=$!
 sleep 2
-ctl disk remove node-a "$NV1" --wait 180s | sed 's/^/  /' || fail "nuvctl disk remove $NV1"
+ctl disk remove node-a "$NV1" --wait 180s | sed 's/^/  /' || fail "korsctl disk remove $NV1"
 touch stop
 wait "$WRITER" || fail "the host's writes failed during the drain: $(cat writer.err 2>/dev/null)"
 echo "  the host wrote $(cat writer.count) x 64 MiB during the drain; all acknowledged"
@@ -429,7 +429,7 @@ echo "  sdi: $(state_of sdi); 1 GiB read back correctly"
 dpctl pool info | sed -n '/^ID/,$p' | sed 's/^/  /'
 
 step "16. the removed NVMe disk joins again; kill -9 and reopen"
-ctl disk add node-a "$NV1" --wait 60s | sed 's/^/  /' || fail "nuvctl disk add of the removed disk"
+ctl disk add node-a "$NV1" --wait 60s | sed 's/^/  /' || fail "korsctl disk add of the removed disk"
 wait_for 10 "nvme1n1 member again" is_state nvme1n1 member "this node's pool"
 [[ "$(pool_disks)" == 3 ]] || fail "pool has $(pool_disks) disks, want 3"
 kill "$AGENT_PID"; wait "$AGENT_PID" 2>/dev/null || true

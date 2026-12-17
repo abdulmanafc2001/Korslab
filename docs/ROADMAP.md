@@ -77,12 +77,12 @@ storage work and verified on dev-22.
 | M2 | Persistent write-intent and degraded bitmaps (survive crashes) | ✅ |
 | M3 | Remote copies over NVMe/TCP, parallel fan-out, replicated volumes | ✅ |
 | M3.5 | Concurrent Nexus on Argobots user-level threads | ✅ |
-| M4 | Control plane on etcd: volume, PG and shard records, agent reconciler, `nuvctl rvol` | ✅ |
+| M4 | Control plane on etcd: volume, PG and shard records, agent reconciler, `korsctl rvol` | ✅ |
 | M4.5a | Disk discovery and claim policy, inventory in etcd | ✅ |
 | M4.5b | Hot attach of eligible disks | ✅ |
 | M4.5c | Drain and remove a disk while volumes stay online | ✅ |
 | M4.5d | Dead disk: mark it failed, re-replicate its data; replace it with a new disk | ✅ |
-| M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `nuvctl rvol move` (failover is started by hand until M6) | ✅ |
+| M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `korsctl rvol move` (failover is started by hand until M6) | ✅ |
 | M6 | Node-failure rebuild: mark a node down, pick a replacement, copy and catch up, rate limits | ⬜ |
 | M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ⬜ |
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |

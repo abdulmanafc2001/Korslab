@@ -1,13 +1,13 @@
-// nuvctl is the operator CLI.
+// korsctl is the operator CLI.
 //
-//	nuvctl node list
-//	nuvctl node drain|undrain|remove <id>
-//	nuvctl placement show --size 1TiB [--replicas 3] [--volume <uuid>]
-//	nuvctl disk list [--node NODE]
-//	nuvctl disk probe /dev/sdb
-//	nuvctl rvol create --name vol1 --size 100GiB [--replicas 3]
-//	nuvctl --rpc /path/sock volume create --name vol1 --size 100GiB
-//	nuvctl --rpc /path/sock volume list
+//	korsctl node list
+//	korsctl node drain|undrain|remove <id>
+//	korsctl placement show --size 1TiB [--replicas 3] [--volume <uuid>]
+//	korsctl disk list [--node NODE]
+//	korsctl disk probe /dev/sdb
+//	korsctl rvol create --name vol1 --size 100GiB [--replicas 3]
+//	korsctl --rpc /path/sock volume create --name vol1 --size 100GiB
+//	korsctl --rpc /path/sock volume list
 package main
 
 import (
@@ -25,7 +25,7 @@ import (
 	"korslab/controlplane/internal/schema"
 )
 
-const usage = `usage: nuvctl [global flags] <command>
+const usage = `usage: korsctl [global flags] <command>
 
 global flags:
   --etcd host:port,...   etcd endpoints for node/placement (default $NVX_ETCD or 127.0.0.1:2379)

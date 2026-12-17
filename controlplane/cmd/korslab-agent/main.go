@@ -47,7 +47,7 @@ func main() {
 		diskMax   = flag.String("disk-max-size", "", "largest disk to consider")
 		diskModel = flag.String("disk-model", "", "regular expression the disk model must match")
 		diskByID  = flag.String("disk-by-id", "", "comma-separated glob patterns over /dev/disk/by-id names (allow-list)")
-		diskClaim = flag.String("disk-claim", schema.ClaimOff, "add eligible disks to the open pool (needs --disks and --rpc): off, manual (only those asked for with nuvctl disk add) or auto (every eligible disk)")
+		diskClaim = flag.String("disk-claim", schema.ClaimOff, "add eligible disks to the open pool (needs --disks and --rpc): off, manual (only those asked for with korsctl disk add) or auto (every eligible disk)")
 		diskEvery = flag.Duration("disk-rescan", time.Minute, "rescan disks at least this often")
 		diskRoot  = flag.String("disk-root", "", "testing: read sys/block, dev, dev/disk/by-id, proc/mountinfo and proc/swaps under this directory; no uevents")
 	)

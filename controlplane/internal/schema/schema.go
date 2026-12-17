@@ -168,14 +168,14 @@ func DiskKey(node, id string) string     { return NodeDisksPrefix(node) + id }
 // Disk claim modes of a node agent (--disk-claim).
 const (
 	ClaimOff    = "off"    // never add a disk (default)
-	ClaimManual = "manual" // add the eligible disks an operator asked for (nuvctl disk add)
+	ClaimManual = "manual" // add the eligible disks an operator asked for (korsctl disk add)
 	ClaimAuto   = "auto"   // add every eligible disk
 )
 
 // DiskClaim is /korslab/v1/diskclaims/<node>/<id>: an operator's request to add a disk to
-// the node's pool (nuvctl disk add), with Action "remove" to drain it and take it out
-// (nuvctl disk remove), or with Action "replace" to put this (empty) disk into a failed
-// member's slot (nuvctl disk replace). The agent deletes it when done, or writes Error
+// the node's pool (korsctl disk add), with Action "remove" to drain it and take it out
+// (korsctl disk remove), or with Action "replace" to put this (empty) disk into a failed
+// member's slot (korsctl disk replace). The agent deletes it when done, or writes Error
 // when it cannot be done; while a removal drains, it keeps Progress current.
 type DiskClaim struct {
 	Requested     time.Time `json:"requested"`

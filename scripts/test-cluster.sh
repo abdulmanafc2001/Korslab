@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Control-plane end-to-end test (Phase 2 M4): etcd, three data planes and three node
 # agents on one machine act as a three-node cluster. Volumes are created only through
-# etcd (nuvctl rvol create); the agents build shards, exports and the Nexus, and every
+# etcd (korsctl rvol create); the agents build shards, exports and the Nexus, and every
 # in-sync change the Nexus makes is committed to etcd through its agent.
 #
 #   1. etcd; nodes A, B, C: own pool, data plane and agent each; all three show up
-#   2. nuvctl rvol create vol1 (1 GiB, 3 copies, Nexus on A): every agent creates and
+#   2. korsctl rvol create vol1 (1 GiB, 3 copies, Nexus on A): every agent creates and
 #      exports its shard, A claims generation 1, starts the Nexus and exports vol1
 #   3. 128 MiB through vol1 over NVMe/TCP, read back
 #   4. kill -9 C's data plane; a write ejects C and etcd records the smaller in-sync set
@@ -22,12 +22,12 @@
 #   8. A's agent restarts while the Nexus runs: the generation is not bumped (a claim
 #      would fence a healthy Nexus)
 #   9. failover (spec 10.1): A's agent stops, so A's Nexus runs on unaware (a node cut off
-#      from the control plane); nuvctl rvol move hands vol1 to B. B's Nexus takes every
+#      from the control plane); korsctl rvol move hands vol1 to B. B's Nexus takes every
 #      shard's reservation (A's own included) before serving; a write through A fails at
 #      once, refused by the shards (not after the 15 s commit timeout) and nothing of it
 #      lands; the data reads back through B; A's agent comes back and drops its stale
 #      Nexus; C's data plane restarts and its shard is still reserved by B (persisted)
-#  10. nuvctl rvol delete: every shard, export and record is gone
+#  10. korsctl rvol delete: every shard, export and record is gone
 #
 # NVX_CORES="a b c host" (default "1 2 3 4"); NVX_HUGE=1 uses hugepages.
 #   scripts/test-cluster.sh [workdir]      default workdir: build/cluster-test
@@ -67,9 +67,9 @@ fail() {
   exit 1
 }
 rpc() { local n=$1; shift; "$ROOT/scripts/rpc_call.py" -s "$WORK/$n.sock" "$@"; }
-ctl() { "$BUILD/nuvctl" --etcd "$EP" "$@"; }
+ctl() { "$BUILD/korsctl" --etcd "$EP" "$@"; }
 
-# vol PYEXPR: evaluate PYEXPR on `nuvctl --json rvol info vol1` (as v), plus helpers
+# vol PYEXPR: evaluate PYEXPR on `korsctl --json rvol info vol1` (as v), plus helpers
 vol() {
   ctl --json rvol info vol1 2>/dev/null | python3 -c "$(cat <<'PY'
 import json, sys
@@ -191,7 +191,7 @@ done
 wait_for 20 "three nodes up" three_up
 ctl node list | sed 's/^/  /'
 
-step "2. nuvctl rvol create vol1: the agents build it"
+step "2. korsctl rvol create vol1: the agents build it"
 ctl rvol create --name vol1 --size "${VOL_MB}MiB" --replicas 3 --nexus node-a | sed 's/^/  /'
 wait_for 60 "three shards ready" shards_ready
 wait_for 60 "vol1 exported" exported
@@ -313,7 +313,7 @@ wait_for 90 "every member in sync" full_sync
 expect 256
 (( $(rinfo b 'd["stats"]["pr_conflicts"]') == 0 )) || fail "B's Nexus saw a reservation conflict"
 
-step "10. nuvctl rvol delete: shards, exports and records are gone"
+step "10. korsctl rvol delete: shards, exports and records are gone"
 UUID=$(vol 'v["uuid"]')
 ctl rvol delete vol1 | sed 's/^/  /'
 wait_for 30 "vol1 records gone" vol_gone

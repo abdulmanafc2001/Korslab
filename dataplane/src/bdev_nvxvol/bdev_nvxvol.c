@@ -960,7 +960,7 @@ info_done(struct sv_work *w)
 	char uuid[37];
 	const uint8_t *u = g.uuid;
 
-	/* The superblock's bytes in order, as nuvctl disk probe and the agent print them. */
+	/* The superblock's bytes in order, as korsctl disk probe and the agent print them. */
 	snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0], u[1],
 		 u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
 	spdk_json_write_object_begin(j);

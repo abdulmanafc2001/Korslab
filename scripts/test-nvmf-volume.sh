@@ -32,7 +32,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPDK="$ROOT/third_party/spdk"
 BUILD="$ROOT/build"
-NVX_CTL="$BUILD/nuvctl"
+NVX_CTL="$BUILD/korsctl"
 WORK="${1:-$BUILD/nvmf-test}"
 SOCK="$WORK/korslab.sock"
 PORT="${NVX_NVMF_PORT:-4420}"
@@ -180,7 +180,7 @@ check_nexus vol1 1 false
 
 step "2a. the Go CLI drives the same data plane over JSON-RPC"
 # grep -c, not grep -q: -q stops reading at the first match, and with pipefail an
-# nuvctl still writing would then fail the test with SIGPIPE (exit 141).
+# korsctl still writing would then fail the test with SIGPIPE (exit 141).
 "$NVX_CTL" --rpc "$SOCK" volume list | grep -c vol1 >/dev/null
 "$NVX_CTL" --rpc "$SOCK" volume create --name cli1 --size 1GiB >/dev/null
 "$NVX_CTL" --rpc "$SOCK" volume snapshot cli1 cli-snap >/dev/null

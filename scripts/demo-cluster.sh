@@ -3,7 +3,7 @@
 #   scripts/demo-cluster.sh start [DIR]   start etcd on 127.0.0.1:23790 and 6 agents in 3 racks
 #   scripts/demo-cluster.sh stop  [DIR]   stop everything started by "start"
 #   scripts/demo-cluster.sh kill  NODE [DIR]  hard-kill one agent (simulate a crash)
-# Then: NVX_ETCD=127.0.0.1:23790 build/nuvctl node list
+# Then: NVX_ETCD=127.0.0.1:23790 build/korsctl node list
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cmd="${1:-}"; shift || true
@@ -35,7 +35,7 @@ node-e rack3 20
 node-f rack3 40
 NODES
   sleep 1
-  echo "started in $DIR; try: NVX_ETCD=$EP $ROOT/build/nuvctl node list"
+  echo "started in $DIR; try: NVX_ETCD=$EP $ROOT/build/korsctl node list"
   ;;
 stop)
   for f in "$DIR"/*.pid; do [[ -e "$f" ]] && kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; done

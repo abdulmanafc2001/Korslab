@@ -25,12 +25,12 @@ import (
 // are still zero (require_empty) and only then formats it. A disk whose claim failed is
 // not tried again automatically until the agent restarts.
 //
-// Removal (M4.5c): for a remove request (nuvctl disk remove) the agent starts draining
+// Removal (M4.5c): for a remove request (korsctl disk remove) the agent starts draining
 // the member (nvx_pool_drain_disk: the data plane moves its extents to the other disks
 // in the background), notes the progress in the request every couple of seconds, and
 // once nothing is left removes it (nvx_pool_remove_disk with wipe: both superblock
 // copies zeroed, so the disk shows as empty again). Auto claim does not take back a disk
-// it removed while it runs; nuvctl disk add does.
+// it removed while it runs; korsctl disk add does.
 type Inventory struct {
 	Node  string
 	C     *cluster.Client
@@ -156,7 +156,7 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 			case ok && pd.State == "draining":
 				d.Reason = fmt.Sprintf("this node's pool, disk %d, draining: %d extents left", d.PoolDiskID, pd.DataExtents)
 			case ok && pd.State == "failed":
-				d.Reason = fmt.Sprintf("this node's pool, disk %d, failed: replace it (nuvctl disk replace)", d.PoolDiskID)
+				d.Reason = fmt.Sprintf("this node's pool, disk %d, failed: replace it (korsctl disk replace)", d.PoolDiskID)
 			case ok && pd.State == "removed":
 				// Removed, but the wipe did not happen: the superblock is still there.
 				d.State, d.Reason = schema.DiskIneligible, fmt.Sprintf("removed from this node's pool (disk %d), not wiped", d.PoolDiskID)
@@ -191,10 +191,10 @@ func (inv *Inventory) attach(ctx context.Context, ds []schema.Disk) error {
 			continue
 		}
 		if asked {
-			delete(inv.removed, d.ID) // nuvctl disk add takes it back
+			delete(inv.removed, d.ID) // korsctl disk add takes it back
 		}
 		if inv.removed[d.ID] && d.State == schema.DiskEligible {
-			d.Reason = "removed from the pool on request; auto claim leaves it alone (nuvctl disk add takes it back)"
+			d.Reason = "removed from the pool on request; auto claim leaves it alone (korsctl disk add takes it back)"
 		}
 		switch {
 		case asked && inv.Claim == schema.ClaimOff:
@@ -242,7 +242,7 @@ func (inv *Inventory) remove(ctx context.Context, dp *dataplane.Client, pool *da
 		if err != nil {
 			msg := err.Error()
 			if strings.Contains(msg, "No space left") {
-				msg = "the pool's other disks of its tier cannot hold its data (nuvctl disk remove --any-tier lets it move to other tiers)"
+				msg = "the pool's other disks of its tier cannot hold its data (korsctl disk remove --any-tier lets it move to other tiers)"
 			}
 			inv.finish(ctx, d.ID, req, "drain: "+msg)
 			return
@@ -273,7 +273,7 @@ func (inv *Inventory) remove(ctx context.Context, dp *dataplane.Client, pool *da
 	}
 	inv.removed[d.ID] = true
 	d.State, d.PoolUUID, d.PoolDiskID = schema.DiskEligible, "", 0
-	d.Reason = "removed from the pool on request; auto claim leaves it alone (nuvctl disk add takes it back)"
+	d.Reason = "removed from the pool on request; auto claim leaves it alone (korsctl disk add takes it back)"
 	if !res.Wiped {
 		d.State, d.Reason = schema.DiskIneligible, "removed from this node's pool, not wiped"
 	}

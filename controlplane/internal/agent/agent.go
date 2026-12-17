@@ -292,7 +292,7 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 		return errors.Join(errs...)
 	}
 	if v.NexusNode != a.Node.ID {
-		// The Nexus moved (nuvctl rvol move): an instance still running here is stale. Its
+		// The Nexus moved (korsctl rvol move): an instance still running here is stale. Its
 		// shards are reserved by the new one, so it cannot do harm; free it.
 		if err := a.stopNexus(l, v); err != nil {
 			return fmt.Errorf("stale nexus: %w", err)

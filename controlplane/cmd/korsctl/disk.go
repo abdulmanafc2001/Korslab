@@ -106,7 +106,7 @@ func diskRemove(c *cluster.Client, args []string) error {
 		return err
 	}
 	if len(pos) != 2 {
-		return fmt.Errorf("disk remove needs NODE and DISK-ID (see nuvctl disk list --json)")
+		return fmt.Errorf("disk remove needs NODE and DISK-ID (see korsctl disk list --json)")
 	}
 	node, id := pos[0], pos[1]
 	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -141,7 +141,7 @@ func diskRemove(c *cluster.Client, args []string) error {
 			fmt.Printf("disk %s on %s: %s\n", id, node, r.Progress)
 		}
 	}
-	return fmt.Errorf("disk %s on %s: not removed within %s (still draining? nuvctl disk list)", id, node, *wait)
+	return fmt.Errorf("disk %s on %s: not removed within %s (still draining? korsctl disk list)", id, node, *wait)
 }
 
 // diskReplace asks a node's agent to put an empty disk into a failed member's slot and
@@ -154,7 +154,7 @@ func diskReplace(ctx context.Context, c *cluster.Client, args []string) error {
 		return err
 	}
 	if len(pos) != 3 {
-		return fmt.Errorf("disk replace needs NODE, FAILED-DISK-ID and NEW-DISK-ID (see nuvctl disk list)")
+		return fmt.Errorf("disk replace needs NODE, FAILED-DISK-ID and NEW-DISK-ID (see korsctl disk list)")
 	}
 	node, oldID, newID := pos[0], pos[1], pos[2]
 	if err := c.RequestDiskReplace(ctx, node, oldID, newID); err != nil {
@@ -196,7 +196,7 @@ func diskAdd(ctx context.Context, c *cluster.Client, args []string) error {
 		return err
 	}
 	if len(pos) != 2 {
-		return fmt.Errorf("disk add needs NODE and DISK-ID (see nuvctl disk list --json)")
+		return fmt.Errorf("disk add needs NODE and DISK-ID (see korsctl disk list --json)")
 	}
 	node, id := pos[0], pos[1]
 	if err := c.RequestDiskClaim(ctx, node, id); err != nil {

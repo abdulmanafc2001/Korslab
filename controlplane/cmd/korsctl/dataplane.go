@@ -25,7 +25,7 @@ func dataplaneCommand(sock string, timeout time.Duration, asJSON bool, args []st
 	}
 	args = rest
 	if len(args) < 2 {
-		return fmt.Errorf("usage: nuvctl %s <command>", args[0])
+		return fmt.Errorf("usage: korsctl %s <command>", args[0])
 	}
 	c, err := dataplane.Dial(sock, timeout)
 	if err != nil {
@@ -149,7 +149,7 @@ func volumeGrow(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume grow")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: nuvctl volume grow NAME SIZE")
+		return fmt.Errorf("usage: korsctl volume grow NAME SIZE")
 	}
 	sizeMB, err := sizeToMB(fs.Arg(1))
 	if err != nil {
@@ -170,7 +170,7 @@ func volumeList(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume list")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: nuvctl volume list")
+		return fmt.Errorf("usage: korsctl volume list")
 	}
 	var vols []dataplane.Volume
 	if err := c.Call("nvx_vol_list", nil, &vols); err != nil {
@@ -196,7 +196,7 @@ func volumeInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume info")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: nuvctl volume info NAME")
+		return fmt.Errorf("usage: korsctl volume info NAME")
 	}
 	name := fs.Arg(0)
 	var vols []dataplane.Volume
@@ -244,7 +244,7 @@ func volumeSnapshot(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume snapshot")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: nuvctl volume snapshot VOLUME NAME")
+		return fmt.Errorf("usage: korsctl volume snapshot VOLUME NAME")
 	}
 	src, name := fs.Arg(0), fs.Arg(1)
 	var created string
@@ -262,7 +262,7 @@ func volumeClone(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume clone")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: nuvctl volume clone SNAPSHOT NAME")
+		return fmt.Errorf("usage: korsctl volume clone SNAPSHOT NAME")
 	}
 	src, name := fs.Arg(0), fs.Arg(1)
 	var created string
@@ -280,7 +280,7 @@ func volumeRestore(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume restore")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: nuvctl volume restore VOLUME SNAPSHOT")
+		return fmt.Errorf("usage: korsctl volume restore VOLUME SNAPSHOT")
 	}
 	vol, snap := fs.Arg(0), fs.Arg(1)
 	var ok bool
@@ -301,7 +301,7 @@ func volumeDelete(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("volume delete")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: nuvctl volume delete NAME")
+		return fmt.Errorf("usage: korsctl volume delete NAME")
 	}
 	name := fs.Arg(0)
 	var ok bool
@@ -322,7 +322,7 @@ func nexusList(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("nexus list")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: nuvctl nexus list")
+		return fmt.Errorf("usage: korsctl nexus list")
 	}
 	var ns []dataplane.Nexus
 	if err := c.Call("nvx_nexus_list", nil, &ns); err != nil {
@@ -348,7 +348,7 @@ func nexusInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("nexus info")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: nuvctl nexus info NAME")
+		return fmt.Errorf("usage: korsctl nexus info NAME")
 	}
 	name := fs.Arg(0)
 	var n dataplane.Nexus
@@ -426,7 +426,7 @@ func poolOpen(c *dataplane.Client, asJSON bool, args []string) error {
 			res.Recovery.DisksMissing, res.Recovery.MissingDiskID)
 	}
 	if res.Recovery.DisksFailed > 0 {
-		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with nuvctl pool replace-disk\n", res.Recovery.DisksFailed)
+		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with korsctl pool replace-disk\n", res.Recovery.DisksFailed)
 	}
 	return nil
 }
@@ -480,7 +480,7 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 	fs := newFlagSet("pool info")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: nuvctl pool info")
+		return fmt.Errorf("usage: korsctl pool info")
 	}
 	var p dataplane.Pool
 	if err := c.Call("nvx_pool_info", nil, &p); err != nil {
@@ -506,7 +506,7 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 		fmt.Printf("DEGRADED: %d disk(s) missing\n", p.DisksMissing)
 	}
 	if p.DisksFailed > 0 {
-		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with nuvctl pool replace-disk\n", p.DisksFailed)
+		fmt.Printf("DEGRADED: %d disk(s) failed; replace them with korsctl pool replace-disk\n", p.DisksFailed)
 	}
 	if p.DrainPending > 0 || p.ExtentsMoved > 0 || p.DrainError != "" {
 		fmt.Printf("drain: %d extents moved, %d to go", p.ExtentsMoved, p.DrainPending)
@@ -536,7 +536,7 @@ func poolInfo(c *dataplane.Client, asJSON bool, args []string) error {
 
 func diskIDArg(name string, pos []string) (uint32, error) {
 	if len(pos) != 1 {
-		return 0, fmt.Errorf("usage: nuvctl pool %s ID (the disk_id from nuvctl pool info)", name)
+		return 0, fmt.Errorf("usage: korsctl pool %s ID (the disk_id from korsctl pool info)", name)
 	}
 	id, err := strconv.ParseUint(pos[0], 10, 16)
 	if err != nil {
@@ -582,7 +582,7 @@ func poolDrainDisk(c *dataplane.Client, asJSON bool, args []string) error {
 			}
 			switch {
 			case d.DataExtents == 0:
-				fmt.Printf("disk %d: drained (nuvctl pool remove-disk %d)\n", id, id)
+				fmt.Printf("disk %d: drained (korsctl pool remove-disk %d)\n", id, id)
 				return nil
 			case p.DrainError != "":
 				return fmt.Errorf("disk %d: drain stopped with %d extents left: %s", id, d.DataExtents, p.DrainError)
@@ -639,7 +639,7 @@ func poolMarkDiskFailed(c *dataplane.Client, asJSON bool, args []string) error {
 	if asJSON {
 		return printJSON(res)
 	}
-	fmt.Printf("disk %d: marked failed; replace it with nuvctl pool replace-disk\n", res.DiskID)
+	fmt.Printf("disk %d: marked failed; replace it with korsctl pool replace-disk\n", res.DiskID)
 	return nil
 }
 
