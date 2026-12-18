@@ -53,6 +53,12 @@ type Agent struct {
 	Log        *slog.Logger
 	Resync     time.Duration // reconcile at least this often (default 5 s)
 	PRDir      string        // where the data plane persists reservations (spec 10.1); "" = not durable
+
+	DownOutInterval time.Duration // M6 grace before replacing a DOWN node (default 10 min)
+	RebuildInbound  int           // per-node inbound PG rebuild limit (default 4)
+	RebuildOutbound int           // per-node outbound PG rebuild limit (default 4)
+	RebuildQoSMbps  uint32        // node rebuild bandwidth cap in MB/s (0 = unlimited)
+	NoAutoFailover  bool          // tests/manual failover: do not move a downed Nexus automatically
 }
 
 // HostID is the node's NVMe host identifier: reservations (spec 10.1) belong to it, so it
@@ -188,10 +194,24 @@ func (a *Agent) Run(ctx context.Context) error {
 		case <-kick:
 		case <-t.C:
 		}
+		if err := a.reconcileFailures(ctx); err != nil {
+			a.Log.Warn("node failure reconcile", "err", err)
+		}
 		if err := a.Reconcile(ctx); err != nil {
 			a.Log.Warn("reconcile", "err", err)
 		}
 	}
+}
+
+func (a *Agent) reconcileFailures(ctx context.Context) error {
+	grace := a.DownOutInterval
+	if grace <= 0 {
+		grace = cluster.DefaultDownOutInterval
+	}
+	return a.C.ReconcileFailures(ctx, cluster.RebuildOpts{
+		Grace: grace, MaxInbound: a.RebuildInbound, MaxOutbound: a.RebuildOutbound,
+		AutoFailover: !a.NoAutoFailover,
+	})
 }
 
 // local is the data plane's state, read once per pass.
@@ -301,6 +321,11 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 	if id != 0 {
 		if err := a.ensureShard(ctx, l, v, id); err != nil {
 			return fmt.Errorf("shard: %w", err)
+		}
+	} else if l.vols[ShardName(v.UUID)] || l.subs[a.ShardNQN(v.UUID)] {
+		// A replaced member: no PG refers to this node any more.
+		if err := a.dropShard(ctx, l, v); err != nil {
+			return fmt.Errorf("stale shard: %w", err)
 		}
 	}
 	if v.NexusNode == a.Node.ID {
@@ -412,10 +437,16 @@ func (a *Agent) dropShard(ctx context.Context, l *local, v schema.Volume) error 
 }
 
 // rvolInfo is the part of nvx_rvol_info the agent uses.
+type rvolMemberInfo struct {
+	ID    uint32 `json:"id"`
+	State string `json:"state"`
+}
+
 type rvolInfo struct {
-	Fenced     bool   `json:"fenced"`
-	Generation uint64 `json:"generation"`
-	Etcd       bool   `json:"etcd"`
+	Fenced     bool               `json:"fenced"`
+	Generation uint64             `json:"generation"`
+	Etcd       bool               `json:"etcd"`
+	PGs        [][]rvolMemberInfo `json:"pgs"`
 }
 
 func (a *Agent) rvol(l *local, name string) (*rvolInfo, error) {
@@ -452,6 +483,14 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	if err != nil {
 		return err
 	}
+	s, err := a.C.GetVolume(ctx, v.UUID)
+	if err != nil {
+		return err
+	}
+	nodes, err := a.C.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
 	if ri != nil {
 		if !ri.Fenced && ri.Etcd && ri.Generation == v.Generation {
 			// Started, but the first-start mark may have failed: record it before clients
@@ -460,6 +499,10 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 				if err := a.C.MarkInitialized(ctx, v.UUID, v.Generation); err != nil {
 					return fmt.Errorf("mark initialized: %w", err)
 				}
+				v.Initialized = true
+			}
+			if err := a.syncNexus(ctx, l, v, &s, nodes, ri); err != nil {
+				return err
 			}
 			return a.export(l, a.VolumeNQN(v.Name), v.Name)
 		}
@@ -471,14 +514,6 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			return err
 		}
 	}
-	s, err := a.C.GetVolume(ctx, v.UUID)
-	if err != nil {
-		return err
-	}
-	nodes, err := a.C.ListNodes(ctx)
-	if err != nil {
-		return err
-	}
 	addr := map[string]string{}
 	for _, n := range nodes {
 		addr[n.ID] = n.Addr
@@ -487,8 +522,24 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	for _, sh := range s.Shards {
 		ready[sh.ID] = sh.Ready
 	}
+	used := map[uint32]bool{}
+	for pg := range s.PGs {
+		p := &s.PGs[pg]
+		for _, id := range s.PGMembers(&s.PGs[pg]) {
+			used[id] = true
+		}
+		for _, id := range p.InSync {
+			used[id] = true
+		}
+		for _, pm := range p.Pending {
+			used[pm.ID] = true
+		}
+	}
 	var members []map[string]any
 	for _, m := range s.Members {
+		if !used[m.ID] {
+			continue
+		}
 		if !s.Initialized && !ready[m.ID] {
 			return nil // a new volume starts with every shard: wait
 		}
@@ -496,7 +547,6 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			if !l.vols[ShardName(v.UUID)] {
 				return nil
 			}
-			// pr_trid: the local shard's own export, for its reservation (spec 10.1).
 			prTrid, err := Trid(a.Node.Addr, a.ShardNQN(v.UUID))
 			if err != nil {
 				return err
@@ -515,7 +565,13 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		return fmt.Errorf("claim: %w", err)
 	}
 	params := map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20, "uuid": v.UUID, "members": members,
-		"commit_socket": a.CommitSock, "generation": cv.Generation}
+		"commit_socket": a.CommitSock, "generation": cv.Generation,
+		"rebuild_qos_mbps": a.RebuildQoSMbps}
+	pgMembers := make([][]uint32, len(s.PGs))
+	for pg := range s.PGs {
+		pgMembers[pg] = slices.Clone(s.PGMembers(&s.PGs[pg]))
+	}
+	params["pg_members"] = pgMembers
 	if cv.Initialized {
 		sets := make([][]uint32, len(s.PGs))
 		for pg, p := range s.PGs {
@@ -534,4 +590,118 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		}
 	}
 	return a.export(l, a.VolumeNQN(v.Name), v.Name)
+}
+
+// syncNexus applies node DOWN ejections and etcd membership changes to a running Nexus.
+func (a *Agent) syncNexus(ctx context.Context, l *local, v schema.Volume, s *cluster.VolumeState,
+	nodes []cluster.NodeStatus, ri *rvolInfo) error {
+	up := map[string]bool{}
+	addr := map[string]string{}
+	for _, n := range nodes {
+		up[n.ID] = n.Up
+		addr[n.ID] = n.Addr
+	}
+	// A failed node is ejected from every PG's in-sync set as soon as it is DOWN, even
+	// before any I/O notices (the grace period only delays moving the member).
+	for pg := range s.PGs {
+		if pg >= len(ri.PGs) {
+			continue
+		}
+		for _, id := range s.PGs[pg].InSync {
+			n := s.MemberNode(id)
+			if n == "" || up[n] {
+				continue
+			}
+			err := l.dp.Call("nvx_rvol_eject_member", map[string]any{"name": v.Name, "pg": pg, "id": id}, nil)
+			if err != nil && !isNoEnt(err) {
+				a.Log.Warn("eject down member", "volume", v.Name, "pg", pg, "member", id, "err", err)
+			}
+		}
+	}
+	for pg := range s.PGs {
+		if pg >= len(ri.PGs) {
+			continue
+		}
+		have := map[uint32]string{}
+		for _, m := range ri.PGs[pg] {
+			have[m.ID] = m.State
+		}
+		desired := s.PGMembers(&s.PGs[pg])
+		for _, id := range desired {
+			if _, ok := have[id]; ok {
+				continue
+			}
+			params, wait, err := a.addMemberParams(l, v, s, id, up, addr)
+			if err != nil {
+				return err
+			}
+			if wait {
+				return nil // target shard not ready yet
+			}
+			params["pg"] = pg
+			if err := l.dp.Call("nvx_rvol_add_member", params, nil); err != nil && !isNoEnt(err) {
+				return fmt.Errorf("add member %d to PG %d: %w", id, pg, err)
+			}
+		}
+		for id, state := range have {
+			if slices.Contains(desired, id) || state != "out" {
+				continue
+			}
+			err := l.dp.Call("nvx_rvol_remove_member", map[string]any{"name": v.Name, "pg": pg, "id": id}, nil)
+			if err != nil && !isNoEnt(err) {
+				a.Log.Warn("remove retired member", "volume", v.Name, "pg", pg, "member", id, "err", err)
+			}
+		}
+	}
+	return nil
+}
+
+func isNoEnt(err error) bool {
+	var re *dataplane.RPCError
+	return errors.As(err, &re) && re.Code == -2
+}
+
+func (a *Agent) addMemberParams(l *local, v schema.Volume, s *cluster.VolumeState, id uint32,
+	up map[string]bool, addr map[string]string) (map[string]any, bool, error) {
+	var m schema.Member
+	for _, x := range s.Members {
+		if x.ID == id {
+			m = x
+			break
+		}
+	}
+	if m.ID == 0 || m.Node == "" || !up[m.Node] {
+		return nil, true, nil
+	}
+	var sh schema.Shard
+	for _, x := range s.Shards {
+		if x.Node == m.Node {
+			sh = x
+			break
+		}
+	}
+	if !sh.Ready || sh.ID != id {
+		return nil, true, nil
+	}
+	if m.Node == a.Node.ID {
+		if !l.vols[ShardName(v.UUID)] {
+			return nil, true, nil
+		}
+		prTrid, err := Trid(a.Node.Addr, a.ShardNQN(v.UUID))
+		if err != nil {
+			return nil, false, err
+		}
+		return map[string]any{"name": v.Name,
+			"member": map[string]any{"id": id, "shard": ShardName(v.UUID), "pr_trid": prTrid}}, false, nil
+	}
+	trid := sh.Trid
+	if trid == "" {
+		var err error
+		trid, err = Trid(addr[m.Node], a.ShardNQN(v.UUID))
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return map[string]any{"name": v.Name,
+		"member": map[string]any{"id": id, "trid": trid}}, false, nil
 }

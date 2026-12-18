@@ -103,6 +103,35 @@ func (m *Map) Place(pgKey uint64, r int) (Result, error) {
 	return res, nil
 }
 
+// Next picks the highest-scoring eligible node not in exclude, preferring one whose
+// rack is not already used by the surviving members. It is the HRW replacement choice
+// for one PG; an empty rack set disables the rack preference.
+func (m *Map) Next(pgKey uint64, exclude, usedRacks map[string]bool) (string, error) {
+	var all []scored
+	for i := range m.nodes {
+		n := &m.nodes[i]
+		if exclude[n.ID] {
+			continue
+		}
+		all = append(all, scored{n, Score(pgKey, n.key, n.Weight)})
+	}
+	if len(all) == 0 {
+		return "", ErrNotEnoughNodes
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].s != all[j].s {
+			return all[i].s > all[j].s
+		}
+		return all[i].n.ID < all[j].n.ID
+	})
+	for _, c := range all {
+		if !usedRacks[c.n.Rack] {
+			return c.n.ID, nil
+		}
+	}
+	return all[0].n.ID, nil
+}
+
 // SegmentToPG returns the PG that owns a segment of a volume.
 func SegmentToPG(volumeUUID []byte, segment uint64, pgCount uint32) uint32 {
 	return uint32(JumpHash(SegmentKey(volumeUUID, segment), int32(pgCount)))

@@ -83,7 +83,7 @@ storage work and verified on dev-22.
 | M4.5c | Drain and remove a disk while volumes stay online | ✅ |
 | M4.5d | Dead disk: mark it failed, re-replicate its data; replace it with a new disk | ✅ |
 | M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `korsctl rvol move` (failover is started by hand until M6) | ✅ |
-| M6 | Node-failure rebuild: mark a node down, pick a replacement, copy and catch up, rate limits | ⬜ |
+| M6 | Node-failure rebuild: mark a node down, automatic Nexus failover, HRW replacement, copy and catch up, per-node rebuild limits and QoS cap | ✅ |
 | M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ⬜ |
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |
 | M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ⬜ |

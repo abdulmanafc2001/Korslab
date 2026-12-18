@@ -108,7 +108,7 @@ start_agent() {  # start_agent a|b|c
   local n=$1
   "$BUILD/korslab-agent" --etcd "$EP" --id "node-$n" --rack "rack-$n" --addr "127.0.0.1:${PORT[$n]}" \
     --rpc "$WORK/$n.sock" --commit-socket "$WORK/$n.agent.sock" --pr-dir "$WORK/$n.pr" --ttl 3s \
-    >>"$WORK/agent-$n.log" 2>&1 &
+    --no-auto-failover >>"$WORK/agent-$n.log" 2>&1 &
   AGENT[$n]=$!
 }
 

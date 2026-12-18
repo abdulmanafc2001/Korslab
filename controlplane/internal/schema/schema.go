@@ -26,6 +26,9 @@ type Node struct {
 	WeightTB   float64   `json:"weight_tb"` // placement weight (usable capacity)
 	Admin      string    `json:"admin"`     // in | out
 	Registered time.Time `json:"registered"`
+	// DownSince is set when the node's liveness lease is first seen missing and
+	// cleared when it is back. The rebuild grace period (down_out_interval) runs from it.
+	DownSince time.Time `json:"down_since,omitempty"`
 }
 
 // Alive is the liveness record: /korslab/v1/alive/<id>, bound to an etcd lease (TTL).
@@ -87,12 +90,37 @@ func (v *Volume) MemberNode(id uint32) string {
 	return ""
 }
 
+// PendingMember is a replacement member being rebuilt into one PG. Replaces is the
+// failed member it takes over from; it is dropped when the replacement enters in_sync.
+type PendingMember struct {
+	ID       uint32 `json:"id"`
+	Replaces uint32 `json:"replaces,omitempty"`
+}
+
 // PG is /korslab/v1/pgs/<uuid>/<n>: the committed in-sync set (member ids). Members of
-// the volume that are not in it are out or rebuilding; their degraded bitmaps live on
-// the in-sync replicas. Epoch counts commits.
+// the PG that are not in it are out or rebuilding; their degraded bitmaps live on the
+// in-sync replicas. Epoch counts commits.
+//
+// Members is the PG's assigned member set. Empty means every Volume.Members entry
+// (volumes written before M6); new volumes always fill it so each PG can have its own
+// HRW replacement set.
 type PG struct {
-	InSync []uint32 `json:"in_sync"`
-	Epoch  uint64   `json:"epoch"`
+	Members []uint32        `json:"members,omitempty"`
+	InSync  []uint32        `json:"in_sync"`
+	Pending []PendingMember `json:"pending,omitempty"`
+	Epoch   uint64          `json:"epoch"`
+}
+
+// PGMembers returns the member ids assigned to PG p.
+func (v *Volume) PGMembers(p *PG) []uint32 {
+	if len(p.Members) != 0 {
+		return p.Members
+	}
+	ids := make([]uint32, len(v.Members))
+	for i, m := range v.Members {
+		ids[i] = m.ID
+	}
+	return ids
 }
 
 // Shard is /korslab/v1/shards/<uuid>/<node>: a member's local shard, exported over

@@ -35,7 +35,7 @@ func main() {
 		rack      = flag.String("rack", "default", "failure domain (rack) name")
 		weight    = flag.Float64("weight-tb", 1, "placement weight: usable capacity in TB")
 		addr      = flag.String("addr", "", "data-plane address host:port (NVMe-oF)")
-		ttl       = flag.Duration("ttl", 10*time.Second, "liveness lease TTL")
+		ttl       = flag.Duration("ttl", 15*time.Second, "liveness lease TTL (node is DOWN after this without heartbeats)")
 		rpc       = flag.String("rpc", "", "data-plane JSON-RPC socket: run this node's part of replicated volumes")
 		commit    = flag.String("commit-socket", "/var/tmp/korslab-agent.sock", "socket the Nexus sends in-sync commits to")
 		prDir     = flag.String("pr-dir", "/var/lib/korslab/pr", "directory where the data plane keeps shard reservations across restarts")
@@ -50,6 +50,12 @@ func main() {
 		diskClaim = flag.String("disk-claim", schema.ClaimOff, "add eligible disks to the open pool (needs --disks and --rpc): off, manual (only those asked for with korsctl disk add) or auto (every eligible disk)")
 		diskEvery = flag.Duration("disk-rescan", time.Minute, "rescan disks at least this often")
 		diskRoot  = flag.String("disk-root", "", "testing: read sys/block, dev, dev/disk/by-id, proc/mountinfo and proc/swaps under this directory; no uevents")
+
+		downOut    = flag.Duration("down-out-interval", cluster.DefaultDownOutInterval, "grace period after a node is marked DOWN before replacing its members")
+		rebuildIn  = flag.Int("rebuild-inbound", cluster.DefaultMaxRebuildIn, "maximum PG rebuilds into this node at once")
+		rebuildOut = flag.Int("rebuild-outbound", cluster.DefaultMaxRebuildOut, "maximum PG rebuilds out of this node at once")
+		rebuildQoS = flag.Uint("rebuild-qos-mbps", 500, "rebuild bandwidth cap in MB/s (0 = unlimited)")
+		noAutoMove = flag.Bool("no-auto-failover", false, "do not move a downed Nexus automatically (manual failover only)")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *id)
@@ -96,7 +102,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, inv)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), *noAutoMove)
 		if ctx.Err() != nil {
 			break
 		}
@@ -111,7 +117,8 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
-	rpc, commitSock, nqn, prDir string, inv *agent.Inventory) error {
+	rpc, commitSock, nqn, prDir string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
+	rebuildQoS uint32, noAutoMove bool) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -142,7 +149,9 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		if n.Addr == "" {
 			return errors.New("--rpc needs --addr (the NVMe/TCP listen address host:port)")
 		}
-		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir}
+		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
+			DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
+			RebuildQoSMbps: rebuildQoS, NoAutoFailover: noAutoMove}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)

@@ -265,6 +265,10 @@ int nvx_nexus_set_members(struct nvx_nexus *n, uint32_t pg, const struct nvx_nex
  * degraded and nvx_nexus_rebuild() copies them; all-zero grains are not written.
  */
 int nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_member *m);
+/* Eject an IN_SYNC member from one PG through the normal in-sync commit (node failure). */
+int nvx_nexus_eject_member(struct nvx_nexus *n, uint32_t pg, uint32_t id);
+/* Drop an OUT member from one PG once its replacement is in sync. */
+int nvx_nexus_remove_member(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /* An OUT member is reachable again: it becomes REBUILDING and keeps its degraded bitmap. */
 int nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /*

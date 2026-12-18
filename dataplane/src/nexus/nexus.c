@@ -1678,6 +1678,64 @@ nvx_nexus_add_member_impl(struct nvx_nexus *n, uint32_t pg, const struct nvx_nex
 	return 0;
 }
 
+static int
+nvx_nexus_eject_member_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	struct nx_pg *p;
+	uint32_t k;
+	int rc;
+
+	if (!n || pg >= n->pg_count) {
+		return -EINVAL;
+	}
+	if (n->fenced) {
+		return -ESTALE;
+	}
+	p = &n->pgs[pg];
+	if (!find_member(n, pg, id, &k)) {
+		return -ENOENT;
+	}
+	if (p->mem[k].state != NVX_NEXUS_IN_SYNC) {
+		return 0;
+	}
+	if (in_sync_count(p) <= 1) {
+		return -EIO;
+	}
+	if ((rc = commit_pg(n, pg, 1u << k, 0))) {
+		return rc;
+	}
+	return settle(n);
+}
+
+static int
+nvx_nexus_remove_member_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	struct nx_pg *p;
+	uint32_t k;
+
+	if (!n || pg >= n->pg_count) {
+		return -EINVAL;
+	}
+	if (n->fenced) {
+		return -ESTALE;
+	}
+	p = &n->pgs[pg];
+	if (!find_member(n, pg, id, &k)) {
+		return -ENOENT;
+	}
+	if (p->mem[k].state != NVX_NEXUS_OUT) {
+		return -EINVAL;
+	}
+	for (uint32_t j = k + 1; j < p->count; j++) {
+		p->mem[j - 1] = p->mem[j];
+	}
+	p->count--;
+	memset(&p->mem[p->count], 0, sizeof(p->mem[p->count]));
+	recount(n);
+	track_gc(n);
+	return 0;
+}
+
 static int nvx_nexus_rejoin_full_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 
 static int
@@ -3462,6 +3520,34 @@ nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexus_me
 	}
 	excl_begin(n);
 	rc = nvx_nexus_add_member_impl(n, pg, m);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_eject_member(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_eject_member_impl(n, pg, id);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_remove_member(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_remove_member_impl(n, pg, id);
 	excl_end(n);
 	return rc;
 }

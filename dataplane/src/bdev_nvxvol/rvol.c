@@ -69,6 +69,7 @@
 #define RV_REBUILD_STEP   16u     /* grains per member per loop: ~1 MiB between client I/Os */
 #define RV_LOCAL_OPS      512u    /* local shard commands in flight: a whole write batch */
 #define RV_BATCH_MAX      128u    /* client writes per nvx_nexus_write_batch */
+#define RV_MAX_MEMBERS    NVX_NEXUS_MAX_TRACKED /* distinct volume members (ids 1..16) */
 #define RV_INTENT_CHUNK_KIB 4096u /* default write-intent chunk: 4 MiB */
 #define RV_COMMIT_TIMEOUT_MS 15000u /* agent unreachable this long: fence */
 /* ULT stack: Argobots defaults to 16 KiB with no guard page, too little for Nexus start
@@ -117,11 +118,14 @@ struct rv_vol {
 	uint8_t uuid[16];
 	uint64_t size_blocks;
 	uint32_t pg_count;
-	struct rv_member mem[NVX_NEXUS_MAX_MEMBERS];
+	struct rv_member mem[RV_MAX_MEMBERS];
 	uint32_t nmem;
 	struct nvx_nexus_pg_in_sync *committed;  /* per PG; Nexus thread */
 	struct nvx_nexus_pg_in_sync *in_sync;    /* create argument, NULL: new volume */
 	uint32_t in_sync_n;
+	struct nvx_nexus_pg_in_sync *pg_members; /* create argument: assigned members per PG */
+	uint32_t pg_members_n;
+	uint32_t rebuild_qos_mbps;               /* rebuild bandwidth cap, 0 = unlimited */
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_grains;
@@ -386,7 +390,7 @@ static void
 rv_reconnect(struct rv_vol *v)
 {
 	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
-	bool tried[NVX_NEXUS_MAX_MEMBERS] = {}, ok[NVX_NEXUS_MAX_MEMBERS] = {};
+	bool tried[RV_MAX_MEMBERS] = {}, ok[RV_MAX_MEMBERS] = {};
 
 	if (nvx_nexus_is_fenced(v->nexus)) {
 		return;
@@ -439,16 +443,20 @@ rv_needs_rebuild(struct rv_vol *v)
 	return false;
 }
 
+static void rv_pause(uint32_t ms);
+
 /* Copy a few degraded grains to every rebuilding member; true while work is left. */
 static bool
-rv_rebuild_step(struct rv_vol *v)
+rv_rebuild_step(struct rv_vol *v, uint64_t *bytes)
 {
 	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+	struct nvx_nexus_stats s0, s1;
 	bool more = false;
 
 	if (nvx_nexus_is_fenced(v->nexus)) {
 		return false;
 	}
+	nvx_nexus_get_stats(v->nexus, &s0);
 	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
 		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
 
@@ -463,12 +471,15 @@ rv_rebuild_step(struct rv_vol *v)
 			if (rc) {
 				SPDK_ERRLOG("nvx_rvol %s: rebuild of member %u in PG %u: %s\n", v->name, mi[k].id, pg,
 					    spdk_strerror(-rc));
+				*bytes += (uint64_t)RV_REBUILD_STEP * NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
 			} else if (left == 0) {
 				SPDK_NOTICELOG("nvx_rvol %s: member %u back in sync in PG %u\n", v->name, mi[k].id, pg);
 			}
 			more |= rc == 0 && left > 0;
 		}
 	}
+	nvx_nexus_get_stats(v->nexus, &s1);
+	*bytes += (s1.rebuild_grains - s0.rebuild_grains) * (uint64_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
 	return more;
 }
 
@@ -687,20 +698,50 @@ rv_conn_ult(void *arg)
 static void
 rv_rebuild_ult(void *arg)
 {
+	uint64_t start = now_ms(), bytes = 0;
+	uint32_t mbps = 0;
+
 	(void)arg;
 	for (;;) {
 		struct rv_vol *v;
 		bool more = false;
+		uint64_t step_bytes = 0;
 
 		ABT_mutex_lock(X.vlock);
 		TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-			more |= rv_rebuild_step(v);
+			uint64_t before = bytes;
+			bool m = rv_rebuild_step(v, &bytes);
+			more |= m;
+			if (v->rebuild_qos_mbps && (!mbps || v->rebuild_qos_mbps > mbps)) {
+				mbps = v->rebuild_qos_mbps;
+			}
+			if (m && bytes == before) {
+				bytes += (uint64_t)RV_REBUILD_STEP *
+					 NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
+			}
 		}
 		ABT_mutex_unlock(X.vlock);
 		if (!more) {
 			break;
 		}
-		ABT_thread_yield();
+		step_bytes = bytes;
+		if (mbps) {
+			uint64_t el = now_ms() - start;
+			uint64_t allow = (el + 1) * (uint64_t)mbps * 1000000ull / 1000ull;
+			if (step_bytes > allow) {
+				uint64_t over = step_bytes - allow;
+				uint64_t wait = (over * 1000ull + (uint64_t)mbps * 1000000ull - 1) /
+						((uint64_t)mbps * 1000000ull);
+				if (wait > 50) {
+					wait = 50;
+				}
+				rv_pause((uint32_t)(wait ? wait : 1));
+			} else {
+				ABT_thread_yield();
+			}
+		} else {
+			ABT_thread_yield();
+		}
 	}
 	__atomic_store_n(&X.rebuild_busy, false, __ATOMIC_RELEASE);
 	rv_ult_done();
@@ -952,6 +993,7 @@ rv_free(struct rv_vol *v)
 	}
 	free(v->committed);
 	free(v->in_sync);
+	free(v->pg_members);
 	free(v->commit_sock);
 	free(v->name);
 	free(v);
@@ -1207,17 +1249,52 @@ rv_create_run(struct rv_req *r)
 		r->rc = rc;
 		goto fail;
 	}
+	if (v->pg_members && v->pg_members_n != v->pg_count) {
+		SPDK_ERRLOG("nvx_rvol %s: pg_members has %u sets, the volume has %u PGs\n", v->name,
+			    v->pg_members_n, v->pg_count);
+		r->rc = -EINVAL;
+		goto fail;
+	}
 	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
-		if ((rc = nvx_nexus_set_members(v->nexus, pg, m, v->nmem))) {
+		struct nvx_nexus_member pm[NVX_NEXUS_MAX_MEMBERS];
+		uint32_t pc = 0;
+
+		if (v->pg_members) {
+			struct nvx_nexus_pg_in_sync *set = &v->pg_members[pg];
+
+			if (set->count == 0 || set->count > NVX_NEXUS_MAX_MEMBERS) {
+				r->rc = -EINVAL;
+				goto fail;
+			}
+			for (uint32_t k = 0; k < set->count; k++) {
+				uint32_t j;
+
+				for (j = 0; j < v->nmem && v->mem[j].id != set->ids[k]; j++) {
+				}
+				if (j == v->nmem) {
+					r->rc = -EINVAL;
+					goto fail;
+				}
+				pm[pc++] = m[j];
+			}
+		} else {
+			if (v->nmem > NVX_NEXUS_MAX_MEMBERS) {
+				r->rc = -EINVAL;
+				goto fail;
+			}
+			memcpy(pm, m, v->nmem * sizeof(*pm));
+			pc = v->nmem;
+		}
+		if ((rc = nvx_nexus_set_members(v->nexus, pg, pm, pc))) {
 			r->rc = rc;
 			goto fail;
 		}
 		if (v->in_sync) {
 			v->committed[pg] = v->in_sync[pg];
 		} else {
-			v->committed[pg].count = v->nmem;
-			for (uint32_t i = 0; i < v->nmem; i++) {
-				v->committed[pg].ids[i] = v->mem[i].id;
+			v->committed[pg].count = pc;
+			for (uint32_t i = 0; i < pc; i++) {
+				v->committed[pg].ids[i] = pm[i].id;
 			}
 		}
 	}
@@ -1399,13 +1476,17 @@ struct rpc_create {
 	uint64_t size_mb;
 	char *uuid;
 	size_t nmem;
-	struct rpc_member mem[NVX_NEXUS_MAX_MEMBERS];
+	struct rpc_member mem[RV_MAX_MEMBERS];
 	size_t nsets;
 	struct nvx_nexus_pg_in_sync sets[NVX_NEXUS_MAX_PGS];
 	bool has_sets;
+	size_t npgm;
+	struct nvx_nexus_pg_in_sync pg_members[NVX_NEXUS_MAX_PGS];
+	bool has_pg_members;
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_kib;
+	uint32_t rebuild_qos_mbps;
 	char *commit_socket;
 	uint64_t generation;
 };
@@ -1415,7 +1496,7 @@ decode_members(const struct spdk_json_val *val, void *out)
 {
 	struct rpc_create *c = SPDK_CONTAINEROF(out, struct rpc_create, nmem);
 
-	return spdk_json_decode_array(val, decode_member, c->mem, NVX_NEXUS_MAX_MEMBERS, &c->nmem,
+	return spdk_json_decode_array(val, decode_member, c->mem, RV_MAX_MEMBERS, &c->nmem,
 				      sizeof(struct rpc_member));
 }
 
@@ -1429,15 +1510,27 @@ decode_sets(const struct spdk_json_val *val, void *out)
 				      sizeof(struct nvx_nexus_pg_in_sync));
 }
 
+static int
+decode_pg_members(const struct spdk_json_val *val, void *out)
+{
+	struct rpc_create *c = SPDK_CONTAINEROF(out, struct rpc_create, npgm);
+
+	c->has_pg_members = true;
+	return spdk_json_decode_array(val, decode_pgset, c->pg_members, NVX_NEXUS_MAX_PGS, &c->npgm,
+				      sizeof(struct nvx_nexus_pg_in_sync));
+}
+
 static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"name", offsetof(struct rpc_create, name), spdk_json_decode_string, false},
 	{"size_mb", offsetof(struct rpc_create, size_mb), spdk_json_decode_uint64, false},
 	{"uuid", offsetof(struct rpc_create, uuid), spdk_json_decode_string, true},
 	{"members", offsetof(struct rpc_create, nmem), decode_members, false},
 	{"in_sync", offsetof(struct rpc_create, nsets), decode_sets, true},
+	{"pg_members", offsetof(struct rpc_create, npgm), decode_pg_members, true},
 	{"io_timeout_ms", offsetof(struct rpc_create, io_timeout_ms), spdk_json_decode_uint32, true},
 	{"no_digest", offsetof(struct rpc_create, no_digest), spdk_json_decode_bool, true},
 	{"intent_chunk_kib", offsetof(struct rpc_create, intent_chunk_kib), spdk_json_decode_uint32, true},
+	{"rebuild_qos_mbps", offsetof(struct rpc_create, rebuild_qos_mbps), spdk_json_decode_uint32, true},
 	{"commit_socket", offsetof(struct rpc_create, commit_socket), spdk_json_decode_string, true},
 	{"generation", offsetof(struct rpc_create, generation), spdk_json_decode_uint64, true},
 };
@@ -1530,6 +1623,7 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	}
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
+	v->rebuild_qos_mbps = c->rebuild_qos_mbps;
 	v->generation = c->generation;
 	v->pr_key = c->generation;      /* fencing key: the etcd generation (spec 10.1) */
 	if (c->commit_socket) {
@@ -1606,6 +1700,15 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 			goto err;
 		}
 		memcpy(v->in_sync, c->sets, c->nsets * sizeof(*v->in_sync));
+	}
+	if (c->has_pg_members) {
+		v->pg_members_n = (uint32_t)c->npgm;
+		v->pg_members = calloc(c->npgm ? c->npgm : 1, sizeof(*v->pg_members));
+		if (!v->pg_members) {
+			rc = -ENOMEM;
+			goto err;
+		}
+		memcpy(v->pg_members, c->pg_members, c->npgm * sizeof(*v->pg_members));
 	}
 	rpc_create_free(c);
 	rv_submit(r, rv_create_run, rv_create_done, v, NULL);
@@ -1788,6 +1891,349 @@ rpc_nvx_rvol_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 	rv_submit(r, rv_info_run, rv_create_free, v, req);
 }
 SPDK_RPC_REGISTER("nvx_rvol_info", rpc_nvx_rvol_info, SPDK_RPC_RUNTIME)
+
+
+/* ---------------------------------------------------------------- live membership */
+struct rv_madd {
+	struct spdk_jsonrpc_request *req;
+	uint32_t pg;
+	struct rv_member m;
+	bool moved;                    /* m now lives in v->mem */
+};
+
+static void
+rv_member_release(struct rv_member *m)
+{
+	nvx_remote_destroy(m->remote);
+	nvx_remote_destroy(m->pr_remote);
+	if (m->claimed) {
+		sv_shard_put(m->vol_id);
+	}
+	free(m->shard);
+	free(m->trid);
+	free(m->pr_trid);
+	memset(m, 0, sizeof(*m));
+}
+
+static int
+rv_member_claim(struct rv_member *m, struct rpc_member *cm)
+{
+	struct spdk_bdev *b;
+	char u[SPDK_UUID_STRING_LEN];
+
+	memset(m, 0, sizeof(*m));
+	m->id = cm->id;
+	if (!cm->shard == !cm->trid) {
+		return -EINVAL;
+	}
+	if (cm->shard) {
+		struct nvx_pr_slot *pr;
+
+		m->shard = cm->shard;
+		cm->shard = NULL;
+		if ((m->pr_trid = cm->pr_trid)) {
+			cm->pr_trid = NULL;
+		}
+		if (sv_shard_get(m->shard, &m->vol_id, &m->shard_blocks)) {
+			free(m->shard);
+			free(m->pr_trid);
+			memset(m, 0, sizeof(*m));
+			return -ENOENT;
+		}
+		m->claimed = true;
+		b = spdk_bdev_get_by_name(m->shard);
+		if (!b) {
+			rv_member_release(m);
+			return -ENOENT;
+		}
+		spdk_uuid_fmt_lower(u, sizeof(u), spdk_bdev_get_uuid(b));
+		pr = nvx_pr_slot_get(u);
+		if (!pr) {
+			rv_member_release(m);
+			return -ENOMEM;
+		}
+		m->pr = pr;
+	} else {
+		m->trid = cm->trid;
+		cm->trid = NULL;
+	}
+	return 0;
+}
+
+static int
+rv_member_connect(struct rv_vol *v, struct rv_member *m)
+{
+	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
+	int rc;
+
+	if (m->trid) {
+		struct nvx_remote_opts ro = { .trid = m->trid, .io_timeout_ms = v->io_timeout_ms,
+					      .no_digest = v->no_digest };
+
+		rc = nvx_remote_create(&m->remote, &ro);
+		if (rc || !m->remote) {
+			return rc ? rc : -ENOMEM;
+		}
+		if (nvx_remote_blocks(m->remote) < need) {
+			return -ENOSPC;
+		}
+		nvx_remote_target(m->remote, &m->t);
+		return 0;
+	}
+	if (m->shard_blocks < need) {
+		return -ENOSPC;
+	}
+	m->t = (struct nvx_nexus_target){
+		.ctx = m, .read = l_read, .write = l_write, .flush = l_flush,
+		.start_write = l_start_write, .start_flush = l_start_flush, .wait = l_wait,
+	};
+	m->pr_key = v->pr_key;
+	if (v->pr_key && m->pr_trid) {
+		struct nvx_remote_opts ro = { .trid = m->pr_trid, .io_timeout_ms = v->io_timeout_ms,
+					      .no_digest = v->no_digest };
+
+		rc = nvx_remote_create(&m->pr_remote, &ro);
+		if (rc || !m->pr_remote) {
+			return rc ? rc : -ENOMEM;
+		}
+		m->t.pr_acquire = l_pr_acquire;
+	}
+	return 0;
+}
+
+static void
+rv_madd_done(struct rv_req *r)
+{
+	struct rv_madd *a = r->arg;
+
+	if (r->rc) {
+		if (!a->moved) {
+			rv_member_release(&a->m);
+		}
+		spdk_jsonrpc_send_error_response(a->req, r->rc, spdk_strerror(-r->rc));
+	} else {
+		spdk_jsonrpc_send_bool_response(a->req, true);
+	}
+	free(a);
+	free(r);
+}
+
+static void
+rv_madd_run(struct rv_req *r)
+{
+	struct rv_madd *a = r->arg;
+	struct rv_vol *v = r->v;
+	struct rv_member *slot;
+	uint32_t i;
+	int rc;
+
+	rc = rv_member_connect(v, &a->m);
+	if (rc) {
+		r->rc = rc;
+		return;
+	}
+	ABT_mutex_lock(X.vlock);
+	if (v->nmem >= RV_MAX_MEMBERS) {
+		rc = -ENOSPC;
+		goto unlock;
+	}
+	for (i = 0; i < v->nmem; i++) {
+		if (v->mem[i].id == a->m.id) {
+			rc = -EEXIST;
+			goto unlock;
+		}
+	}
+	if (a->pg >= v->pg_count) {
+		rc = -EINVAL;
+		goto unlock;
+	}
+	slot = &v->mem[v->nmem];
+	*slot = a->m;
+	if (slot->shard) {
+		slot->t.ctx = slot;
+		if (slot->pr_remote) {
+			slot->t.pr_acquire = l_pr_acquire;
+		}
+	}
+	rc = nvx_nexus_add_member(v->nexus, a->pg,
+				  &(struct nvx_nexus_member){ .id = slot->id,
+							      .local = slot->shard != NULL,
+							      .target = slot->t });
+	if (rc) {
+		if (slot->shard) {
+			slot->t.ctx = &a->m;
+			if (slot->pr_remote) {
+				slot->t.pr_acquire = NULL;
+			}
+		}
+		memset(slot, 0, sizeof(*slot));
+		goto unlock;
+	}
+	v->nmem++;
+	a->moved = true;
+unlock:
+	ABT_mutex_unlock(X.vlock);
+	r->rc = rc;
+}
+
+struct rpc_add_member {
+	char *name;
+	uint32_t pg;
+	struct rpc_member member;
+};
+
+static const struct spdk_json_object_decoder rpc_add_member_fields[] = {
+	{"name", offsetof(struct rpc_add_member, name), spdk_json_decode_string, false},
+	{"pg", offsetof(struct rpc_add_member, pg), spdk_json_decode_uint32, false},
+	{"member", offsetof(struct rpc_add_member, member), decode_member, false},
+};
+
+static void
+rpc_nvx_rvol_add_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_add_member p = {};
+	struct rv_vol *v;
+	struct rv_madd *a;
+	struct rv_req *r;
+	int rc;
+
+	if (spdk_json_decode_object(params, rpc_add_member_fields, SPDK_COUNTOF(rpc_add_member_fields), &p)) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		return;
+	}
+	v = rv_by_name(p.name);
+	free(p.name);
+	if (!v) {
+		free(p.member.shard);
+		free(p.member.trid);
+		free(p.member.pr_trid);
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	a = calloc(1, sizeof(*a));
+	r = calloc(1, sizeof(*r));
+	if (!a || !r) {
+		free(a);
+		free(r);
+		free(p.member.shard);
+		free(p.member.trid);
+		free(p.member.pr_trid);
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	rc = rv_member_claim(&a->m, &p.member);
+	free(p.member.shard);
+	free(p.member.trid);
+	free(p.member.pr_trid);
+	if (rc) {
+		free(a);
+		free(r);
+		spdk_jsonrpc_send_error_response(req, rc, spdk_strerror(-rc));
+		return;
+	}
+	a->req = req;
+	a->pg = p.pg;
+	rv_submit(r, rv_madd_run, rv_madd_done, v, a);
+}
+SPDK_RPC_REGISTER("nvx_rvol_add_member", rpc_nvx_rvol_add_member, SPDK_RPC_RUNTIME)
+
+struct rpc_member_op {
+	char *name;
+	uint32_t pg;
+	uint32_t id;
+};
+
+static const struct spdk_json_object_decoder rpc_member_op_dec[] = {
+	{"name", offsetof(struct rpc_member_op, name), spdk_json_decode_string, false},
+	{"pg", offsetof(struct rpc_member_op, pg), spdk_json_decode_uint32, false},
+	{"id", offsetof(struct rpc_member_op, id), spdk_json_decode_uint32, false},
+};
+
+struct rv_mop {
+	struct spdk_jsonrpc_request *req;
+	uint32_t pg;
+	uint32_t id;
+	bool eject;
+};
+
+static void
+rv_mop_done(struct rv_req *r)
+{
+	struct rv_mop *o = r->arg;
+
+	if (r->rc) {
+		spdk_jsonrpc_send_error_response(o->req, r->rc, spdk_strerror(-r->rc));
+	} else {
+		spdk_jsonrpc_send_bool_response(o->req, true);
+	}
+	free(o);
+	free(r);
+}
+
+static void
+rv_mop_run(struct rv_req *r)
+{
+	struct rv_mop *o = r->arg;
+	struct rv_vol *v = r->v;
+	int rc;
+
+	ABT_mutex_lock(X.vlock);
+	if (o->eject) {
+		rc = nvx_nexus_eject_member(v->nexus, o->pg, o->id);
+	} else {
+		/* If it is still a member of another PG it stays connected in v->mem. */
+		rc = nvx_nexus_remove_member(v->nexus, o->pg, o->id);
+	}
+	ABT_mutex_unlock(X.vlock);
+	r->rc = rc;
+}
+
+static void
+rpc_rvol_member_op(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params, bool eject)
+{
+	struct rpc_member_op p = {};
+	struct rv_vol *v;
+	struct rv_mop *o;
+	struct rv_req *r;
+
+	if (spdk_json_decode_object(params, rpc_member_op_dec, SPDK_COUNTOF(rpc_member_op_dec), &p)) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		return;
+	}
+	v = rv_by_name(p.name);
+	free(p.name);
+	if (!v) {
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	o = calloc(1, sizeof(*o));
+	r = calloc(1, sizeof(*r));
+	if (!o || !r) {
+		free(o);
+		free(r);
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	o->req = req;
+	o->pg = p.pg;
+	o->id = p.id;
+	o->eject = eject;
+	rv_submit(r, rv_mop_run, rv_mop_done, v, o);
+}
+
+static void
+rpc_nvx_rvol_remove_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	rpc_rvol_member_op(req, params, false);
+}
+SPDK_RPC_REGISTER("nvx_rvol_remove_member", rpc_nvx_rvol_remove_member, SPDK_RPC_RUNTIME)
+
+static void
+rpc_nvx_rvol_eject_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	rpc_rvol_member_op(req, params, true);
+}
+SPDK_RPC_REGISTER("nvx_rvol_eject_member", rpc_nvx_rvol_eject_member, SPDK_RPC_RUNTIME)
 
 /* ---------------------------------------------------------------- module */
 static int

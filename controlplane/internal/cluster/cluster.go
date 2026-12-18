@@ -52,7 +52,7 @@ func (c *Client) RegisterNode(ctx context.Context, n schema.Node) (schema.Node, 
 		if len(get.Kvs) == 1 {
 			var old schema.Node
 			if err := json.Unmarshal(get.Kvs[0].Value, &old); err == nil {
-				n.Admin, n.Registered = old.Admin, old.Registered
+				n.Admin, n.Registered, n.DownSince = old.Admin, old.Registered, old.DownSince
 			}
 			cmp = clientv3.Compare(clientv3.ModRevision(key), "=", get.Kvs[0].ModRevision)
 		}

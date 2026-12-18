@@ -102,7 +102,7 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 		clientv3.OpPut(schema.VolumeKey(v.UUID), mustJSON(v)),
 	}
 	for pg := uint32(0); pg < v.PGCount; pg++ {
-		ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg), mustJSON(schema.PG{InSync: ids})))
+		ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg), mustJSON(schema.PG{Members: slices.Clone(ids), InSync: slices.Clone(ids)})))
 	}
 	txn, err := c.etcd.Txn(ctx).If(
 		clientv3.Compare(clientv3.CreateRevision(schema.NameKey(v.Name)), "=", 0),
