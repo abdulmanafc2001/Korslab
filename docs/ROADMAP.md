@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-17 (Phase 1 complete; verified on dev-22, after Phase 2 M5).
+Last updated: 2026-12-21 (Phase 1 complete; Phase 2 M1-M7 done, verified on dev-22).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -84,7 +84,7 @@ storage work and verified on dev-22.
 | M4.5d | Dead disk: mark it failed, re-replicate its data; replace it with a new disk | ✅ |
 | M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `korsctl rvol move` (failover is started by hand until M6) | ✅ |
 | M6 | Node-failure rebuild: mark a node down, automatic Nexus failover, HRW replacement, copy and catch up, per-node rebuild limits and QoS cap | ✅ |
-| M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ⬜ |
+| M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ✅ |
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |
 | M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ⬜ |
 | M10 | Encryption at rest: AES-256-XTS in the Nexus | ⬜ |

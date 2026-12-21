@@ -105,6 +105,7 @@ make e2e                 # one node: volumes, snapshots, clones, grow, recovery 
 make e2e-repl            # three data planes: a 3-copy volume under kill -9, freezes, restarts
 make e2e-cluster         # etcd + three nodes: placement, ejection, fencing, failover
 make e2e-disks           # disk discovery, hot add, drain and remove (image files only)
+make e2e-jepsen          # etcd + three nodes: concurrent workload under kills, freezes and failover
 make bench               # benchmark profiles, results in build/bench/*.json
 ```
 

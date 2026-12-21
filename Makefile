@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -81,6 +81,11 @@ e2e-cluster: dataplane controlplane spdk
 
 e2e-disks: dataplane controlplane spdk
 	scripts/test-disks.sh
+
+# Jepsen-style: three complete nodes, concurrent history-checked workload under
+# data-plane kills/freezes, etcd and agent stops, Nexus restart and failover.
+e2e-jepsen: dataplane controlplane spdk
+	scripts/test-jepsen.sh
 
 bench: spdk
 	scripts/bench.sh
