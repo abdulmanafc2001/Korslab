@@ -43,6 +43,8 @@ commands:
   node remove <id>             delete a stopped node's record
   placement show --size SIZE   show how a volume would be spread (dry run)
            [--replicas N] [--volume UUID]
+  rebuild list                 every PG rebuild in the cluster: target node, progress, rate and
+                               time left, then the total rate and the rebuilds per target node
 
   rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE] [--pg-count N]
               [--encrypted] [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
@@ -180,6 +182,8 @@ func main() {
 		}
 	case "placement show":
 		err = placementShow(ctx, c, args[2:])
+	case "rebuild list":
+		err = rebuildList(ctx, c, *jsonOut)
 	case "rvol create":
 		err = rvolCreate(ctx, c, *jsonOut, args[2:])
 	case "rvol list":

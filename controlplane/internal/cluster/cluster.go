@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -18,6 +19,9 @@ import (
 type Client struct {
 	etcd *clientv3.Client
 	keys keys.Provider
+
+	rbMu    sync.Mutex // guards rbLease: the lease of this client's rebuild records
+	rbLease clientv3.LeaseID
 }
 
 // SetKeyProvider installs the KEK provider used to create and rotate key records.

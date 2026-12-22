@@ -60,12 +60,19 @@ type Agent struct {
 	DownOutInterval time.Duration // M6 grace before replacing a DOWN node (default 10 min)
 	RebuildInbound  int           // per-node inbound PG rebuild limit (default 4)
 	RebuildOutbound int           // per-node outbound PG rebuild limit (default 4)
-	RebuildQoSMbps  uint32        // node rebuild bandwidth cap in MB/s (0 = unlimited)
+	RebuildQoSMbps  uint32        // rebuild bandwidth cap per target node in MB/s (0 = unlimited)
+	RebuildParallel uint32        // PG rebuilds a Nexus copies at once (0 = data plane default, 8)
 	NoAutoFailover  bool          // tests/manual failover: do not move a downed Nexus automatically
 
 	QoSLeaseTTL   time.Duration         // rate-lease TTL (default 5 min)
 	QoSLeaseRenew time.Duration         // rate-lease renewal interval (default 30 s)
 	qosApplied    map[string]schema.QoS // limits last sent to the data plane, by volume UUID
+	rbPublished   map[string]rbPublish  // rebuild progress last sent to etcd, by volume UUID
+}
+
+type rbPublish struct {
+	at    time.Time
+	count int
 }
 
 // HostID is the node's NVMe host identifier: reservations (spec 10.1) belong to it, so it
@@ -848,8 +855,19 @@ func (a *Agent) reconcileSnapshotDelete(ctx context.Context, l *local, st schema
 
 // rvolInfo is the part of nvx_rvol_info the agent uses.
 type rvolMemberInfo struct {
-	ID    uint32 `json:"id"`
-	State string `json:"state"`
+	ID      uint32       `json:"id"`
+	State   string       `json:"state"`
+	Rebuild *rvolRebuild `json:"rebuild,omitempty"`
+}
+
+// rvolRebuild is a rebuilding member's progress (Phase 3.2).
+type rvolRebuild struct {
+	Running      bool   `json:"running"`
+	TotalGrains  uint64 `json:"total_grains"`
+	LeftGrains   uint64 `json:"left_grains"`
+	WrittenBytes uint64 `json:"written_bytes"`
+	BytesPerSec  uint64 `json:"bytes_per_sec"`
+	ElapsedMS    uint64 `json:"elapsed_ms"`
 }
 
 type rvolInfo struct {
@@ -920,6 +938,9 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			}
 			if err := a.syncNexus(ctx, l, v, &s, nodes, ri); err != nil {
 				return err
+			}
+			if err := a.publishRebuilds(ctx, v, &s, ri); err != nil {
+				a.Log.Warn("publish rebuild progress", "volume", v.Name, "err", err)
 			}
 			if err := a.exportVolume(l, v); err != nil {
 				return err
@@ -1018,8 +1039,8 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	}
 	params := map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20, "uuid": v.UUID, "members": members,
 		"commit_socket": a.CommitSock, "generation": cv.Generation,
-		"rebuild_qos_mbps": a.RebuildQoSMbps,
-		"max_iops":         qos.MaxIOPS, "max_bytes_per_sec": qos.MaxBytesPerSec, "burst_iops": qos.BurstIOPS}
+		"rebuild_qos_mbps": a.RebuildQoSMbps, "rebuild_parallel": a.RebuildParallel,
+		"max_iops": qos.MaxIOPS, "max_bytes_per_sec": qos.MaxBytesPerSec, "burst_iops": qos.BurstIOPS}
 	if cv.Encrypted {
 		params["encrypted"] = true
 		params["dek"] = hex.EncodeToString(nexusDEK)
@@ -1202,4 +1223,47 @@ func (a *Agent) addMemberParams(l *local, v schema.Volume, s *cluster.VolumeStat
 	}
 	return map[string]any{"name": v.Name,
 		"member": map[string]any{"id": id, "trid": trid}}, false, nil
+}
+
+// grainBytes is the Nexus rebuild unit (NVX_NEXUS_GRAIN_BLOCKS x 4 KiB).
+const grainBytes = 64 << 10
+
+// rebuildPublishEvery throttles rebuild progress writes per volume.
+const rebuildPublishEvery = 2 * time.Second
+
+// publishRebuilds writes the Nexus's rebuild progress to etcd (Phase 3.2): one record per
+// rebuilding PG member, at most every rebuildPublishEvery, and at once when the last
+// rebuild of the volume finished, so its records go away.
+func (a *Agent) publishRebuilds(ctx context.Context, v schema.Volume, s *cluster.VolumeState, ri *rvolInfo) error {
+	var recs []schema.Rebuild
+	now := time.Now().UTC()
+	for pg, ms := range ri.PGs {
+		for _, m := range ms {
+			if m.State != "rebuilding" || m.Rebuild == nil {
+				continue
+			}
+			r := m.Rebuild
+			recs = append(recs, schema.Rebuild{
+				Volume: v.Name, UUID: v.UUID, PG: uint32(pg), Member: m.ID, Node: s.MemberNode(m.ID),
+				NexusNode: a.Node.ID, Running: r.Running, TotalBytes: r.TotalGrains * grainBytes,
+				LeftBytes: r.LeftGrains * grainBytes, WrittenBytes: r.WrittenBytes, BytesPerSec: r.BytesPerSec,
+				ElapsedMS: r.ElapsedMS, Updated: now.Truncate(time.Second),
+			})
+		}
+	}
+	last, seen := a.rbPublished[v.UUID]
+	if len(recs) == 0 && (!seen || last.count == 0) {
+		return nil
+	}
+	if len(recs) > 0 && seen && now.Sub(last.at) < rebuildPublishEvery {
+		return nil
+	}
+	if err := a.C.SyncRebuilds(ctx, v.UUID, recs); err != nil {
+		return err
+	}
+	if a.rbPublished == nil {
+		a.rbPublished = map[string]rbPublish{}
+	}
+	a.rbPublished[v.UUID] = rbPublish{at: now, count: len(recs)}
+	return nil
 }

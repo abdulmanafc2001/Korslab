@@ -805,6 +805,7 @@ func (c *Client) finishDelete(ctx context.Context, uuid string) error {
 		clientv3.OpDelete(schema.NameKey(v.Name)),
 		clientv3.OpDelete(schema.PGsPrefix(uuid), clientv3.WithPrefix()),
 		clientv3.OpDelete(schema.QoSLeaseKey(uuid)),
+		clientv3.OpDelete(schema.VolumeRebuildsPrefix(uuid), clientv3.WithPrefix()),
 	).Commit()
 	if err != nil || !txn.Succeeded {
 		return err

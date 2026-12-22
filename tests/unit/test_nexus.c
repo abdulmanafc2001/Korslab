@@ -589,7 +589,30 @@ static struct {
 	int start_fails;
 	bool conc;            /* callers are ULTs: a wait first lets others run (random order) */
 	struct nvx_rng yr;
+	/* Parallel rebuild tests (Phase 3.2): synchronous member I/O also lets others run,
+	 * like a remote command does; a write of hold_rep at block hold_lba waits while hold. */
+	bool sync_yield;
+	bool hold, held;
+	const struct rep *hold_rep;
+	uint64_t hold_lba;
 } R;
+
+static void
+sync_io_yield(const struct rep *r, uint64_t lba, bool write)
+{
+	if (!R.conc || R.in_wait) {
+		return;
+	}
+	while (write && R.hold && r == R.hold_rep && lba == R.hold_lba) {
+		R.held = true;
+		ABT_thread_yield();
+	}
+	if (R.sync_yield) {
+		for (uint64_t k = nvx_rng_below(&R.yr, 3); k > 0; k--) {
+			ABT_thread_yield();
+		}
+	}
+}
 
 /* Concurrency hooks for the Nexus (opts.yield/self) when R.conc. */
 static void
@@ -790,6 +813,7 @@ rep_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 {
 	struct rep *r = ctx;
 
+	sync_io_yield(r, lba, false);
 	r->reads++;
 	if (R.frozen) {
 		memset(buf, 0, (size_t)n * BS);
@@ -832,6 +856,7 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 {
 	struct rep *r = ctx;
 
+	sync_io_yield(r, lba, true);
 	r->writes++;
 	if (!R.in_wait && R.outstanding > R.out_at_sync) {
 		R.out_at_sync = R.outstanding;
@@ -3653,6 +3678,306 @@ test_persist_conc(void)
 	CU_ASSERT_EQUAL(bad, 0);
 }
 
+/* ================================================================ parallel rebuild (Phase 3.2) */
+#define PR_GRAINS 24u   /* grains with data at the start of each segment */
+
+struct prb {
+	struct nvx_nexus *n;
+	uint32_t pg, id;
+	int rc;
+	uint64_t steps;
+	bool done;
+	uint64_t other_steps_at_done; /* steps the other rebuild had made when this one finished */
+	struct prb *other;
+};
+
+static void
+prb_run(void *arg)
+{
+	struct prb *b = arg;
+	uint64_t left = 1;
+
+	while (left && !b->rc) {
+		b->rc = nvx_nexus_rebuild(b->n, b->pg, b->id, 2, &left);
+		b->steps++;
+	}
+	b->other_steps_at_done = b->other->done ? UINT64_MAX : b->other->steps;
+	b->done = true;
+}
+
+struct pwr {
+	struct nvx_nexus *n;
+	uint64_t seg[2];
+	uint32_t *ver;          /* per data block (seg index * PR_GRAINS * GB + offset) */
+	int writes, rc;
+	bool done;
+	uint64_t lba;           /* single-write mode: this block, version 900 */
+	bool single;
+};
+
+static uint64_t
+pwr_lba(const struct pwr *w, uint64_t i)
+{
+	return w->seg[i / ((uint64_t)PR_GRAINS * GB)] * SEG_BLOCKS + i % ((uint64_t)PR_GRAINS * GB);
+}
+
+static void
+pwr_run(void *arg)
+{
+	struct pwr *w = arg;
+	uint8_t buf[BS];
+
+	if (w->single) {
+		fill_block(buf, w->lba, 900);
+		w->rc = nvx_nexus_write(w->n, w->lba, 1, buf, 0);
+		w->done = true;
+		return;
+	}
+	for (int k = 0; k < w->writes && !w->rc; k++) {
+		uint64_t i = nvx_rng_below(&R.yr, 2ull * PR_GRAINS * GB);
+		uint64_t lba = pwr_lba(w, i);
+
+		fill_block(buf, lba, w->ver[i] + 1);
+		w->rc = nvx_nexus_write(w->n, lba, 1, buf, 0);
+		if (!w->rc) {
+			w->ver[i]++;
+		}
+		ABT_thread_yield();
+	}
+	w->done = true;
+}
+
+/* Argobots for one test (the concurrent crash model finalizes it when done). */
+static void
+prb_abt_begin(ABT_pool *pool)
+{
+	ABT_xstream xs;
+
+	CU_ASSERT_EQUAL_FATAL(ABT_init(0, NULL), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_attr_create(&g_pc_attr), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_attr_set_stacksize(g_pc_attr, 256u << 10), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_xstream_self(&xs), ABT_SUCCESS);
+	CU_ASSERT_EQUAL_FATAL(ABT_xstream_get_main_pools(xs, 1, pool), ABT_SUCCESS);
+}
+
+static void
+prb_abt_end(void)
+{
+	ABT_thread_attr_free(&g_pc_attr);
+	ABT_finalize();
+}
+
+/* Two PGs with one segment each in the first eight segments, or -1. */
+static int
+two_pg_segments(uint64_t seg[2])
+{
+	seg[0] = seg[1] = UINT64_MAX;
+	for (uint64_t s = 0; s < 8; s++) {
+		uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, 2);
+
+		if (seg[pg] == UINT64_MAX) {
+			seg[pg] = s;
+		}
+	}
+	return seg[0] == UINT64_MAX || seg[1] == UINT64_MAX ? -1 : 0;
+}
+
+/* Persist-mode Nexus with two PGs, members reps[0..1] in sync with data, reps[2] added to
+ * the given PGs (REBUILDING). The caller runs the rebuilds. */
+static struct nvx_nexus *
+prb_setup(struct rep *reps, uint64_t seg[2], uint32_t *ver, uint64_t blocks, bool add_pg[2])
+{
+	struct nvx_nexus_recovery rec;
+	struct nvx_nexus *n;
+	struct nvx_nexus_member m;
+	uint8_t buf[BS];
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&reps[i], 200 + i, META + blocks);
+	}
+	reps[1].async = true;
+	n = pnexus(blocks, 2, reps, 2, NULL, &rec, NULL);
+	for (uint64_t i = 0; i < 2ull * PR_GRAINS * GB; i += 7) {
+		struct pwr w = { .seg = { seg[0], seg[1] } };
+		uint64_t lba = pwr_lba(&w, i);
+
+		ver[i] = 1;
+		fill_block(buf, lba, 1);
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+	}
+	m = rep_member(&reps[2], false);
+	for (uint32_t pg = 0; pg < 2; pg++) {
+		if (add_pg[pg]) {
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_add_member(n, pg, &m), 0);
+			CU_ASSERT_EQUAL(state_of(n, pg, reps[2].id), NVX_NEXUS_REBUILDING);
+		}
+	}
+	R.sync_yield = true;
+	return n;
+}
+
+/* The rebuilt member holds the newest version of every data block. */
+static void
+prb_check(struct rep *reps, const uint64_t seg[2], const uint32_t *ver)
+{
+	struct pwr w = { .seg = { seg[0], seg[1] } };
+	uint8_t out[BS], want[BS];
+	struct nvx_nexus *saved = R.n;
+	int bad = 0;
+
+	R.n = NULL;     /* direct reads of the member: no state invariant */
+	R.sync_yield = false;
+	for (uint64_t i = 0; i < 2ull * PR_GRAINS * GB; i++) {
+		uint64_t lba = pwr_lba(&w, i);
+
+		CU_ASSERT_EQUAL_FATAL(rep_read(&reps[2], META + lba, 1, out), 0);
+		if (ver[i]) {
+			fill_block(want, lba, ver[i]);
+		} else {
+			memset(want, 0, BS);
+		}
+		bad += memcmp(out, want, BS) != 0;
+	}
+	CU_ASSERT_EQUAL(bad, 0);
+	R.n = saved;
+}
+
+/*
+ * Two PGs rebuild onto the same new member at once, each in its own ULT, while a third ULT
+ * keeps writing to both: the rebuilds interleave (one has made steps when the other
+ * finishes), every write completes, and the rebuilt copy holds the newest data of every
+ * block (a copy never overwrote a newer client write).
+ */
+static void
+test_parallel_rebuild(void)
+{
+	const uint64_t blocks = 8 * SEG_BLOCKS;
+	struct rep reps[3];
+	uint64_t seg[2];
+	uint32_t *ver = calloc(2ull * PR_GRAINS * GB, sizeof(*ver));
+	bool add[2] = { true, true };
+	ABT_pool pool;
+	struct nvx_nexus *n;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(ver);
+	CU_ASSERT_EQUAL_FATAL(two_pg_segments(seg), 0);
+	prb_abt_begin(&pool);
+	for (uint64_t seed = 1; seed <= 6; seed++) {
+		struct prb b[2];
+		struct pwr w;
+
+		memset(&R, 0, sizeof(R));
+		R.conc = true;
+		nvx_rng_seed(&R.yr, seed);
+		memset(ver, 0, 2ull * PR_GRAINS * GB * sizeof(*ver));
+		n = prb_setup(reps, seg, ver, blocks, add);
+		for (uint32_t pg = 0; pg < 2; pg++) {
+			b[pg] = (struct prb){ .n = n, .pg = pg, .id = reps[2].id, .other = &b[1 - pg] };
+		}
+		w = (struct pwr){ .n = n, .seg = { seg[0], seg[1] }, .ver = ver, .writes = 400 };
+		CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, prb_run, &b[0], g_pc_attr, NULL), ABT_SUCCESS);
+		CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, prb_run, &b[1], g_pc_attr, NULL), ABT_SUCCESS);
+		CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, pwr_run, &w, g_pc_attr, NULL), ABT_SUCCESS);
+		while (!b[0].done || !b[1].done || !w.done) {
+			ABT_thread_yield();
+		}
+		CU_ASSERT_EQUAL(b[0].rc, 0);
+		CU_ASSERT_EQUAL(b[1].rc, 0);
+		CU_ASSERT_EQUAL(w.rc, 0);
+		CU_ASSERT_EQUAL(state_of(n, 0, reps[2].id), NVX_NEXUS_IN_SYNC);
+		CU_ASSERT_EQUAL(state_of(n, 1, reps[2].id), NVX_NEXUS_IN_SYNC);
+		/* Whichever finished first, the other had already made progress. */
+		CU_ASSERT(b[0].other_steps_at_done > 0 && b[1].other_steps_at_done > 0);
+		prb_check(reps, seg, ver);
+		CU_ASSERT_EQUAL(R.bad_reads, 0);
+		nvx_nexus_destroy(n);
+		for (uint32_t i = 0; i < 3; i++) {
+			rep_fini(&reps[i]);
+		}
+	}
+	prb_abt_end();
+	free(ver);
+}
+
+/*
+ * A rebuild copy holds only its grain's range: while the copy of grain G waits on the new
+ * member, a client write elsewhere completes (the old exclusive step blocked every write),
+ * a client write to G waits for the copy, and afterwards the member has the newer data.
+ */
+static void
+test_rebuild_range_lock(void)
+{
+	const uint64_t blocks = 8 * SEG_BLOCKS;
+	struct rep reps[3];
+	uint64_t seg[2];
+	uint32_t *ver = calloc(2ull * PR_GRAINS * GB, sizeof(*ver));
+	bool add[2] = { true, false };
+	ABT_pool pool;
+	struct nvx_nexus *n;
+	struct prb b, none = { .done = true };
+	struct pwr other, same;
+	uint8_t out[BS], want[BS];
+	int k;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(ver);
+	CU_ASSERT_EQUAL_FATAL(two_pg_segments(seg), 0);
+	prb_abt_begin(&pool);
+	memset(&R, 0, sizeof(R));
+	R.conc = true;
+	nvx_rng_seed(&R.yr, 77);
+	n = prb_setup(reps, seg, ver, blocks, add);
+	R.sync_yield = false;
+	/* Hold the copy of PG 0's first data grain on the new member. */
+	R.hold_rep = &reps[2];
+	R.hold_lba = META + seg[0] * SEG_BLOCKS;
+	R.hold = true;
+	b = (struct prb){ .n = n, .pg = 0, .id = reps[2].id, .other = &none };
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, prb_run, &b, g_pc_attr, NULL), ABT_SUCCESS);
+	for (k = 0; k < 100000 && !R.held; k++) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT_FATAL(R.held);
+	/* A write to PG 1 and one to another grain of PG 0 (it reaches the new member too). */
+	other = (struct pwr){ .n = n, .single = true, .lba = seg[1] * SEG_BLOCKS + 3 };
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, pwr_run, &other, g_pc_attr, NULL), ABT_SUCCESS);
+	for (k = 0; k < 100000 && !other.done; k++) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT(other.done && other.rc == 0);
+	other = (struct pwr){ .n = n, .single = true, .lba = seg[0] * SEG_BLOCKS + 5 * GB + 1 };
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, pwr_run, &other, g_pc_attr, NULL), ABT_SUCCESS);
+	for (k = 0; k < 100000 && !other.done; k++) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT(other.done && other.rc == 0);
+	CU_ASSERT(!b.done);
+	/* A write to the held grain waits for the copy. */
+	same = (struct pwr){ .n = n, .single = true, .lba = seg[0] * SEG_BLOCKS + 2 };
+	CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, pwr_run, &same, g_pc_attr, NULL), ABT_SUCCESS);
+	for (k = 0; k < 2000; k++) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT(!same.done);
+	R.hold = false;
+	while (!b.done || !same.done) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT_EQUAL(b.rc, 0);
+	CU_ASSERT_EQUAL(same.rc, 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, reps[2].id), NVX_NEXUS_IN_SYNC);
+	R.n = NULL;
+	CU_ASSERT_EQUAL(rep_read(&reps[2], META + seg[0] * SEG_BLOCKS + 2, 1, out), 0);
+	fill_block(want, seg[0] * SEG_BLOCKS + 2, 900);
+	CU_ASSERT_EQUAL(memcmp(out, want, BS), 0);
+	CU_ASSERT_EQUAL(R.bad_reads, 0);
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&reps[i]);
+	}
+	prb_abt_end();
+	free(ver);
+}
+
 int
 main(void)
 {
@@ -3698,6 +4023,8 @@ main(void)
 	CU_add_test(s, "fencing: failover by reservation, stale Nexus refused", test_pr_failover);
 	CU_add_test(s, "fencing: no key, no reservations", test_pr_off);
 	CU_add_test(s, "persist: concurrent crash model (Argobots ULTs)", test_persist_conc);
+	CU_add_test(s, "parallel rebuild: two PGs at once beside client writes", test_parallel_rebuild);
+	CU_add_test(s, "parallel rebuild: a copy locks only its grain's range", test_rebuild_range_lock);
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
 	int failed = CU_get_number_of_failures();

@@ -56,7 +56,8 @@ func main() {
 		downOut    = flag.Duration("down-out-interval", cluster.DefaultDownOutInterval, "grace period after a node is marked DOWN before replacing its members")
 		rebuildIn  = flag.Int("rebuild-inbound", cluster.DefaultMaxRebuildIn, "maximum PG rebuilds into this node at once")
 		rebuildOut = flag.Int("rebuild-outbound", cluster.DefaultMaxRebuildOut, "maximum PG rebuilds out of this node at once")
-		rebuildQoS = flag.Uint("rebuild-qos-mbps", 500, "rebuild bandwidth cap in MB/s (0 = unlimited)")
+		rebuildQoS = flag.Uint("rebuild-qos-mbps", 500, "rebuild bandwidth cap per target node in MB/s (0 = unlimited)")
+		rebuildPar = flag.Uint("rebuild-parallel", 8, "PG rebuilds this node's Nexus volumes copy at once")
 		noAutoMove = flag.Bool("no-auto-failover", false, "do not move a downed Nexus automatically (manual failover only)")
 	)
 	flag.Parse()
@@ -104,7 +105,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), *noAutoMove)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove)
 		if ctx.Err() != nil {
 			break
 		}
@@ -120,7 +121,7 @@ func main() {
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
 	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
-	rebuildQoS uint32, noAutoMove bool) error {
+	rebuildQoS, rebuildPar uint32, noAutoMove bool) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -162,7 +163,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		}
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
 			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
-			RebuildQoSMbps: rebuildQoS, NoAutoFailover: noAutoMove}
+			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)

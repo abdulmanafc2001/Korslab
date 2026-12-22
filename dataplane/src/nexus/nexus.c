@@ -2910,130 +2910,307 @@ meta_copy_to(struct nvx_nexus *n, const struct nx_member *mem)
 	return 0;
 }
 
-static int
-nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
-{
-	uint32_t k;
-	struct nx_member *mem = find_member(n, pg, id, &k);
-	struct nx_track *t;
-	uint8_t *buf = NULL, *cur = NULL;
-	uint64_t *done = NULL;
-	uint32_t budget = max_grains, ndone = 0;
-	uint64_t tg;
-	int rc = 0;
+/*
+ * Rebuild runs beside client I/O and beside other rebuilds (Phase 3.2). The step counts as
+ * a write in flight for its whole copy phase, so a membership change (add, remove, grow:
+ * exclusive operations) waits for it and the member arrays stay put; each grain is copied
+ * under a write lock on its own range, so a client write to it runs wholly before or after
+ * the copy and is never overwritten by older data. Only the rare parts take the volume's
+ * exclusive lock: expanding a whole-member rebuild's bitmap, and the completion.
+ */
 
-	if (left) {
-		*left = 0;
-	}
-	if (!mem) {
-		return -ENOENT;
-	}
-	if ((rc = io_check(n))) {
-		return rc;
-	}
-	if (mem->state != NVX_NEXUS_REBUILDING) {
-		return -EINVAL;
-	}
-	t = track_find(n, id);
-	if (!t) {
-		return -ENOENT;
-	}
-	tg = total_grains(n);
-	if (mem->all_degraded && (rc = expand_all(n, pg, mem))) {
-		goto out;
-	}
-	if (mem->degraded && (!(buf = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE)) ||
-			      !(done = malloc((size_t)(budget < mem->degraded ? budget : mem->degraded) *
-					      sizeof(*done))) ||
-			      (mem->fresh && mem->check_zero &&
-			       !(cur = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE))))) {
-		rc = -ENOMEM;
-		goto out;
-	}
-	/* Copy up to `budget` grains; their bits stay set until the member flushed them. */
-	for (uint64_t s = 0; s < n->nseg && ndone < budget && mem->degraded; s++) {
+/* Collect up to `budget` degraded grains of the member in `pg` (no I/O, no yield). */
+static uint32_t
+rebuild_pick(struct nvx_nexus *n, uint32_t pg, const struct nx_track *t, uint64_t *g_out, uint32_t budget)
+{
+	uint32_t c = 0;
+
+	for (uint64_t s = 0; s < n->nseg && c < budget; s++) {
 		if (!t->seg[s] || seg_pg(n, s) != pg) {
 			continue;
 		}
-		for (uint32_t b = 0; b < SEG_GRAINS && ndone < budget; b++) {
-			uint64_t g = (uint64_t)s * SEG_GRAINS + b;
-			uint64_t lba = g * NVX_NEXUS_GRAIN_BLOCKS;
-			uint32_t cnt = NVX_NEXUS_GRAIN_BLOCKS;
-
-			if (!(t->seg[s][b >> 3] & (1u << (b & 7)))) {
-				continue;
+		for (uint32_t b = 0; b < SEG_GRAINS && c < budget; b++) {
+			if (t->seg[s][b >> 3] & (1u << (b & 7))) {
+				g_out[c++] = (uint64_t)s * SEG_GRAINS + b;
 			}
-			if (g < tg) {
-				if (n->size_blocks - lba < cnt) {
-					cnt = (uint32_t)(n->size_blocks - lba);
-				}
-				if ((rc = read_chunk(n, pg, lba, cnt, buf, false))) {
-					goto out;
-				}
-				bool skip = mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE);
+		}
+	}
+	return c;
+}
 
-				if (skip && mem->check_zero) {
-					/* Counted first: tests match every read of a rebuilding member. */
-					n->st.rebuild_zero_checks++;
-					if ((rc = m_read(n, mem, lba, cnt, cur))) {
-						rebuild_failed(n, pg, mem);
-						goto out;
-					}
-					skip = all_zero(cur, (size_t)cnt * NVX_BLOCK_SIZE);
-				}
-				if (skip) {
-					n->st.rebuild_zero_skips++;
-				} else if ((rc = m_write(n, mem, lba, cnt, buf, 0))) {
-					rebuild_failed(n, pg, mem);
-					goto out;
-				}
+static bool
+grain_degraded(const struct nx_track *t, uint64_t g)
+{
+	uint64_t s = g / SEG_GRAINS;
+	uint32_t b = (uint32_t)(g % SEG_GRAINS);
+
+	return t->seg[s] && (t->seg[s][b >> 3] & (1u << (b & 7)));
+}
+
+/* Copy one grain to the rebuilding member under its range lock. 1: copied, 0: skipped
+ * (no longer degraded, or the member stopped rebuilding), < 0: error. */
+static int
+rebuild_grain(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint64_t g, uint64_t tg, uint8_t *buf, uint8_t *cur,
+	      uint64_t *written)
+{
+	uint64_t lba = g * NVX_NEXUS_GRAIN_BLOCKS;
+	uint32_t cnt = NVX_NEXUS_GRAIN_BLOCKS;
+	struct nx_range r = { .lba = lba, .end = lba + cnt };
+	struct nx_member *mem;
+	struct nx_track *t;
+	int rc = 1;
+
+	if (g >= tg) {
+		return 1;       /* past the end (the volume shrank its tail grain): just clear */
+	}
+	if (n->size_blocks - lba < cnt) {
+		cnt = (uint32_t)(n->size_blocks - lba);
+		r.end = lba + cnt;
+	}
+	if ((rc = rng_take(n, &r, 1))) {
+		return rc;
+	}
+	mem = find_member(n, pg, id, NULL);
+	t = track_find(n, id);
+	if (!mem || !t || mem->state != NVX_NEXUS_REBUILDING || !grain_degraded(t, g)) {
+		rng_drop(n, &r, 1);
+		return 0;
+	}
+	rc = read_chunk(n, pg, lba, cnt, buf, false);
+	if (!rc) {
+		bool skip = mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE);
+
+		if (skip && mem->check_zero) {
+			/* Counted first: tests match every read of a rebuilding member. */
+			n->st.rebuild_zero_checks++;
+			if ((rc = m_read(n, mem, lba, cnt, cur))) {
+				rebuild_failed(n, pg, mem);
 			}
-			done[ndone++] = g;
+			skip = all_zero(cur, (size_t)cnt * NVX_BLOCK_SIZE);
+		}
+		if (rc) {
+			/* member failed */
+		} else if (skip) {
+			n->st.rebuild_zero_skips++;
+		} else if ((rc = m_write(n, mem, lba, cnt, buf, 0))) {
+			rebuild_failed(n, pg, mem);
+		} else {
+			*written += (uint64_t)cnt * NVX_BLOCK_SIZE;
 		}
 	}
-	/* A crash of the member before this flush loses the copies: only now do they count. */
-	if (ndone && mem->m.target.flush && (rc = tgt_rc(n, &mem->m.target, mem->m.target.flush(mem->m.target.ctx)))) {
-		rebuild_failed(n, pg, mem);
-		goto out;
-	}
-	for (uint32_t i = 0; i < ndone; i++) {
-		uint64_t s = done[i] / SEG_GRAINS;
-		uint32_t b = (uint32_t)(done[i] % SEG_GRAINS);
+	rng_drop(n, &r, 1);
+	return rc ? rc : 1;
+}
 
-		if (!t->seg[s] || !(t->seg[s][b >> 3] & (1u << (b & 7)))) {
-			continue;
-		}
-		t->seg[s][b >> 3] &= (uint8_t)~(1u << (b & 7));
-		seg_dirty(n, track_slot(n, t), s);
-		mem->degraded--;
-		n->st.rebuild_grains++;
-		if (seg_empty(t->seg[s])) {
-			track_free_seg(n, t, s);
-		}
-	}
-	if (mem->degraded == 0) {
+/* The member holds every grain: make it durable and commit it into the in-sync set. */
+static int
+rebuild_finish(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	uint32_t k;
+	struct nx_member *mem;
+	int rc = 0;
+
+	excl_begin(n);
+	mem = find_member(n, pg, id, &k);
+	if (mem && mem->state == NVX_NEXUS_REBUILDING && !mem->degraded && !mem->all_degraded) {
 		/* Copied data (and the bitmaps) must be durable on the member before it serves reads. */
 		if ((rc = meta_copy_to(n, mem)) ||
 		    (mem->m.target.flush && (rc = tgt_rc(n, &mem->m.target, mem->m.target.flush(mem->m.target.ctx))))) {
 			rebuild_failed(n, pg, mem);
 			mem->all_degraded = true;
-			goto out;
-		}
-		rc = commit_pg(n, pg, 0, 1u << k);
-		if (!rc && n->persist) {
-			n->bad |= hdr_put(n, 0);
+		} else {
+			rc = commit_pg(n, pg, 0, 1u << k);
+			if (!rc && n->persist) {
+				n->bad |= hdr_put(n, 0);
+			}
 		}
 	}
 	if (!rc) {
 		rc = settle(n);
 	}
+	excl_end(n);
+	return rc;
+}
+
+static uint64_t
+rebuild_left(struct nvx_nexus *n, uint32_t pg, uint32_t id)
+{
+	struct nx_member *mem = find_member(n, pg, id, NULL);
+
+	if (!mem || mem->state == NVX_NEXUS_IN_SYNC) {
+		return 0;
+	}
+	return mem->degraded + (mem->all_degraded ? 1 : 0);
+}
+
+/* At most RB_BATCH grains per pass: max_grains may mean "all" (UINT32_MAX). */
+#define RB_BATCH 1024u
+
+/* One pass: pick up to `want` degraded grains of the member, copy each under its range
+ * lock, flush the member, then clear the copied bits. *picked: grains picked. */
+static int
+rebuild_batch(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint64_t *g, uint32_t want, uint8_t *buf,
+	      uint8_t *cur, uint64_t *written, uint32_t *picked)
+{
+	struct nx_member *mem;
+	struct nx_track *t;
+	uint64_t tg;
+	uint32_t ng = 0, ndone = 0;
+	bool fresh_check;
+	int rc = 0;
+
+	/* 2. Copy: a write in flight, so the member arrays and bitmaps stay where they are. */
+	wr_enter(n);
+	ctl_lock(n);
+	mem = find_member(n, pg, id, NULL);
+	t = track_find(n, id);
+	if (mem && t && mem->state == NVX_NEXUS_REBUILDING && mem->degraded) {
+		ng = rebuild_pick(n, pg, t, g, want);
+	}
+	tg = total_grains(n);
+	ctl_unlock(n);
+	for (uint32_t i = 0; i < ng; i++) {
+		int c = rebuild_grain(n, pg, id, g[i], tg, buf, cur, written);
+
+		if (c < 0) {
+			rc = c;
+			break;
+		}
+		if (c > 0) {
+			g[ndone++] = g[i];
+		}
+	}
+	/* 3. A crash of the member before this flush loses the copies: only now do they count. */
+	mem = find_member(n, pg, id, NULL);
+	fresh_check = !rc && ndone && mem && mem->state == NVX_NEXUS_REBUILDING;
+	if (fresh_check && mem->m.target.flush &&
+	    (rc = tgt_rc(n, &mem->m.target, mem->m.target.flush(mem->m.target.ctx)))) {
+		mem = find_member(n, pg, id, NULL);
+		if (mem && mem->state == NVX_NEXUS_REBUILDING) {
+			rebuild_failed(n, pg, mem);
+		}
+		fresh_check = false;
+	}
+	ctl_lock(n);
+	mem = find_member(n, pg, id, NULL);
+	t = track_find(n, id);
+	/* A member that failed meanwhile keeps every bit: nothing it holds is trusted. */
+	if (fresh_check && mem && t && mem->state == NVX_NEXUS_REBUILDING) {
+		for (uint32_t i = 0; i < ndone; i++) {
+			uint64_t s = g[i] / SEG_GRAINS;
+			uint32_t b = (uint32_t)(g[i] % SEG_GRAINS);
+
+			if (!grain_degraded(t, g[i])) {
+				continue;
+			}
+			t->seg[s][b >> 3] &= (uint8_t)~(1u << (b & 7));
+			seg_dirty(n, track_slot(n, t), s);
+			mem->degraded--;
+			n->st.rebuild_grains++;
+			if (seg_empty(t->seg[s])) {
+				track_free_seg(n, t, s);
+			}
+		}
+	}
+	ctl_unlock(n);
+	wr_exit(n);
+	*picked = ng;
+	return rc;
+}
+
+int
+nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
+{
+	return nvx_nexus_rebuild_ex(n, pg, id, max_grains, left, NULL);
+}
+
+int
+nvx_nexus_rebuild_ex(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left,
+		     uint64_t *written_bytes)
+{
+	uint64_t written = 0;
+	struct nx_member *mem;
+	uint8_t *buf = NULL, *cur = NULL;
+	uint64_t *g = NULL;
+	uint32_t batch, ng;
+	int rc = 0;
+
+	if (left) {
+		*left = 0;
+	}
+	if (!n) {
+		return -EINVAL;
+	}
+	if ((rc = io_check(n))) {
+		return rc;
+	}
+	mem = find_member(n, pg, id, NULL);
+	if (!mem) {
+		return -ENOENT;
+	}
+	if (mem->state != NVX_NEXUS_REBUILDING) {
+		return -EINVAL;
+	}
+	if (!track_find(n, id)) {
+		return -ENOENT;
+	}
+	/* 1. A whole-member rebuild first turns "all degraded" into bits (exclusive, once). */
+	if (mem->all_degraded) {
+		excl_begin(n);
+		mem = find_member(n, pg, id, NULL);
+		if (mem && mem->state == NVX_NEXUS_REBUILDING && mem->all_degraded) {
+			rc = expand_all(n, pg, mem);
+		}
+		excl_end(n);
+		if (rc) {
+			goto out;
+		}
+	}
+	if (max_grains == 0) {
+		goto finish;
+	}
+	batch = max_grains < RB_BATCH ? max_grains : RB_BATCH;
+	if (!(buf = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE)) ||
+	    !(cur = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE)) ||
+	    !(g = malloc((size_t)batch * sizeof(*g)))) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	/* max_grains may be "all" (UINT32_MAX): work in bounded batches. */
+	for (uint32_t budget = max_grains; budget && !rc;) {
+		uint32_t want = budget < batch ? budget : batch;
+
+		ng = 0;
+		rc = rebuild_batch(n, pg, id, g, want, buf, cur, &written, &ng);
+		budget -= want;
+		if (ng < want) {
+			break;  /* nothing more to copy now */
+		}
+	}
+	if (rc) {
+		goto out;
+	}
+finish:
+	/* 4. Done: commit it into the in-sync set (exclusive). */
+	mem = find_member(n, pg, id, NULL);
+	if (mem && mem->state == NVX_NEXUS_REBUILDING && !mem->degraded && !mem->all_degraded) {
+		rc = rebuild_finish(n, pg, id);
+	} else if (n->bad) {
+		ctl_lock(n);
+		rc = settle(n);
+		ctl_unlock(n);
+	}
 out:
 	free(cur);
 	free(buf);
-	free(done);
+	free(g);
 	if (left) {
-		*left = mem->state == NVX_NEXUS_IN_SYNC ? 0 : mem->degraded + (mem->all_degraded ? 1 : 0);
+		*left = rebuild_left(n, pg, id);
 	}
+	if (written_bytes) {
+		*written_bytes = written;
+	}
+	n->st.rebuild_bytes += written;
 	return rc;
 }
 
@@ -3738,20 +3915,6 @@ nvx_nexus_tick(struct nvx_nexus *n, uint64_t now_ms)
 	ctl_lock(n);
 	rc = nvx_nexus_tick_impl(n, now_ms);
 	ctl_unlock(n);
-	return rc;
-}
-
-int
-nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left)
-{
-	int rc;
-
-	if (!n) {
-		return -EINVAL;
-	}
-	excl_begin(n);
-	rc = nvx_nexus_rebuild_impl(n, pg, id, max_grains, left);
-	excl_end(n);
 	return rc;
 }
 

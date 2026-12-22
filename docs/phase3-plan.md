@@ -19,7 +19,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 | # | Step | What it proves | Test |
 |---|---|---|---|
 | 3.1 ✅ | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
-| 3.2 | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
+| 3.2 ✅ | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
 | 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
 | 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
 | 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
@@ -218,3 +218,17 @@ about 1.05 TB at a throttled 500 MB/s, which takes about 35 minutes.
   rebuild onto at least three different nodes, at least two at the same time (seen in
   the progress records); data reads back intact; the total rebuild rate is reported, and
   compared with `--rebuild-parallel 1` on the same layout.
+
+### Fixes found while building 3.2
+
+- The first dev-22 run was killed for running out of memory in the C unit tests: the new
+  rebuild step allocated its grain list for `max_grains` entries, and callers pass
+  `UINT32_MAX` for "all", which is 32 GiB. The copy now works in passes of at most 1,024
+  grains (`rebuild_batch`).
+- The two new C tests assumed Argobots was still running, but the concurrent crash model
+  finalizes it when it ends; each test now starts and stops it itself.
+
+Two full dev-22 runs passed after these fixes. `make e2e-rebuild` measured 5.9 and
+6.1 MB/s with one rebuild at a time and 10.5 and 11.3 MB/s with up to eight (5 to 6
+copying at once, cap 8 MB/s per target node): the gain is bounded by the Nexus node's
+path, as noted under Known limit.

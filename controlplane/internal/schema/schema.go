@@ -233,6 +233,31 @@ type QoSLease struct {
 func QoSLeasesPrefix() string        { return Prefix + "/qosleases/" }
 func QoSLeaseKey(uuid string) string { return QoSLeasesPrefix() + uuid }
 
+// Rebuild is /korslab/v1/rebuilds/<volume uuid>/<pg>/<member>: progress of one PG
+// member's rebuild (Phase 3.2), published by the Nexus node's agent under a short lease,
+// so a dead Nexus leaves no stale record. Removed once the member is in sync.
+type Rebuild struct {
+	Volume       string    `json:"volume"`
+	UUID         string    `json:"uuid"`
+	PG           uint32    `json:"pg"`
+	Member       uint32    `json:"member"`
+	Node         string    `json:"node"` // the node being rebuilt onto
+	NexusNode    string    `json:"nexus_node"`
+	Running      bool      `json:"running"` // copying now (else queued behind the parallel limit)
+	TotalBytes   uint64    `json:"total_bytes"`
+	LeftBytes    uint64    `json:"left_bytes"`
+	WrittenBytes uint64    `json:"written_bytes"`
+	BytesPerSec  uint64    `json:"bytes_per_sec"`
+	ElapsedMS    uint64    `json:"elapsed_ms"`
+	Updated      time.Time `json:"updated"`
+}
+
+func RebuildsPrefix() string                  { return Prefix + "/rebuilds/" }
+func VolumeRebuildsPrefix(uuid string) string { return RebuildsPrefix() + uuid + "/" }
+func RebuildKey(uuid string, pg, member uint32) string {
+	return fmt.Sprintf("%s%d/%d", VolumeRebuildsPrefix(uuid), pg, member)
+}
+
 // Snapshot states (Phase 2 M8). A snapshot record is per volume image, not per node:
 // each member node keeps one local read-only shard snapshot named snap-<uuid>.
 const (

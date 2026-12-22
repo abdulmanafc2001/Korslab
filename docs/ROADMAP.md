@@ -94,12 +94,12 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Detailed in [phase3-plan.md](phase3-plan.md); 3.1 is done, 3.2 is in progress.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1 and 3.2 are done.
 
 | Step | What | Status |
 |---|---|---|
 | 3.1 | Striped volumes over many placement groups (Jump Hash) | ✅ |
-| 3.2 | Parallel rebuild across nodes | ⬜ |
+| 3.2 | Parallel rebuild across nodes | ✅ |
 | 3.3 | Make-before-break rebalancer | ⬜ |
 | 3.4 | Distributed (crash-consistent) snapshots across placement groups | ⬜ |
 | 3.5 | HA NFS-Ganesha gateway over block (RWX) | ⬜ |

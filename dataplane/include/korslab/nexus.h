@@ -219,6 +219,7 @@ struct nvx_nexus_stats {
 	uint64_t rebuild_grains;      /* grains copied by nvx_nexus_rebuild */
 	uint64_t rebuild_zero_skips;  /* zero grains not written to a fresh member */
 	uint64_t rebuild_zero_checks; /* zero grains read back from a member that serves other PGs */
+	uint64_t rebuild_bytes;       /* bytes written to rebuilding members */
 	uint64_t rejoins;             /* members that became IN_SYNC again */
 	uint64_t intent_sets;         /* grains whose intent bit was set (persist mode) */
 	uint64_t intent_persists;     /* synchronous intent flushes before a write */
@@ -298,11 +299,19 @@ int nvx_nexus_rejoin_full(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /*
  * Copy up to max_grains degraded grains of REBUILDING member `id` from an in-sync
  * member. When none are left, the member is committed into the in-sync set. *left gets
- * the grains still to copy (0 once IN_SYNC). Runs on the owner thread between I/Os, so
- * a grain copy never races a client write. Errors: -ENOENT (no such member), -EINVAL
+ * the grains still to copy (0 once IN_SYNC). Runs on the owner thread beside client I/O
+ * (see nvx_nexus_rebuild_ex). Errors: -ENOENT (no such member), -EINVAL
  * (not REBUILDING), -ESTALE (fenced), or the failure that sent the member OUT again.
  */
 int nvx_nexus_rebuild(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left);
+/*
+ * nvx_nexus_rebuild, and *written_bytes: the bytes written to the member by this call (zero
+ * grains skipped are not counted). Rebuild steps of different PGs or members may run at
+ * once (Phase 3.2): each grain is copied under a lock on its own range, so client writes
+ * elsewhere keep running and a write to the same range is never overwritten by older data.
+ */
+int nvx_nexus_rebuild_ex(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t max_grains, uint64_t *left,
+			 uint64_t *written_bytes);
 /* Members of a PG; returns the count (at most max are written). */
 int nvx_nexus_get_members(const struct nvx_nexus *n, uint32_t pg, struct nvx_nexus_member_info *out,
 			  uint32_t max);

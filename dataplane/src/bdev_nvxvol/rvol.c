@@ -79,7 +79,11 @@
 #define RV_TICK_MS        1000u
 #define RV_RECONNECT_MS   5000u
 #define RV_IDLE_WAIT_MS   20u
-#define RV_REBUILD_STEP   16u     /* grains per member per loop: ~1 MiB between client I/Os */
+#define RV_REBUILD_STEP   16u     /* grains per rebuild step: ~1 MiB, each under its range lock */
+#define RV_REBUILD_PARALLEL 8u    /* default rebuild tasks at once per data plane (Phase 3.2) */
+#define RV_RB_MAX         64u     /* rebuild tasks tracked at once */
+#define RV_RBQ_MAX        64u     /* rebuild QoS buckets: one per target node */
+#define RV_RB_RETRY_MS    200u    /* a failed rebuild task waits this long before it is retried */
 #define RV_LOCAL_OPS      512u    /* local shard commands in flight: a whole write batch */
 #define RV_BATCH_MAX      128u    /* client writes per nvx_nexus_write_batch */
 #define RV_MAX_MEMBERS    NVX_NEXUS_MAX_TRACKED /* distinct volume members (ids 1..16) */
@@ -140,7 +144,10 @@ struct rv_vol {
 	uint32_t in_sync_n;
 	struct nvx_nexus_pg_in_sync *pg_members; /* create argument: assigned members per PG */
 	uint32_t pg_members_n;
-	uint32_t rebuild_qos_mbps;               /* rebuild bandwidth cap, 0 = unlimited */
+	uint32_t rebuild_qos_mbps;               /* rebuild cap per target node in MB/s, 0 = unlimited */
+	uint32_t rebuild_parallel;               /* rebuild tasks at once, 0 = default */
+	int rb_refs;                            /* rebuild tasks using this volume (Nexus thread) */
+	bool rb_dead;                           /* torn down: rebuild tasks stop */
 	struct nvx_qos qos;                     /* client I/O token buckets (M9) */
 	bool encrypted;                       /* Nexus encrypts every 4 KiB data unit */
 	uint8_t dek[NVX_XTS_KEY_SIZE];         /* consumed by rv_create_run, then wiped */
@@ -192,6 +199,23 @@ static struct {
 	ABT_mutex vlock;              /* serializes nx_vols list access and housekeeping */
 	int active;                   /* ULTs queued or running; atomic (same OS thread) */
 	bool tick_busy, conn_busy, rebuild_busy, rebuild_pending;
+	/* Parallel rebuild (Phase 3.2): one task per (volume, PG, member), Nexus thread only. */
+	struct rv_rb {
+		struct rv_vol *v;             /* NULL: free slot */
+		uint32_t pg, id;
+		bool running;
+		char target[64];              /* QoS bucket key: the member's node */
+		uint64_t total, left;         /* grains at start, grains still to copy */
+		uint64_t written;             /* bytes written to the member */
+		uint64_t start_ms, rate_ms, rate_bytes;
+		uint64_t bps;                 /* recent rate in bytes per second */
+		uint64_t retry_ms;            /* failed: not before this time */
+	} rb[RV_RB_MAX];
+	uint32_t rb_running;
+	struct rv_rbq {
+		char key[64];
+		uint64_t next_ns;             /* debt: when the bucket is empty again */
+	} rbq[RV_RBQ_MAX];
 	uint64_t replace_epoch;       /* last pool replacement epoch handled */
 } X = {
 	.mu = PTHREAD_MUTEX_INITIALIZER,
@@ -475,43 +499,208 @@ rv_needs_rebuild(struct rv_vol *v)
 }
 
 static void rv_pause(uint32_t ms);
+static void rv_ult_done(void);
 
-/* Copy a few degraded grains to every rebuilding member; true while work is left. */
-static bool
-rv_rebuild_step(struct rv_vol *v, uint64_t *bytes)
+/* The QoS bucket key of a member: its node's NVMe/TCP address (or "local"). */
+static void
+rv_rb_target(struct rv_vol *v, uint32_t id, char *key, size_t len)
 {
-	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
-	struct nvx_nexus_stats s0, s1;
-	bool more = false;
+	const char *a = NULL, *b = NULL;
 
-	if (nvx_nexus_is_fenced(v->nexus)) {
-		return false;
+	snprintf(key, len, "local");
+	for (uint32_t j = 0; j < v->nmem; j++) {
+		if (v->mem[j].id != id || !v->mem[j].trid) {
+			continue;
+		}
+		a = strstr(v->mem[j].trid, "traddr:");
+		b = strstr(v->mem[j].trid, "trsvcid:");
+		if (a && b) {
+			snprintf(key, len, "%.*s:%.*s", (int)strcspn(a + 7, " "), a + 7, (int)strcspn(b + 8, " "), b + 8);
+		} else {
+			snprintf(key, len, "%s", v->mem[j].trid);
+		}
+		return;
 	}
-	nvx_nexus_get_stats(v->nexus, &s0);
-	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
-		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
+}
 
-		for (int k = 0; k < c; k++) {
-			uint64_t left = 0;
-			int rc;
+static struct rv_rbq *
+rv_rbq_get(const char *key)
+{
+	struct rv_rbq *free_q = NULL;
 
-			if (mi[k].state != NVX_NEXUS_REBUILDING) {
-				continue;
-			}
-			rc = nvx_nexus_rebuild(v->nexus, pg, mi[k].id, RV_REBUILD_STEP, &left);
-			if (rc) {
-				SPDK_ERRLOG("nvx_rvol %s: rebuild of member %u in PG %u: %s\n", v->name, mi[k].id, pg,
-					    spdk_strerror(-rc));
-				*bytes += (uint64_t)RV_REBUILD_STEP * NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
-			} else if (left == 0) {
-				SPDK_NOTICELOG("nvx_rvol %s: member %u back in sync in PG %u\n", v->name, mi[k].id, pg);
-			}
-			more |= rc == 0 && left > 0;
+	for (uint32_t i = 0; i < RV_RBQ_MAX; i++) {
+		if (!strcmp(X.rbq[i].key, key)) {
+			return &X.rbq[i];
+		}
+		if (!free_q && !X.rbq[i].key[0]) {
+			free_q = &X.rbq[i];
 		}
 	}
-	nvx_nexus_get_stats(v->nexus, &s1);
-	*bytes += (s1.rebuild_grains - s0.rebuild_grains) * (uint64_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
-	return more;
+	if (!free_q) {
+		/* Full: reuse the bucket that went idle first. */
+		free_q = &X.rbq[0];
+		for (uint32_t i = 1; i < RV_RBQ_MAX; i++) {
+			if (X.rbq[i].next_ns < free_q->next_ns) {
+				free_q = &X.rbq[i];
+			}
+		}
+	}
+	snprintf(free_q->key, sizeof(free_q->key), "%s", key);
+	free_q->next_ns = 0;
+	return free_q;
+}
+
+/* Charge bytes written to a target node's bucket and wait while it is over the cap. */
+static void
+rv_rbq_charge(const char *key, uint64_t bytes, uint32_t mbps)
+{
+	struct rv_rbq *q;
+	uint64_t now, cost;
+
+	if (!mbps || !bytes) {
+		return;
+	}
+	q = rv_rbq_get(key);
+	now = now_ns();
+	cost = bytes * 1000ull / mbps;          /* ns at mbps MB/s */
+	/* An idle bucket starts at now (no saved-up burst beyond one step). */
+	q->next_ns = (q->next_ns > now ? q->next_ns : now) + cost;
+	while (q->next_ns > now_ns() + 1000000ull) {
+		uint64_t ms = (q->next_ns - now_ns()) / 1000000ull;
+
+		rv_pause((uint32_t)(ms > 50 ? 50 : ms ? ms : 1));
+	}
+}
+
+static uint32_t
+rv_rb_parallel(void)
+{
+	uint32_t p = 0;
+	struct rv_vol *v;
+
+	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
+		if (v->rebuild_parallel > p) {
+			p = v->rebuild_parallel;
+		}
+	}
+	return p ? p : RV_REBUILD_PARALLEL;
+}
+
+static struct rv_rb *
+rv_rb_find(const struct rv_vol *v, uint32_t pg, uint32_t id)
+{
+	for (uint32_t i = 0; i < RV_RB_MAX; i++) {
+		if (X.rb[i].v == v && X.rb[i].pg == pg && X.rb[i].id == id) {
+			return &X.rb[i];
+		}
+	}
+	return NULL;
+}
+
+/* Track every rebuilding member as a task; drop tasks whose member stopped rebuilding.
+ * True while some task is left. Called with X.vlock held. */
+static bool
+rv_rb_scan(void)
+{
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+	struct rv_vol *v;
+	bool any = false;
+
+	for (uint32_t i = 0; i < RV_RB_MAX; i++) {
+		struct rv_rb *t = &X.rb[i];
+
+		if (t->v && !t->running) {
+			struct nvx_nexus_member_info m[NVX_NEXUS_MAX_MEMBERS];
+			int c = t->v->rb_dead || nvx_nexus_is_fenced(t->v->nexus) ? 0 :
+				nvx_nexus_get_members(t->v->nexus, t->pg, m, NVX_NEXUS_MAX_MEMBERS);
+			bool live = false;
+
+			for (int k = 0; k < c; k++) {
+				live |= m[k].id == t->id && m[k].state == NVX_NEXUS_REBUILDING;
+			}
+			if (!live) {
+				t->v->rb_refs--;
+				memset(t, 0, sizeof(*t));
+			}
+		}
+	}
+	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
+		if (v->rb_dead || nvx_nexus_is_fenced(v->nexus)) {
+			continue;
+		}
+		for (uint32_t pg = 0; pg < v->pg_count; pg++) {
+			int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
+
+			for (int k = 0; k < c; k++) {
+				struct rv_rb *t;
+
+				if (mi[k].state != NVX_NEXUS_REBUILDING || rv_rb_find(v, pg, mi[k].id)) {
+					continue;
+				}
+				if (!(t = rv_rb_find(NULL, 0, 0))) {
+					break;  /* table full: the rest waits for a free slot */
+				}
+				memset(t, 0, sizeof(*t));
+				t->v = v;
+				t->pg = pg;
+				t->id = mi[k].id;
+				t->total = t->left = mi[k].degraded_grains;
+				t->start_ms = t->rate_ms = now_ms();
+				rv_rb_target(v, t->id, t->target, sizeof(t->target));
+				v->rb_refs++;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < RV_RB_MAX; i++) {
+		any |= X.rb[i].v != NULL;
+	}
+	return any;
+}
+
+/* One rebuild task: copy steps until the member is in sync, fails, or must stop. */
+static void
+rv_rb_worker(void *arg)
+{
+	struct rv_rb *t = arg;
+	struct rv_vol *v = t->v;
+	int rc = 0;
+
+	for (;;) {
+		uint64_t left = 0, written = 0, now;
+
+		if (__atomic_load_n(&X.stop, __ATOMIC_ACQUIRE) || v->rb_dead || nvx_nexus_is_fenced(v->nexus)) {
+			break;
+		}
+		rc = nvx_nexus_rebuild_ex(v->nexus, t->pg, t->id, RV_REBUILD_STEP, &left, &written);
+		t->left = left;
+		if (left > t->total) {
+			t->total = left;        /* "all degraded" was expanded into bits */
+		}
+		t->written += written;
+		t->rate_bytes += written;
+		now = now_ms();
+		if (now - t->rate_ms >= 1000) {
+			t->bps = t->rate_bytes * 1000ull / (now - t->rate_ms);
+			t->rate_ms = now;
+			t->rate_bytes = 0;
+		}
+		if (rc) {
+			SPDK_ERRLOG("nvx_rvol %s: rebuild of member %u in PG %u: %s\n", v->name, t->id, t->pg,
+				    spdk_strerror(-rc));
+			t->retry_ms = now_ms() + RV_RB_RETRY_MS;
+			break;
+		}
+		if (left == 0) {
+			SPDK_NOTICELOG("nvx_rvol %s: member %u back in sync in PG %u (%" PRIu64 " MiB copied in %"
+				       PRIu64 " ms)\n", v->name, t->id, t->pg, t->written >> 20, now_ms() - t->start_ms);
+			break;
+		}
+		rv_rbq_charge(t->target, written, v->rebuild_qos_mbps);
+		ABT_thread_yield();
+	}
+	t->running = false;
+	X.rb_running--;
+	rv_ult_done();
 }
 
 static bool
@@ -764,54 +953,42 @@ rv_conn_ult(void *arg)
 	rv_ult_done();
 }
 
+/* Rebuild coordinator: keeps up to rebuild_parallel tasks running until none is left. */
 static void
 rv_rebuild_ult(void *arg)
 {
-	uint64_t start = now_ms(), bytes = 0;
-	uint32_t mbps = 0;
-
 	(void)arg;
 	for (;;) {
-		struct rv_vol *v;
-		bool more = false;
-		uint64_t step_bytes = 0;
+		bool any;
+		uint32_t par;
 
 		ABT_mutex_lock(X.vlock);
-		TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-			uint64_t before = bytes;
-			bool m = rv_rebuild_step(v, &bytes);
-			more |= m;
-			if (v->rebuild_qos_mbps && (!mbps || v->rebuild_qos_mbps > mbps)) {
-				mbps = v->rebuild_qos_mbps;
+		any = rv_rb_scan();
+		par = rv_rb_parallel();
+		for (uint32_t i = 0; i < RV_RB_MAX && X.rb_running < par; i++) {
+			struct rv_rb *t = &X.rb[i];
+
+			if (!t->v || t->running || now_ms() < t->retry_ms || __atomic_load_n(&X.stop, __ATOMIC_ACQUIRE)) {
+				continue;
 			}
-			if (m && bytes == before) {
-				bytes += (uint64_t)RV_REBUILD_STEP *
-					 NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE;
+			t->running = true;
+			X.rb_running++;
+			if (rv_ult_spawn(rv_rb_worker, t)) {
+				t->running = false;
+				X.rb_running--;
+				break;
 			}
 		}
 		ABT_mutex_unlock(X.vlock);
-		if (!more) {
+		if ((!any && X.rb_running == 0) ||
+		    (__atomic_load_n(&X.stop, __ATOMIC_ACQUIRE) && X.rb_running == 0)) {
 			break;
 		}
-		step_bytes = bytes;
-		if (mbps) {
-			uint64_t el = now_ms() - start;
-			uint64_t allow = (el + 1) * (uint64_t)mbps * 1000000ull / 1000ull;
-			if (step_bytes > allow) {
-				uint64_t over = step_bytes - allow;
-				uint64_t wait = (over * 1000ull + (uint64_t)mbps * 1000000ull - 1) /
-						((uint64_t)mbps * 1000000ull);
-				if (wait > 50) {
-					wait = 50;
-				}
-				rv_pause((uint32_t)(wait ? wait : 1));
-			} else {
-				ABT_thread_yield();
-			}
-		} else {
-			ABT_thread_yield();
-		}
+		rv_pause(10);
 	}
+	ABT_mutex_lock(X.vlock);
+	(void)rv_rb_scan();     /* release tasks whose member is done */
+	ABT_mutex_unlock(X.vlock);
 	__atomic_store_n(&X.rebuild_busy, false, __ATOMIC_RELEASE);
 	rv_ult_done();
 }
@@ -1432,7 +1609,28 @@ rv_teardown_run(struct rv_req *r)
 			break;
 		}
 	}
+	/* Rebuild tasks: idle ones are dropped now, running ones stop after their step. */
+	v->rb_dead = true;
+	for (uint32_t i = 0; i < RV_RB_MAX; i++) {
+		if (X.rb[i].v == v && !X.rb[i].running) {
+			memset(&X.rb[i], 0, sizeof(X.rb[i]));
+			v->rb_refs--;
+		}
+	}
 	ABT_mutex_unlock(X.vlock);
+	while (__atomic_load_n(&v->rb_refs, __ATOMIC_ACQUIRE) > 0) {
+		ABT_mutex_lock(X.vlock);
+		for (uint32_t i = 0; i < RV_RB_MAX; i++) {
+			if (X.rb[i].v == v && !X.rb[i].running) {
+				memset(&X.rb[i], 0, sizeof(X.rb[i]));
+				v->rb_refs--;
+			}
+		}
+		ABT_mutex_unlock(X.vlock);
+		if (v->rb_refs > 0) {
+			rv_pause(1);
+		}
+	}
 	rv_teardown(v);
 }
 
@@ -1594,6 +1792,7 @@ struct rpc_create {
 	bool no_digest;
 	uint32_t intent_chunk_kib;
 	uint32_t rebuild_qos_mbps;
+	uint32_t rebuild_parallel;
 	uint64_t max_iops;
 	uint64_t max_bytes_per_sec;
 	uint64_t burst_iops;
@@ -1643,6 +1842,7 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"no_digest", offsetof(struct rpc_create, no_digest), spdk_json_decode_bool, true},
 	{"intent_chunk_kib", offsetof(struct rpc_create, intent_chunk_kib), spdk_json_decode_uint32, true},
 	{"rebuild_qos_mbps", offsetof(struct rpc_create, rebuild_qos_mbps), spdk_json_decode_uint32, true},
+	{"rebuild_parallel", offsetof(struct rpc_create, rebuild_parallel), spdk_json_decode_uint32, true},
 	{"max_iops", offsetof(struct rpc_create, max_iops), spdk_json_decode_uint64, true},
 	{"max_bytes_per_sec", offsetof(struct rpc_create, max_bytes_per_sec), spdk_json_decode_uint64, true},
 	{"burst_iops", offsetof(struct rpc_create, burst_iops), spdk_json_decode_uint64, true},
@@ -1781,6 +1981,7 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
 	v->rebuild_qos_mbps = c->rebuild_qos_mbps;
+	v->rebuild_parallel = c->rebuild_parallel;
 	nvx_qos_init(&v->qos, c->max_iops, c->max_bytes_per_sec, c->burst_iops, now_ns());
 	v->generation = c->generation;
 	v->pg_count_req = c->pg_count;
@@ -2010,6 +2211,20 @@ rv_info_run(struct rv_req *r)
 			spdk_json_write_named_uint32(w, "id", mi[k].id);
 			spdk_json_write_named_string(w, "state", state_str(mi[k].state));
 			spdk_json_write_named_uint64(w, "degraded_grains", mi[k].degraded_grains);
+			const struct rv_rb *t = rv_rb_find(v, pg, mi[k].id);
+
+			if (t && mi[k].state == NVX_NEXUS_REBUILDING) {
+				/* Rebuild progress (Phase 3.2), published to etcd by the agent. */
+				spdk_json_write_named_object_begin(w, "rebuild");
+				spdk_json_write_named_bool(w, "running", t->running);
+				spdk_json_write_named_string(w, "target", t->target);
+				spdk_json_write_named_uint64(w, "total_grains", t->total);
+				spdk_json_write_named_uint64(w, "left_grains", t->left);
+				spdk_json_write_named_uint64(w, "written_bytes", t->written);
+				spdk_json_write_named_uint64(w, "bytes_per_sec", t->bps);
+				spdk_json_write_named_uint64(w, "elapsed_ms", now_ms() - t->start_ms);
+				spdk_json_write_object_end(w);
+			}
 			spdk_json_write_object_end(w);
 		}
 		spdk_json_write_array_end(w);
@@ -2025,6 +2240,8 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "rebuild_grains", st.rebuild_grains);
 	spdk_json_write_named_uint64(w, "rebuild_zero_skips", st.rebuild_zero_skips);
 	spdk_json_write_named_uint64(w, "rebuild_zero_checks", st.rebuild_zero_checks);
+	spdk_json_write_named_uint64(w, "rebuild_bytes", st.rebuild_bytes);
+	spdk_json_write_named_uint32(w, "rebuild_running", X.rb_running);
 	spdk_json_write_named_uint64(w, "rebuild_failures", st.rebuild_failures);
 	spdk_json_write_named_uint64(w, "read_failovers", st.read_failovers);
 	spdk_json_write_named_uint64(w, "read_repairs", st.read_repairs);

@@ -250,6 +250,14 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 	for pg := range s.PGs {
 		fmt.Printf("%-3d {%s}  {%s}  %d\n", pg, joinIDs(s.PGMembers(&s.PGs[pg])), joinIDs(s.PGs[pg].InSync), s.PGs[pg].Epoch)
 	}
+	recs, err := c.ListRebuilds(ctx, s.UUID)
+	if err != nil {
+		return err
+	}
+	if len(recs) > 0 {
+		fmt.Println("\nREBUILDS")
+		printRebuilds(recs, false)
+	}
 	return nil
 }
 
