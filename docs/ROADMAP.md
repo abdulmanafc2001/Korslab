@@ -94,7 +94,7 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Proposed steps, from the spec's scope; each gets a detailed plan before it starts.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1 is next.
 
 | Step | What |
 |---|---|

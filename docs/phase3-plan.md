@@ -1,0 +1,116 @@
+# Phase 3 plan: distribution, RWX (NFS), RDMA and async
+
+Spec: sections 3.1 and 3.3 (segments, placement groups, Jump Hash + weighted HRW), 5.8
+(parallel rebuild), 5.9 (make-before-break rebalancing), 5.10 (distributed snapshots),
+5.11 (asynchronous replication), the RWX stage 1 gateway (HA NFS-Ganesha), NVMe-oF/RDMA,
+TLS 1.3 PSK and telemetry.
+
+Phase 2 already has the PG-shaped data model: a volume is cut into 256 MiB segments, Jump
+Hash maps each segment to one of `pg_count` PGs, each PG has its own etcd record
+(`/pgs/<uuid>/<n>`: members, in-sync set, pending replacements), and the Nexus keeps a
+member set per PG (`nvx_rvol_create {pg_members}`). Each member node holds one thin shard
+covering the whole logical address space, so a node that serves only some PGs simply never
+writes the other PGs' segments. What Phase 2 does not do is give PGs *different* nodes:
+every PG of a new volume gets the same R nodes. Phase 3 starts by changing that.
+
+Each step ends with unit or end-to-end tests that fail when its rule is broken, is verified
+on dev-22 with two full suite runs, and is committed on its own.
+
+| # | Step | What it proves | Test |
+|---|---|---|---|
+| 3.1 | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
+| 3.2 | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
+| 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
+| 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
+| 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
+| 3.6 | **NVMe-oF over RDMA** for Nexus front end and replica paths | low-latency transport | RDMA-capable nodes required (not dev-22 today) |
+| 3.7 | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | e2e with TLS on all paths |
+| 3.8 | **iSCSI target** | hosts without NVMe/TCP | e2e with an iSCSI initiator |
+| 3.9 | **Async WAL replication** to a second site | 5.11: DR with bounded lag | e2e two-site failover with lag checks |
+| 3.10 | **Prometheus telemetry** for data plane, agents and Nexus counters | observability | scrape tests |
+
+## 3.1 detail: striped volumes
+
+### Placement
+
+- **Per-volume node set.** The Nexus tracks at most 16 distinct members per volume
+  (`NVX_NEXUS_MAX_TRACKED`, member ids 1..16), so a volume is striped over at most 16
+  nodes. The control plane ranks the eligible nodes (up, admin `in`, weight > 0) by
+  weighted HRW score on the volume key and keeps the top 16. On clusters of 16 nodes or
+  fewer, this is every eligible node.
+- **PG to nodes.** Each PG is placed independently with `placement.Place(PGKey(uuid, pg), R)`
+  over the volume's node set: weighted HRW with the rack rule, exactly as spec 3.3 stage 2.
+  A cluster of N nodes therefore spreads the volume's PGs over up to min(N, 16) nodes, and
+  each node hosts about `pg_count × R / N` PGs.
+- **Member ids.** Nodes get ids 1, 2, 3... in order of first appearance over PG 0, PG 1,...
+  `Volume.Members` lists every node that hosts at least one PG; `PG.Members` and
+  `PG.InSync` list that PG's ids. Every member node still creates one thin shard (the
+  agent and the Nexus need no new shard model).
+- **Nexus node.** The member that hosts the most PGs (ties: lowest id): it serves the most
+  reads locally.
+- **Replacement (M6).** Unchanged rule (next HRW node for the PG, excluding its members),
+  with two fixes: a new member takes the lowest free id instead of `max + 1`, and when a
+  volume already has 16 members the candidates are limited to its existing member nodes.
+  Before, a volume that once reached id 16 could never replace a failed member again.
+
+### PG count
+
+- Default: the spec rule, one PG per 64 GiB of size, 1 to 256.
+- **`pg_count` option** at create time (`korsctl volume create --pg-count`, CSI parameter
+  `pgCount`): any value from the default up to 256. More PGs stripe a small volume over
+  more nodes; it should be set for the volume's expected size, see expansion below.
+- The data plane gets the count explicitly: `nvx_rvol_create {pg_count}` and
+  `nvx_rvol_grow {pg_count}`, so a restart after a grow never derives a different count
+  from the new size.
+
+### Expansion
+
+Raising `pg_count` makes Jump Hash move about 1/n of the existing segments into the new
+PGs. Phase 2 grew safely only because every PG had the same nodes: `nvx_nexus_grow` gives
+new PGs PG 0's member set. With per-PG members (striping, and already after an M6
+replacement) a moved segment would be read from nodes that never stored it.
+
+- **Rule:** an expansion adds PGs only when every PG has the same member set and no pending
+  member. Otherwise the volume keeps its `pg_count` and only grows in size: the new
+  segments spread over the existing PGs through Jump Hash, and no existing segment moves.
+- The control plane decides (`ExpandVolume`, under the volume revision CAS that member
+  replacement also bumps) and passes the count to `nvx_rvol_grow`. The Nexus enforces the
+  same rule: adding PGs with differing member sets returns `-EINVAL`.
+- Raising `pg_count` of a striped volume needs the moved segments copied first; that is a
+  rebalancer job (3.3).
+
+### Snapshots and restore
+
+- A snapshot records the in-sync set of every PG at barrier time (`Snapshot.PGs`), besides
+  the member table. A node's shard snapshot is only trusted for the PGs in which it was
+  in sync.
+- Restore creates the new volume with the snapshot's `pg_count` and per-PG sets: each PG's
+  members and in-sync set are the snapshot's in-sync set for that PG, and each member node
+  clones its local shard snapshot as before.
+- Snapshots taken before 3.1 (no per-PG record) keep the old behavior: every member in
+  every PG.
+
+### Observability
+
+- `korsctl volume show` lists each PG's members and in-sync set, and the volume's node
+  spread (PGs per node).
+
+### Verification
+
+- Go `placement` tests: with 8 nodes, R = 3 and 16 PGs, every PG has 3 distinct nodes,
+  respects the rack rule, the volume uses more than 3 nodes, results are deterministic,
+  and with 20 nodes the volume uses at most 16.
+- Go `cluster` tests: create stores per-PG sets and picks the Nexus node; `pg_count`
+  validation; expansion keeps `pg_count` for striped volumes and raises it for uniform
+  ones; snapshot records per-PG in-sync sets; restore rebuilds per-PG sets (and old
+  snapshots still restore); replacement reuses the lowest free id and respects the
+  16-member cap.
+- C `test_nexus`: grow with an explicit `pg_count` keeps the count; growing the PG count
+  with differing member sets is refused; striped per-PG member sets fan out writes only to
+  their own members and read back correctly after a grow.
+- `scripts/test-stripe.sh` (`make e2e-stripe`): etcd, five data planes and agents; a
+  replicated volume with R = 2 and `pg_count` 8 spreads over all five nodes; data written
+  through the Nexus reads back; online expansion keeps 8 PGs and the new range works;
+  kill a member node: its PGs fail over, after the grace period each affected PG is
+  rebuilt onto its own replacement node, and data stays intact; snapshot and restore of
+  the striped volume read back the same data.
