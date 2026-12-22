@@ -148,3 +148,73 @@ replacement) a moved segment would be read from nodes that never stored it.
   keep the source's layout key.
 - Node replacement could pick a new member id above 16, which the Nexus cannot track.
   It now reuses the lowest free id, or only existing members when all 16 are used.
+
+## 3.2 detail: parallel rebuild
+
+Spec 5.8: when a node fails, each of its PGs is rebuilt onto its own replacement node, so
+the survivors share the work. Example: 20 nodes, a 20 TB node fails, each survivor takes
+about 1.05 TB at a throttled 500 MB/s, which takes about 35 minutes.
+
+### Where it stands after 3.1
+
+- Placement already spreads replacements: each PG's replacement is its next HRW node,
+  with cluster-wide limits of 4 inbound and 4 outbound PG rebuilds per node.
+- The data plane does not run them in parallel. One rebuild worker per data plane walks
+  every rebuilding (PG, member) in turn and copies 1 MiB at a time, one copy after the
+  other. Each step takes the volume's exclusive lock, so client writes to the whole
+  volume pause during every copy, and two rebuild steps never overlap.
+- `--rebuild-qos-mbps` (default 500) caps the whole data plane process, not each
+  receiving node, so N targets share one 500 MB/s budget.
+- Progress is visible only as `rebuild_grains` in `korsctl rvol info` on the Nexus node.
+
+### Data plane
+
+- **Range-locked copy.** A rebuild step copies each grain under a write lock on that
+  grain's range only (the M11 read-repair pattern): a client write to the same range runs
+  wholly before or after the copy, so the copy can never overwrite newer data, and writes
+  to the rest of the volume keep running. The step also counts as a write in flight, so a
+  membership change (add, remove, grow) waits for it to finish. The volume's exclusive
+  lock is kept only for the rare parts: expanding a whole-member rebuild's bitmap, and
+  the completion (copy the metadata to the member, flush, commit it into `in_sync`).
+- After the copied grains are flushed, their degraded bits are cleared only if the member
+  is still rebuilding; if it failed meanwhile, the bits stay and nothing is lost.
+- **Parallel workers.** Up to `rebuild_parallel` rebuild tasks run at once per data plane
+  (default 8, agent flag `--rebuild-parallel`), one Argobots ULT per (volume, PG, member).
+  While one task waits for the network, the others copy.
+- **QoS cap per target node.** `rebuild_qos_mbps` becomes one token bucket per target
+  node (keyed by the member's NVMe/TCP address, or local), shared by every task writing
+  to that node from this data plane. Rebuilds into 5 different nodes get 5 x 500 MB/s.
+- **Progress.** `nvx_rvol_info` reports, for each rebuilding member of each PG, the
+  grains left, the grains at start, the bytes copied and the current rate.
+
+### Control plane
+
+- The Nexus node's agent publishes rebuild progress to etcd every few seconds:
+  `/korslab/v1/rebuilds/<volume>/<pg>/<member>` with target node, bytes total and left,
+  rate and start time, under the agent's liveness lease so a dead Nexus leaves no stale
+  record. The record is removed when the member is in sync or the volume is deleted.
+- `korsctl rvol info` shows rebuild progress per PG (percent, MB/s, time left).
+- New `korsctl rebuild list`: every rebuild in the cluster with volume, PG, member,
+  target node, progress, rate and time left, plus the total rate and the number of
+  rebuilds per target node.
+- The per-node limits (4 inbound, 4 outbound) stay as the spec's defaults.
+
+### Known limit
+
+- Rebuild data flows source member -> Nexus node -> target member, so one volume's
+  rebuild is bounded by its Nexus node's network. Different volumes have different Nexus
+  nodes, so a node failure still spreads. Direct member-to-member copy is future work.
+
+### Verification
+
+- C `test_nexus`: two PGs rebuild at once in separate ULTs and both progress before
+  either finishes; a client write to a grain while that grain is being copied is never
+  lost (the target ends with the new data); a member that fails mid-step keeps its
+  degraded bits; client writes to other ranges complete while a rebuild copy is held up.
+- Go tests: progress records are written and removed; `korsctl` formatting; limits hold
+  with many PGs of striped volumes.
+- `scripts/test-rebuild.sh` (`make e2e-rebuild`): six nodes; a striped volume with R = 2
+  and 16 PGs, filled with data; kill a member node; after the grace period its PGs
+  rebuild onto at least three different nodes, at least two at the same time (seen in
+  the progress records); data reads back intact; the total rebuild rate is reported, and
+  compared with `--rebuild-parallel 1` on the same layout.
