@@ -59,6 +59,10 @@ type Agent struct {
 	RebuildOutbound int           // per-node outbound PG rebuild limit (default 4)
 	RebuildQoSMbps  uint32        // node rebuild bandwidth cap in MB/s (0 = unlimited)
 	NoAutoFailover  bool          // tests/manual failover: do not move a downed Nexus automatically
+
+	QoSLeaseTTL   time.Duration         // rate-lease TTL (default 5 min)
+	QoSLeaseRenew time.Duration         // rate-lease renewal interval (default 30 s)
+	qosApplied    map[string]schema.QoS // limits last sent to the data plane, by volume UUID
 }
 
 // HostID is the node's NVMe host identifier: reservations (spec 10.1) belong to it, so it
@@ -330,7 +334,14 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 	if v.State == schema.VolDeleting {
 		var errs []error
 		if v.NexusNode == a.Node.ID {
-			errs = append(errs, a.stopNexus(l, v))
+			err := a.stopNexus(l, v)
+			if err == nil {
+				a.qosForget(v.UUID)
+				if rerr := a.C.ReleaseQoSLease(ctx, v.UUID, a.Node.ID, v.Generation); rerr != nil {
+					a.Log.Warn("release qos lease", "volume", v.Name, "err", rerr)
+				}
+			}
+			errs = append(errs, err)
 		}
 		if id != 0 {
 			errs = append(errs, a.dropShard(ctx, l, v))
@@ -343,6 +354,7 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 		if err := a.stopNexus(l, v); err != nil {
 			return fmt.Errorf("stale nexus: %w", err)
 		}
+		a.qosForget(v.UUID)
 	}
 	if id != 0 {
 		if err := a.ensureShard(ctx, l, v, id); err != nil {
@@ -358,6 +370,55 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 		if err := a.ensureNexus(ctx, l, v); err != nil {
 			return fmt.Errorf("nexus: %w", err)
 		}
+	}
+	return nil
+}
+
+func (a *Agent) qosLeaseParams() (time.Duration, time.Duration) {
+	ttl, renew := a.QoSLeaseTTL, a.QoSLeaseRenew
+	if ttl <= 0 {
+		ttl = cluster.DefaultQoSLeaseTTL
+	}
+	if renew <= 0 {
+		renew = 30 * time.Second
+	}
+	return ttl, renew
+}
+
+func (a *Agent) qosAppliedSet(uuid string, q schema.QoS) {
+	if a.qosApplied == nil {
+		a.qosApplied = map[string]schema.QoS{}
+	}
+	a.qosApplied[uuid] = q
+}
+
+func (a *Agent) qosForget(uuid string) { delete(a.qosApplied, uuid) }
+
+func (a *Agent) reconcileQoS(ctx context.Context, l *local, v schema.Volume, gen uint64) error {
+	q := v.QoS()
+	if q == (schema.QoS{}) {
+		if applied, ok := a.qosApplied[v.UUID]; !ok || applied != q {
+			if err := l.dp.Call("nvx_rvol_qos", map[string]any{"name": v.Name}, nil); err != nil && !isNoEnt(err) {
+				return fmt.Errorf("nvx_rvol_qos clear: %w", err)
+			}
+			a.qosAppliedSet(v.UUID, schema.QoS{})
+		}
+		if err := a.C.ReleaseQoSLease(ctx, v.UUID, a.Node.ID, gen); err != nil {
+			return fmt.Errorf("release qos lease: %w", err)
+		}
+		return nil
+	}
+	ttl, renew := a.qosLeaseParams()
+	if _, err := a.C.EnsureQoSLease(ctx, v.UUID, a.Node.ID, gen, q, ttl, renew); err != nil {
+		return fmt.Errorf("qos lease: %w", err)
+	}
+	if applied, ok := a.qosApplied[v.UUID]; !ok || applied != q {
+		params := map[string]any{"name": v.Name, "max_iops": q.MaxIOPS,
+			"max_bytes_per_sec": q.MaxBytesPerSec, "burst_iops": q.BurstIOPS}
+		if err := l.dp.Call("nvx_rvol_qos", params, nil); err != nil {
+			return fmt.Errorf("nvx_rvol_qos: %w", err)
+		}
+		a.qosAppliedSet(v.UUID, q)
 	}
 	return nil
 }
@@ -848,6 +909,9 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 				}
 				v.Initialized = true
 			}
+			if err := a.reconcileQoS(ctx, l, v, v.Generation); err != nil {
+				return err
+			}
 			if err := a.syncNexus(ctx, l, v, &s, nodes, ri); err != nil {
 				return err
 			}
@@ -914,9 +978,17 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	if err != nil {
 		return fmt.Errorf("claim: %w", err)
 	}
+	qos := cv.QoS()
+	if qos != (schema.QoS{}) {
+		ttl, renew := a.qosLeaseParams()
+		if _, err := a.C.EnsureQoSLease(ctx, v.UUID, a.Node.ID, cv.Generation, qos, ttl, renew); err != nil {
+			return fmt.Errorf("qos lease: %w", err)
+		}
+	}
 	params := map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20, "uuid": v.UUID, "members": members,
 		"commit_socket": a.CommitSock, "generation": cv.Generation,
-		"rebuild_qos_mbps": a.RebuildQoSMbps}
+		"rebuild_qos_mbps": a.RebuildQoSMbps,
+		"max_iops":         qos.MaxIOPS, "max_bytes_per_sec": qos.MaxBytesPerSec, "burst_iops": qos.BurstIOPS}
 	pgMembers := make([][]uint32, len(s.PGs))
 	for pg := range s.PGs {
 		pgMembers[pg] = slices.Clone(s.PGMembers(&s.PGs[pg]))
@@ -932,6 +1004,7 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	if err := l.dp.Call("nvx_rvol_create", params, nil); err != nil {
 		return fmt.Errorf("nvx_rvol_create (generation %d): %w", cv.Generation, err)
 	}
+	a.qosAppliedSet(v.UUID, qos)
 	a.Log.Info("nexus started", "volume", v.Name, "generation", cv.Generation, "members", len(members),
 		"restart", cv.Initialized)
 	if !cv.Initialized {

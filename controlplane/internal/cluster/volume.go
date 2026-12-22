@@ -38,6 +38,7 @@ type CreateVolumeOpts struct {
 	UUID           string // empty: a random one
 	NexusNode      string // empty: the first placed member (its copy is local to the Nexus)
 	SourceSnapshot string // empty: a new empty volume; else clone the snapshot's shard copies
+	QoS            schema.QoS
 }
 
 // NewUUID returns a random RFC 4122 version 4 UUID.
@@ -63,6 +64,9 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	}
 	if o.SizeBytes == 0 || o.SizeBytes%(1<<20) != 0 {
 		return schema.Volume{}, fmt.Errorf("size must be a positive multiple of 1 MiB")
+	}
+	if err := o.QoS.Validate(); err != nil {
+		return schema.Volume{}, err
 	}
 	if o.UUID == "" {
 		o.UUID = NewUUID()
@@ -150,6 +154,7 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	if snap != nil {
 		v.SourceSnapshot = snap.UUID
 	}
+	v.SetQoS(o.QoS)
 	ids := make([]uint32, len(members))
 	for i, m := range members {
 		ids[i] = m.ID
@@ -576,15 +581,28 @@ func (c *Client) finishDelete(ctx context.Context, uuid string) error {
 		return err
 	}
 	// A shard key created after the count above has a newer revision than sh.Header.
-	_, err = c.etcd.Txn(ctx).If(
+	leaseGet, _ := c.etcd.Get(ctx, schema.QoSLeaseKey(uuid))
+	txn, err := c.etcd.Txn(ctx).If(
 		clientv3.Compare(clientv3.ModRevision(schema.VolumeKey(uuid)), "=", get.Kvs[0].ModRevision),
 		clientv3.Compare(clientv3.CreateRevision(schema.ShardsPrefix(uuid)).WithPrefix(), "<", sh.Header.Revision+1),
 	).Then(
 		clientv3.OpDelete(schema.VolumeKey(uuid)),
 		clientv3.OpDelete(schema.NameKey(v.Name)),
 		clientv3.OpDelete(schema.PGsPrefix(uuid), clientv3.WithPrefix()),
+		clientv3.OpDelete(schema.QoSLeaseKey(uuid)),
 	).Commit()
-	return err
+	if err != nil || !txn.Succeeded {
+		return err
+	}
+	if len(leaseGet.Kvs) == 1 {
+		var l schema.QoSLease
+		if json.Unmarshal(leaseGet.Kvs[0].Value, &l) == nil && l.LeaseID != 0 {
+			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = c.etcd.Revoke(rctx, clientv3.LeaseID(l.LeaseID))
+			cancel()
+		}
+	}
+	return nil
 }
 
 // WatchVolumes calls fn with the current revision once, then after every change under

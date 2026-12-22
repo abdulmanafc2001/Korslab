@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"korslab/controlplane/internal/cluster"
 	"korslab/controlplane/internal/schema"
@@ -21,6 +22,9 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	size := fs.String("size", "", "size, e.g. 100GiB")
 	replicas := fs.Int("replicas", 3, "copies")
 	nexus := fs.String("nexus", "", "node that runs the Nexus (default: the first placed member)")
+	maxIOPS := fs.Uint64("max-iops", 0, "volume IOPS limit (0 = unlimited)")
+	maxBW := fs.Uint64("max-bw-mbps", 0, "volume bandwidth limit in MB/s (0 = unlimited)")
+	burst := fs.Uint64("burst-iops", 0, "IOPS burst bucket depth (0 = one second of --max-iops)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -31,8 +35,12 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	if err != nil {
 		return err
 	}
+	bps, err := mbpsToBytes(*maxBW)
+	if err != nil {
+		return err
+	}
 	v, err := c.CreateVolume(ctx, cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
-		NexusNode: *nexus})
+		NexusNode: *nexus, QoS: schema.QoS{MaxIOPS: *maxIOPS, MaxBytesPerSec: bps, BurstIOPS: *burst}})
 	if err != nil {
 		return err
 	}
@@ -44,9 +52,99 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	for _, m := range v.Members {
 		fmt.Printf("  member %d on %s\n", m.ID, m.Node)
 	}
+	if v.QoS() != (schema.QoS{}) {
+		fmt.Printf("  qos: %s\n", formatQoS(v.QoS()))
+	}
 	if v.Degraded {
 		fmt.Println("  PLACEMENT_DEGRADED: fewer racks than replicas")
 	}
+	return nil
+}
+
+func mbpsToBytes(mbps uint64) (uint64, error) {
+	if mbps > ^uint64(0)/1000000 {
+		return 0, fmt.Errorf("bandwidth %d MB/s is too large", mbps)
+	}
+	return mbps * 1000000, nil
+}
+
+func formatQoS(q schema.QoS) string {
+	if q == (schema.QoS{}) {
+		return "unlimited"
+	}
+	return fmt.Sprintf("max_iops=%d max_bw_mbps=%d burst_iops=%d", q.MaxIOPS, q.MaxBytesPerSec/1000000, q.BurstIOPS)
+}
+
+func rvolQoS(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("rvol qos needs a name or uuid")
+	}
+	name := args[0]
+	fs := flag.NewFlagSet("rvol qos", flag.ContinueOnError)
+	maxIOPS := fs.Uint64("max-iops", 0, "IOPS limit (0 = unlimited)")
+	maxBW := fs.Uint64("max-bw-mbps", 0, "bandwidth limit in MB/s (0 = unlimited)")
+	burst := fs.Uint64("burst-iops", 0, "IOPS burst bucket depth (0 = one second of --max-iops)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if len(fs.Args()) != 0 {
+		return fmt.Errorf("rvol qos: unexpected arguments %v", fs.Args())
+	}
+	s, err := c.GetVolume(ctx, name)
+	if err != nil {
+		return err
+	}
+	q := s.QoS()
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["max-iops"] {
+		q.MaxIOPS = *maxIOPS
+	}
+	if set["max-bw-mbps"] {
+		q.MaxBytesPerSec, err = mbpsToBytes(*maxBW)
+		if err != nil {
+			return err
+		}
+	}
+	if set["burst-iops"] {
+		q.BurstIOPS = *burst
+	}
+	if len(set) == 0 {
+		if asJSON {
+			return printJSON(q)
+		}
+		fmt.Printf("volume %s: qos %s\n", s.Name, formatQoS(q))
+		return nil
+	}
+	v, err := c.SetVolumeQoS(ctx, s.UUID, q)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(v)
+	}
+	fmt.Printf("volume %s: qos %s\n", v.Name, formatQoS(v.QoS()))
+	return nil
+}
+
+func rvolLease(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("rvol lease needs a name or uuid")
+	}
+	l, ok, err := c.GetQoSLease(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("volume %s: no QoS lease", args[0])
+	}
+	if asJSON {
+		return printJSON(l)
+	}
+	fmt.Printf("volume %s: qos lease on %s, generation %d, epoch %d, %s\n", l.VolumeUUID, l.Node,
+		l.Generation, l.Epoch, formatQoS(l.QoS))
+	fmt.Printf("  renewed %s, expires %s (lease id %d)\n", l.Renewed.Local().Format(time.RFC3339),
+		l.Expires.Local().Format(time.RFC3339), l.LeaseID)
 	return nil
 }
 
@@ -95,6 +193,9 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 	}
 	fmt.Printf("volume %s (%s)\n  size %d MiB, %d PG(s), %d replicas, state %s, generation %d, nexus on %s\n",
 		s.Name, s.UUID, s.SizeBytes>>20, s.PGCount, s.Replicas, s.State, s.Generation, s.NexusNode)
+	if s.QoS() != (schema.QoS{}) {
+		fmt.Printf("  qos %s\n", formatQoS(s.QoS()))
+	}
 	shard := map[uint32]schema.Shard{}
 	for _, sh := range s.Shards {
 		shard[sh.ID] = sh

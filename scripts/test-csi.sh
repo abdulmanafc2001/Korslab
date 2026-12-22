@@ -16,7 +16,10 @@
 #      volume keeps working
 #   8. ControllerExpandVolume grows the restored volume online to 384 MiB; data at
 #      the new end can be written and read back, old data is unchanged
-#   9. unpublish re-opens the exports, DeleteVolume removes shards/exports/records
+#   9. per-volume QoS: korsctl sets a 2 MB/s bandwidth limit, the Nexus takes the
+#      etcd rate lease, the data plane reports the limits and throttles a 4 MiB
+#      read; clearing the limit removes the lease
+#  10. unpublish re-opens the exports, DeleteVolume removes shards/exports/records
 #
 # NVX_CORES="a b c host" (default "1 2 3 4"); NVX_HUGE=1 uses hugepages.
 #   scripts/test-csi.sh [workdir]      default workdir: build/csi-test
@@ -126,6 +129,14 @@ nexus_letter() {  # nexus_letter volume-id
 }
 shard_gone() { ! rpc "$1" nvx_vol_list | grep -q "s-$2"; }
 sub_gone() { ! rpc "$1" nvmf_get_subsystems | grep -q "$2"; }
+qos_lease() { ctl rvol lease "$1" >/dev/null 2>&1; }
+qos_lease_gone() { ! ctl rvol lease "$1" >/dev/null 2>&1; }
+qos_limits() {  # qos_limits node name iops bytes-per-sec
+  rpc "$1" nvx_rvol_info "{\"name\":\"$2\"}" | python3 -c "
+import json,sys
+q=json.load(sys.stdin)['qos']
+sys.exit(0 if q['max_iops']==$3 and q['max_bytes_per_sec']==$4 else 1)"
+}
 
 mkdir -p "$WORK"
 cd "$WORK"
@@ -223,7 +234,23 @@ host_read "$WORK/init2.json" "$WORK/read-rest.bin" 0 8 "$WORK/read-old.log" || {
 cmp "$WORK/read-rest.bin" "$WORK/payload.bin" || fail "expand changed old data"
 echo "  vol2 is 384 MiB; [300, 304 MiB) and old prefix both read back"
 
-step "9. Unpublish re-opens exports; DeleteVolume removes everything"
+step "9. Per-volume QoS: limit, lease, throttled read, clear"
+ctl rvol qos "$REST" --max-bw-mbps 2 >/dev/null
+wait_for 10 "vol2 QoS lease" qos_lease "$REST"
+wait_for 10 "vol2 QoS applied on its Nexus" qos_limits "$NEXUS2" vol2 0 2000000
+t0=$(date +%s%N)
+host_read "$WORK/init2.json" "$WORK/read-qos.bin" 0 4 "$WORK/read-qos.log" || { tail -20 "$WORK/read-qos.log"; fail "QoS read vol2"; }
+t1=$(date +%s%N)
+cmp -n $((4 << 20)) "$WORK/read-qos.bin" "$WORK/payload.bin" || fail "QoS read-back differs"
+elapsed_ms=$(( (t1 - t0) / 1000000 ))
+(( elapsed_ms >= 500 )) || fail "4 MiB read at 2 MB/s took only ${elapsed_ms} ms"
+echo "  vol2 throttled: 4 MiB read took ${elapsed_ms} ms; lease active"
+ctl rvol qos "$REST" --max-bw-mbps 0 >/dev/null
+wait_for 10 "vol2 QoS cleared" qos_limits "$NEXUS2" vol2 0 0
+wait_for 10 "vol2 QoS lease released" qos_lease_gone "$REST"
+echo "  QoS cleared and lease released"
+
+step "10. Unpublish re-opens exports; DeleteVolume removes everything"
 csi unpublish --volume "$VOL" --node k8s-node-1 >/dev/null
 csi unpublish --volume "$REST" --node k8s-node-2 >/dev/null
 wait_for 15 "vol1 export open again" subsys_open "$NEXUS" "$NQN:vol-vol1"
@@ -239,4 +266,4 @@ for id in "$VOL" "$REST"; do
   for _ in $(seq 40); do ctl rvol info "$id" >/dev/null 2>&1 || break; sleep 0.25; done
   ! ctl rvol info "$id" >/dev/null 2>&1 || fail "record $id still present"
 done
-step "PASS: CSI create/publish/snapshot/restore/expand/unpublish/delete through real data planes"
+step "PASS: CSI create/publish/snapshot/restore/expand/qos/unpublish/delete through real data planes"

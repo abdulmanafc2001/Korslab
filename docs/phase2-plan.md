@@ -18,9 +18,9 @@ Each milestone ends with unit or crash tests that fail when its rule is broken, 
 | M6 ✅ | **Node-failure rebuild**: failed node marked DOWN after its 15 s liveness lease is missing (`DownSince` is kept until it returns); `down_out_interval` grace (default 10 min) with no replacement; automatic Nexus failover from a DOWN node; a returned node cancels a pending replacement and rejoins incrementally; after grace each failed PG member is replaced by `placement.Next` (HRW, rack preference, spare nodes first) as a `pending` member; the Nexus node adds/ejects/removes live PG members via `nvx_rvol_add_member/eject_member/remove_member`, rebuilds the new member (zero-grain skipping, degraded-bitmap catch-up) and commits it into `in_sync`; cluster-wide per-node limits of 4 inbound/4 outbound PG rebuilds and a configurable `--rebuild-qos-mbps` cap (default 500 MB/s, 0 = unlimited); stale shards on retired nodes are dropped by their agent | 5.8: rebuild and catch up without dropping below R; failed node never blocks I/O | Go tests for grace, auto failover, pending cancel, finalize and member cleanup; `scripts/test-node-failure.sh`: four nodes, kill a member, verify no move in grace, spare replaces it, reaches in-sync, old shard dropped, data intact |
 | M7 ✅ | **End-to-end and Jepsen-style tests** on 3 nodes: `scripts/test-jepsen.sh` starts etcd and three complete nodes with image-backed pools; `scripts/jepsen_workload.py` runs two concurrent 4 KiB slot workers whose blocks carry a sequence number, checking every read is neither older than the last acknowledged write nor corrupt, while the test kills and freezes followers, stops etcd, stops a follower agent, restarts the Nexus, and moves the Nexus to B while stale A is still running; final readback proves no acknowledged write was lost and stale A refuses both reads and writes | 12.1: no acked write lost, no stale read | `scripts/test-jepsen.sh` (`make e2e-jepsen`); local seeds 1-3 and dev-22 pass (dev-22 seed 1: 493 ops, 254 acked writes) |
 | M8 ✅ | **CSI driver (RWO)**: CSI v1.9 controller and node plugin in `controlplane/cmd/korslab-csi`; etcd-backed create/delete RWO attach with host-NQN allow-list, crash-consistent snapshots with a Nexus write barrier, opt-in `fsfreeze` application-consistent snapshots through the node plugin, snapshot restore by shard clone, online expansion including cross-64 GiB PG growth, NVMe/TCP connect/format/mount/rescan via the node plugin, and Kubernetes controller/node/sidecar manifests in `deploy/kubernetes`. Includes multi-node integration script `scripts/test-csi.sh` driving real data planes | 5.5-5.8 and Kubernetes CSI volume lifecycle | Go tests for cluster attach/snapshot/restore/expand, agent reconciliation against etcd with a fake data-plane RPC server, application-consistent snapshot freeze/thaw hooks, CSI controller and node services; `scripts/test-csi.sh` (`make e2e-csi`) creates, publishes with host allow-list, snapshots under writes, restores, expands online, unpublishes and deletes |
+| M9 ✅ | **Per-volume QoS and rate leases**: per-volume `max_iops`, `max_bytes_per_sec`, `burst_iops` stored in the volume record; an etcd-TTL QoS lease held by the active Nexus node (default 5 min TTL, renewed every 30 s) with generation fencing, takeover by a newer generation, and release/delete cleanup; the agent acquires the lease before starting a Nexus and applies limits via `nvx_rvol_qos`; token buckets in the Nexus thread (reads and batched writes, yielding ULTs while throttled), with counters in `nvx_rvol_info`; `korsctl rvol qos` / `rvol lease` and CSI `max_iops`, `max_burst_iops`, `max_bw_mbps` parameters. Volume `SizeBytes` remains the capacity hard limit; tenant-wide demand-weighted splitting (8.2) is deferred until Phase 3 tenants/placement groups | 8.1/8.2: rate limits cluster-wide per volume with expiring leases | C unit tests for token buckets; Go tests for lease acquire/renew/expiry/takeover/release, agent apply/update/clear, and CSI parameter validation/idempotency; `scripts/test-csi.sh` checks a bandwidth-limited read and lease cleanup through real data planes |
 
-Later Phase 2 items, after M8: end-to-end CRC (10.2) with read repair from a peer, quota and QoS leases,
-Nexus-side AES-256-XTS.
+Later Phase 2 items, after M9: end-to-end CRC (10.2) with read repair from a peer, Nexus-side AES-256-XTS.
 
 ## M8 detail: CSI driver (RWO)
 
@@ -90,3 +90,51 @@ instead of adding a second metadata store.
   frozen, CSI controller and node services (fake mount/exec/sysfs), plus a multi-node
   script that drives the CSI controller through an etcd cluster and data planes, takes a
   snapshot while writes run, restores it, expands, and checks the host NQN allow-list.
+
+## M9 detail: per-volume QoS and rate leases
+
+The spec's Sections 8.1 and 8.2 describe tenant-wide quota and rate leases. The Phase 2
+data model has no tenant object and one active Nexus per volume, so M9 maps the limits to
+the volume and its active Nexus node. A volume's capacity quota remains its `SizeBytes`
+(hard cap at creation and expansion); M9 adds IOPS and bandwidth rate limits plus a
+TTL-based lease that follows Nexus ownership. Demand-weighted splitting across nodes and
+per-reactor buckets become meaningful once one tenant can span volumes/PGs in Phase 3.
+
+- **Volume record**: `schema.Volume` stores `MaxIOPS`, `MaxBytesPerSec` and `BurstIOPS`
+  (`max_iops`, `max_bytes_per_sec`, `burst_iops` JSON fields). Zero means unlimited.
+  `burst_iops` is the token-bucket depth; if unset the depth is one second of `max_iops`.
+  `korsctl rvol qos NAME|UUID --max-iops N --max-bw-mbps N --burst-iops N` updates the
+  record (`--max-bw-mbps` is MB/s = 1,000,000 bytes/s); flags not given keep the current
+  value and zero clears a limit.
+- **QoS lease**: `/korslab/v1/qosleases/<uuid>` stores `schema.QoSLease`
+  (`volume_uuid`, holder `node`, volume `generation`, limits, `epoch`, etcd `lease_id`,
+  `granted`, `renewed`, `expires`). The key is bound to an etcd lease with TTL default
+  5 minutes; the agent renews every 30 seconds (configurable `QoSLeaseTTL` and
+  `QoSLeaseRenew`). `EnsureQoSLease` verifies the volume is not deleting, the caller is
+  the current Nexus node at the current generation, and the lease limits match the
+  volume record. A newer generation may replace an older lease (epoch increments); the
+  same or a newer generation held by another node is refused. Expiry deletes the key
+  automatically. `ReleaseQoSLease` deletes only the caller's matching record; volume
+  deletion removes the record in `finishDelete` and revokes its etcd lease. `korsctl rvol
+  lease NAME|UUID` shows the current lease.
+- **Agent**: with non-zero limits the Nexus agent acquires/renews the lease before it
+  starts or exports the Nexus, sends `nvx_rvol_qos` when the applied limits change, and
+  releases the lease and clears the data-plane limits when limits are cleared. If etcd is
+  unreachable while an already-running Nexus has a valid lease, the last local cap stays
+  enforced (a rate limit never exceeds its ceiling); a new Nexus start waits for a lease.
+- **Data plane**: `nvx_rvol_create` accepts optional `max_iops`, `max_bytes_per_sec`,
+  `burst_iops`; `nvx_rvol_qos` changes them live. The pure C `nvx_qos` module provides
+  lock-free token buckets (ops and bytes) used only on the Nexus thread: each read and
+  batched write consumes tokens before I/O, and a throttled ULT yields (`ABT_thread_yield`
+  / `rv_pause`) so other I/O continues instead of serializing through SPDK's built-in QoS.
+  `nvx_rvol_info` reports the limits, ops/bytes counters, throttled counts and wait time.
+- **CSI**: `CreateVolume` parameters `max_iops`, `max_burst_iops` and `max_bw_mbps`
+  (MB/s) map to the volume limits, are validated as non-negative integers, and are
+  compared on idempotent creates (a different QoS for the same name returns
+  `AlreadyExists`).
+- **Verification**: CUnit tests (`test_qos`) cover IOPS/bandwidth buckets, burst depth,
+  oversized requests, unlimited mode and live reconfiguration; Go tests cover cluster
+  lease lifecycle/expiry/takeover/delete cleanup, agent apply/update/clear through the
+  fake data plane and CSI parameter validation/idempotency; `scripts/test-csi.sh` sets a
+  bandwidth limit with `korsctl`, verifies the Nexus reports the lease/QoS, checks a read
+  is throttled, clears the limit and checks the lease is gone.

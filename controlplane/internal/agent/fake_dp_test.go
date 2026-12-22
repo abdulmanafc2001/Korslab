@@ -23,11 +23,14 @@ type fakeSub struct {
 }
 
 type fakeRvol struct {
-	Generation uint64
-	SizeMB     uint64
-	Frozen     bool
-	Fenced     bool
-	Etcd       bool
+	Generation     uint64
+	SizeMB         uint64
+	Frozen         bool
+	Fenced         bool
+	Etcd           bool
+	MaxIOPS        uint64
+	MaxBytesPerSec uint64
+	BurstIOPS      uint64
 }
 
 type fakeDP struct {
@@ -232,7 +235,8 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		return true, nil
 	case "nvx_rvol_create":
 		name := str("name")
-		f.rvols[name] = &fakeRvol{Generation: num("generation"), SizeMB: num("size_mb"), Etcd: true}
+		f.rvols[name] = &fakeRvol{Generation: num("generation"), SizeMB: num("size_mb"), Etcd: true,
+			MaxIOPS: num("max_iops"), MaxBytesPerSec: num("max_bytes_per_sec"), BurstIOPS: num("burst_iops")}
 		return true, nil
 	case "nvx_rvol_info":
 		r, ok := f.rvols[str("name")]
@@ -241,6 +245,13 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		}
 		return map[string]any{"generation": r.Generation, "size_mb": r.SizeMB, "frozen": r.Frozen,
 			"fenced": r.Fenced, "etcd": r.Etcd, "pgs": []any{}}, nil
+	case "nvx_rvol_qos":
+		r, ok := f.rvols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		r.MaxIOPS, r.MaxBytesPerSec, r.BurstIOPS = num("max_iops"), num("max_bytes_per_sec"), num("burst_iops")
+		return true, nil
 	case "nvx_rvol_delete":
 		delete(f.rvols, str("name"))
 		return true, nil

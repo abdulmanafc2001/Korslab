@@ -40,7 +40,8 @@
  *       shard = a local nvx_vol volume, trid = "trtype:TCP adrfam:IPv4 traddr:... trsvcid:... subnqn:..."
  *       in_sync absent: a new volume (all members in sync, fresh metadata)
  *   nvx_rvol_delete {name}
- *   nvx_rvol_info   {name}   members, per-PG states and degraded grains, committed sets, stats
+ *   nvx_rvol_info   {name}   members, per-PG states and degraded grains, committed sets, stats, qos
+ *   nvx_rvol_qos    {name, max_iops?, max_bytes_per_sec?, burst_iops?}  change client I/O limits
  *   nvx_rvol_grow   {name, size_mb}  grow every local shard's view and the Nexus online
  *   nvx_rvol_freeze {name, timeout_ms?}  stop new client writes and wait for in-flight writes
  *                                    to drain (snapshot I/O barrier); timeout_ms auto-thaws
@@ -50,6 +51,7 @@
 #include "korslab/nexus.h"
 #include "korslab/nexus_remote.h"
 #include "korslab/pool.h"
+#include "korslab/qos.h"
 
 #include "spdk/bdev_module.h"
 #include "spdk/json.h"
@@ -130,6 +132,7 @@ struct rv_vol {
 	struct nvx_nexus_pg_in_sync *pg_members; /* create argument: assigned members per PG */
 	uint32_t pg_members_n;
 	uint32_t rebuild_qos_mbps;               /* rebuild bandwidth cap, 0 = unlimited */
+	struct nvx_qos qos;                     /* client I/O token buckets (M9) */
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_grains;
@@ -223,6 +226,15 @@ now_ms(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static uint64_t
+now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 /* ---------------------------------------------------------------- local shard target */
@@ -510,11 +522,38 @@ struct rv_wbatch {
 };
 
 static void
+rv_qos_wait(struct rv_vol *v, uint64_t ops, uint64_t bytes)
+{
+	uint64_t wait_ns = 0, start = now_ns();
+	bool throttled = false;
+
+	while (!nvx_qos_acquire(&v->qos, ops, bytes, now_ns(), &wait_ns)) {
+		throttled = true;
+		if (wait_ns < 20ull * 1000000ull) {
+			nvx_remote_poll_all();
+			ABT_thread_yield();
+		} else {
+			uint32_t ms = (uint32_t)((wait_ns + 999999ull) / 1000000ull);
+
+			rv_pause(ms > 20 || ms == 0 ? 20 : ms);
+		}
+	}
+	if (throttled) {
+		nvx_qos_note_throttle(&v->qos, ops, bytes, now_ns() - start);
+	}
+}
+
+static void
 rv_wbatch_exec(struct rv_wbatch *b)
 {
 	uint32_t c = b->count;
+	uint64_t bytes = 0;
 	int rc;
 
+	for (uint32_t i = 0; i < c; i++) {
+		bytes += (uint64_t)((struct spdk_bdev_io *)b->rq[i]->arg)->u.bdev.num_blocks * NVX_BLOCK_SIZE;
+	}
+	rv_qos_wait(b->v, c, bytes);
 	for (uint32_t i = 0; i < c; i++) {
 		struct rv_req *r = b->rq[i];
 		struct spdk_bdev_io *io = r->arg;
@@ -908,8 +947,11 @@ rv_io_run(struct rv_req *r)
 	struct spdk_bdev_io *io = r->arg;
 
 	switch (io->type) {
-	case SPDK_BDEV_IO_TYPE_READ:
 	case SPDK_BDEV_IO_TYPE_WRITE:
+		r->rc = rv_io_rw(r->v, io);
+		break;
+	case SPDK_BDEV_IO_TYPE_READ:
+		rv_qos_wait(r->v, 1, (uint64_t)io->u.bdev.num_blocks * NVX_BLOCK_SIZE);
 		r->rc = rv_io_rw(r->v, io);
 		break;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
@@ -1505,6 +1547,9 @@ struct rpc_create {
 	bool no_digest;
 	uint32_t intent_chunk_kib;
 	uint32_t rebuild_qos_mbps;
+	uint64_t max_iops;
+	uint64_t max_bytes_per_sec;
+	uint64_t burst_iops;
 	char *commit_socket;
 	uint64_t generation;
 };
@@ -1549,6 +1594,9 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"no_digest", offsetof(struct rpc_create, no_digest), spdk_json_decode_bool, true},
 	{"intent_chunk_kib", offsetof(struct rpc_create, intent_chunk_kib), spdk_json_decode_uint32, true},
 	{"rebuild_qos_mbps", offsetof(struct rpc_create, rebuild_qos_mbps), spdk_json_decode_uint32, true},
+	{"max_iops", offsetof(struct rpc_create, max_iops), spdk_json_decode_uint64, true},
+	{"max_bytes_per_sec", offsetof(struct rpc_create, max_bytes_per_sec), spdk_json_decode_uint64, true},
+	{"burst_iops", offsetof(struct rpc_create, burst_iops), spdk_json_decode_uint64, true},
 	{"commit_socket", offsetof(struct rpc_create, commit_socket), spdk_json_decode_string, true},
 	{"generation", offsetof(struct rpc_create, generation), spdk_json_decode_uint64, true},
 };
@@ -1614,6 +1662,10 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 		rpc_create_free(c);
 		return;
 	}
+	if (c->burst_iops && !c->max_iops) {
+		rc = -EINVAL;
+		goto err;
+	}
 	if (rv_by_name(c->name) || spdk_bdev_get_by_name(c->name)) {
 		rc = -EEXIST;
 		goto err;
@@ -1642,6 +1694,7 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
 	v->rebuild_qos_mbps = c->rebuild_qos_mbps;
+	nvx_qos_init(&v->qos, c->max_iops, c->max_bytes_per_sec, c->burst_iops, now_ns());
 	v->generation = c->generation;
 	v->pr_key = c->generation;      /* fencing key: the etcd generation (spec 10.1) */
 	if (c->commit_socket) {
@@ -1874,6 +1927,21 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "pr_acquires", st.pr_acquires);
 	spdk_json_write_named_uint64(w, "pr_conflicts", st.pr_conflicts);
 	spdk_json_write_object_end(w);
+	{
+		struct nvx_qos_stats qs;
+
+		nvx_qos_get_stats(&v->qos, &qs);
+		spdk_json_write_named_object_begin(w, "qos");
+		spdk_json_write_named_uint64(w, "max_iops", qs.max_iops);
+		spdk_json_write_named_uint64(w, "max_bytes_per_sec", qs.max_bytes_per_sec);
+		spdk_json_write_named_uint64(w, "burst_iops", qs.burst_iops);
+		spdk_json_write_named_uint64(w, "ops", qs.ops);
+		spdk_json_write_named_uint64(w, "bytes", qs.bytes);
+		spdk_json_write_named_uint64(w, "throttled_ops", qs.throttled_ops);
+		spdk_json_write_named_uint64(w, "throttled_bytes", qs.throttled_bytes);
+		spdk_json_write_named_uint64(w, "wait_ns", qs.wait_ns);
+		spdk_json_write_object_end(w);
+	}
 	spdk_json_write_named_object_begin(w, "recovery");
 	spdk_json_write_named_uint64(w, "header_seq", v->rec.header_seq);
 	spdk_json_write_named_uint64(w, "intent_grains", v->rec.intent_grains);
@@ -1910,6 +1978,87 @@ rpc_nvx_rvol_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 	rv_submit(r, rv_info_run, rv_create_free, v, req);
 }
 SPDK_RPC_REGISTER("nvx_rvol_info", rpc_nvx_rvol_info, SPDK_RPC_RUNTIME)
+
+struct rpc_qos {
+	char *name;
+	uint64_t max_iops;
+	uint64_t max_bytes_per_sec;
+	uint64_t burst_iops;
+};
+
+static const struct spdk_json_object_decoder rpc_qos_dec[] = {
+	{"name", offsetof(struct rpc_qos, name), spdk_json_decode_string, false},
+	{"max_iops", offsetof(struct rpc_qos, max_iops), spdk_json_decode_uint64, true},
+	{"max_bytes_per_sec", offsetof(struct rpc_qos, max_bytes_per_sec), spdk_json_decode_uint64, true},
+	{"burst_iops", offsetof(struct rpc_qos, burst_iops), spdk_json_decode_uint64, true},
+};
+
+struct rv_qos_arg {
+	struct spdk_jsonrpc_request *req;
+	uint64_t max_iops;
+	uint64_t max_bytes_per_sec;
+	uint64_t burst_iops;
+};
+
+static void
+rv_qos_run(struct rv_req *r)
+{
+	struct rv_vol *v = r->v;
+	struct rv_qos_arg *a = r->arg;
+
+	nvx_qos_configure(&v->qos, a->max_iops, a->max_bytes_per_sec, a->burst_iops, now_ns());
+	spdk_jsonrpc_send_bool_response(a->req, true);
+}
+
+static void
+rv_qos_free(struct rv_req *r)
+{
+	free(r->arg);
+	free(r);
+}
+
+static void
+rpc_nvx_rvol_qos(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_qos q = {};
+	struct rv_vol *v;
+	struct rv_req *r;
+
+	if (spdk_json_decode_object(params, rpc_qos_dec, SPDK_COUNTOF(rpc_qos_dec), &q) || !q.name) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		free(q.name);
+		return;
+	}
+	if (q.burst_iops && !q.max_iops) {
+		free(q.name);
+		spdk_jsonrpc_send_error_response(req, -EINVAL, spdk_strerror(EINVAL));
+		return;
+	}
+	v = rv_by_name(q.name);
+	free(q.name);
+	if (!v) {
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	if (!(r = calloc(1, sizeof(*r)))) {
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	{
+		struct rv_qos_arg *a = calloc(1, sizeof(*a));
+
+		if (!a) {
+			free(r);
+			spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+			return;
+		}
+		*a = (struct rv_qos_arg){ .req = req, .max_iops = q.max_iops,
+					  .max_bytes_per_sec = q.max_bytes_per_sec,
+					  .burst_iops = q.burst_iops };
+		rv_submit(r, rv_qos_run, rv_qos_free, v, a);
+	}
+}
+SPDK_RPC_REGISTER("nvx_rvol_qos", rpc_nvx_rvol_qos, SPDK_RPC_RUNTIME)
 
 struct rv_grow_arg {
 	struct spdk_jsonrpc_request *req;

@@ -92,6 +92,41 @@ func (c *Controller) replicas(params map[string]string) (int, error) {
 	return n, nil
 }
 
+func parseQoSParam(params map[string]string, key string) (uint64, error) {
+	s, ok := params[key]
+	if !ok || s == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, status.Errorf(codes.InvalidArgument, "%s %q must be a non-negative integer", key, s)
+	}
+	return v, nil
+}
+
+func qosParams(params map[string]string) (schema.QoS, error) {
+	var q schema.QoS
+	var err error
+	if q.MaxIOPS, err = parseQoSParam(params, "max_iops"); err != nil {
+		return q, err
+	}
+	if q.BurstIOPS, err = parseQoSParam(params, "max_burst_iops"); err != nil {
+		return q, err
+	}
+	mbps, err := parseQoSParam(params, "max_bw_mbps")
+	if err != nil {
+		return q, err
+	}
+	if mbps > ^uint64(0)/1000000 {
+		return q, status.Errorf(codes.InvalidArgument, "max_bw_mbps %d is too large", mbps)
+	}
+	q.MaxBytesPerSec = mbps * 1000000
+	if err := q.Validate(); err != nil {
+		return q, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	return q, nil
+}
+
 func snapshotFsfreeze(params map[string]string) (bool, error) {
 	v, ok := params["fsfreeze"]
 	if !ok || v == "" {
@@ -132,6 +167,10 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if err != nil {
 		return nil, err
 	}
+	qos, err := qosParams(req.GetParameters())
+	if err != nil {
+		return nil, err
+	}
 
 	srcSnapUUID := ""
 	if cs := req.GetVolumeContentSource(); cs != nil {
@@ -164,13 +203,13 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		}
 	}
 	if existing, err := c.C.GetVolume(ctx, req.GetName()); err == nil {
-		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, req.GetVolumeContentSource())
+		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, req.GetVolumeContentSource())
 	} else if !errors.Is(err, cluster.ErrNotFound) {
 		return nil, mapErr(err, "get volume")
 	}
 
 	v, err := c.C.CreateVolume(ctx, cluster.CreateVolumeOpts{
-		Name: req.GetName(), SizeBytes: size, Replicas: replicas, SourceSnapshot: srcSnapUUID,
+		Name: req.GetName(), SizeBytes: size, Replicas: replicas, SourceSnapshot: srcSnapUUID, QoS: qos,
 	})
 	if err != nil {
 		if errors.Is(err, cluster.ErrExists) {
@@ -178,7 +217,7 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			if gerr != nil {
 				return nil, mapErr(gerr, "get volume")
 			}
-			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, req.GetVolumeContentSource())
+			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, req.GetVolumeContentSource())
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
@@ -195,12 +234,15 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 }
 
 func (c *Controller) existingCreateVolume(ctx context.Context, st cluster.VolumeState, size uint64, srcSnapUUID string,
-	source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
+	qos schema.QoS, source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
 	if st.SizeBytes != size {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with size %d (requested %d)", st.Name, st.SizeBytes, size)
 	}
 	if st.SourceSnapshot != srcSnapUUID {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with a different source snapshot", st.Name)
+	}
+	if st.QoS() != qos {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with different QoS settings", st.Name)
 	}
 	if st.State == schema.VolDeleting {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is being deleted", st.Name)

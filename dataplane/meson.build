@@ -57,6 +57,9 @@ nexus_lib = static_library('nvx_nexus',
   include_directories : nvx_inc)
 nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : nvx_inc)
 
+qos_lib = static_library('nvx_qos', 'src/qos/qos.c', include_directories : nvx_inc)
+qos_dep = declare_dependency(link_with : qos_lib, include_directories : nvx_inc)
+
 cunit = dependency('cunit')
 test_crashsim = executable('test_crashsim', '../tests/unit/test_crashsim.c',
   dependencies : [crashsim_dep, cunit],
@@ -81,6 +84,11 @@ test_nexus = executable('test_nexus', '../tests/unit/test_nexus.c',
   dependencies : [nexus_dep, cunit, abt],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('nexus', test_nexus, timeout : 600)
+
+test_qos = executable('test_qos', '../tests/unit/test_qos.c',
+  dependencies : [qos_dep, cunit],
+  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+test('qos', test_qos, timeout : 60)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
@@ -118,9 +126,9 @@ bdev_nvxvol_lib = static_library('nvx_bdev_nvxvol',
   'src/bdev_nvxvol/bdev_nvxvol.c', 'src/bdev_nvxvol/bdev_nvxvol_rpc.c', 'src/bdev_nvxvol/rvol.c',
   'src/bdev_nvxvol/pr.c',
   include_directories : nvx_inc,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, qos_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
 bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
-  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
+  dependencies : [pool_dep, nexus_dep, nexus_remote_dep, qos_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
 
 # ---------------------------------------------------------------- node daemon
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.

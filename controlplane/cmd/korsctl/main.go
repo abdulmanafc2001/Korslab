@@ -42,10 +42,14 @@ commands:
            [--replicas N] [--volume UUID]
 
   rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE]
+              [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
                                create a replicated volume in etcd: members placed with HRW
                                (one per rack), the agents build shards and start the Nexus
   rvol list                    replicated volumes: state, generation, nexus node, in sync
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
+  rvol qos NAME|UUID [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
+                               show or set per-volume IOPS/bandwidth limits (0 = unlimited)
+  rvol lease NAME|UUID         show the active Nexus node's QoS rate lease
   rvol delete NAME|UUID        delete (the agents tear the volume down)
   rvol move NAME|UUID --to NODE
                                fail the Nexus over to NODE: new generation; the old Nexus is
@@ -158,6 +162,10 @@ func main() {
 		err = rvolList(ctx, c, *jsonOut)
 	case "rvol info":
 		err = rvolInfo(ctx, c, *jsonOut, args[2:])
+	case "rvol qos":
+		err = rvolQoS(ctx, c, *jsonOut, args[2:])
+	case "rvol lease":
+		err = rvolLease(ctx, c, *jsonOut, args[2:])
 	case "rvol delete":
 		err = rvolDelete(ctx, c, args[2:])
 	case "rvol move":

@@ -88,6 +88,37 @@ type Volume struct {
 	SourceSnapshot string `json:"source_snapshot,omitempty"`
 	// AppliedSizeBytes is the size the Nexus has actually grown to (online expansion).
 	AppliedSizeBytes uint64 `json:"applied_size_bytes,omitempty"`
+
+	// Per-volume QoS (Phase 2 M9): limits enforced by the active Nexus token buckets.
+	// Zero means unlimited; BurstIOPS is the ops bucket depth (0 = one second of MaxIOPS).
+	MaxIOPS        uint64 `json:"max_iops,omitempty"`
+	MaxBytesPerSec uint64 `json:"max_bytes_per_sec,omitempty"`
+	BurstIOPS      uint64 `json:"burst_iops,omitempty"`
+}
+
+// QoS is the rate-limit configuration of a volume.
+type QoS struct {
+	MaxIOPS        uint64 `json:"max_iops,omitempty"`
+	MaxBytesPerSec uint64 `json:"max_bytes_per_sec,omitempty"`
+	BurstIOPS      uint64 `json:"burst_iops,omitempty"`
+}
+
+// QoS returns the volume's rate-limit configuration.
+func (v Volume) QoS() QoS {
+	return QoS{MaxIOPS: v.MaxIOPS, MaxBytesPerSec: v.MaxBytesPerSec, BurstIOPS: v.BurstIOPS}
+}
+
+// SetQoS sets the volume's rate-limit configuration.
+func (v *Volume) SetQoS(q QoS) {
+	v.MaxIOPS, v.MaxBytesPerSec, v.BurstIOPS = q.MaxIOPS, q.MaxBytesPerSec, q.BurstIOPS
+}
+
+// Validate rejects inconsistent QoS settings.
+func (q QoS) Validate() error {
+	if q.BurstIOPS > 0 && q.MaxIOPS == 0 {
+		return fmt.Errorf("burst_iops %d requires max_iops", q.BurstIOPS)
+	}
+	return nil
 }
 
 // MemberNode returns the node of member id, or "".
@@ -155,6 +186,24 @@ func PGKey(uuid string, pg uint32) string { return fmt.Sprintf("%s%d", PGsPrefix
 func ShardsPrefix(uuid string) string     { return Prefix + "/shards/" + uuid + "/" }
 func ShardKey(uuid, node string) string   { return ShardsPrefix(uuid) + node }
 func LeaseKey(uuid string) string         { return Prefix + "/leases/" + uuid }
+
+// QoSLease is /korslab/v1/qosleases/<uuid>: the rate-limit lease held by the active
+// Nexus node. It is bound to an etcd lease (LeaseID) so a dead node's record disappears
+// after TTL expiry; Generation fences it to the volume generation that acquired it.
+type QoSLease struct {
+	VolumeUUID string `json:"volume_uuid"`
+	Node       string `json:"node"`
+	Generation uint64 `json:"generation"`
+	QoS
+	Epoch   uint64    `json:"epoch"`
+	LeaseID int64     `json:"lease_id"`
+	Granted time.Time `json:"granted"`
+	Renewed time.Time `json:"renewed"`
+	Expires time.Time `json:"expires"`
+}
+
+func QoSLeasesPrefix() string        { return Prefix + "/qosleases/" }
+func QoSLeaseKey(uuid string) string { return QoSLeasesPrefix() + uuid }
 
 // Snapshot states (Phase 2 M8). A snapshot record is per volume image, not per node:
 // each member node keeps one local read-only shard snapshot named snap-<uuid>.
