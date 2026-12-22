@@ -63,7 +63,9 @@ kubectl apply -k deploy/kubernetes
 This creates:
 
 - `CSIDriver csi.korslab.io` with attach, resize and snapshot support.
-- `StorageClass korslab-replicated` (`replicas` defaults to 3, expandable, `WaitForFirstConsumer`)
+- `StorageClass korslab-replicated` (`replicas` defaults to 3, expandable, `WaitForFirstConsumer`;
+  optional `pg_count`: the minimum number of placement groups a volume is striped over,
+  raised to the default of one per 64 GiB for large volumes)
   and `korslab-replicated-encrypted` (`encrypted: "true"`).
 - `VolumeSnapshotClass korslab-csi-snapshots`.
 - Controller Deployment with `csi-provisioner`, `csi-attacher`, `csi-resizer` and `csi-snapshotter`.

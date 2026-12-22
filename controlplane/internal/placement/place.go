@@ -132,6 +132,97 @@ func (m *Map) Next(pgKey uint64, exclude, usedRacks map[string]bool) (string, er
 	return all[0].n.ID, nil
 }
 
+// VolumeKey is the HRW input for choosing the node set a volume is striped over.
+func VolumeKey(volumeUUID []byte) uint64 {
+	return Mix64(FNV1a64(volumeUUID) ^ 0x8cb92ba72f3d8dd7)
+}
+
+// Layout is the placement of every PG of a volume (Phase 3.1 striping).
+type Layout struct {
+	Nodes    []string   // every node used, in order of first appearance over PG 0, 1, ...
+	PGs      [][]string // PGs[pg]: that PG's r nodes, best score first
+	Degraded bool       // some PG had to put two members in one rack
+}
+
+// StripeSet returns the at most maxNodes nodes a volume is striped over: the highest
+// weighted HRW scores on the volume key, spread over racks (no rack gets more than its
+// share while other racks still have nodes).
+func (m *Map) StripeSet(volumeKey uint64, maxNodes int) []Node {
+	all := make([]scored, len(m.nodes))
+	racks := map[string]bool{}
+	for i := range m.nodes {
+		all[i] = scored{&m.nodes[i], Score(volumeKey, m.nodes[i].key, m.nodes[i].Weight)}
+		racks[m.nodes[i].Rack] = true
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].s != all[j].s {
+			return all[i].s > all[j].s
+		}
+		return all[i].n.ID < all[j].n.ID
+	})
+	if maxNodes <= 0 || maxNodes >= len(all) {
+		out := make([]Node, len(all))
+		for i, c := range all {
+			out[i] = *c.n
+		}
+		return out
+	}
+	share := (maxNodes + len(racks) - 1) / len(racks)
+	perRack := map[string]int{}
+	used := map[string]bool{}
+	var out []Node
+	for _, c := range all {
+		if len(out) == maxNodes {
+			break
+		}
+		if perRack[c.n.Rack] < share {
+			perRack[c.n.Rack]++
+			used[c.n.ID] = true
+			out = append(out, *c.n)
+		}
+	}
+	for _, c := range all {
+		if len(out) == maxNodes {
+			break
+		}
+		if !used[c.n.ID] {
+			used[c.n.ID] = true
+			out = append(out, *c.n)
+		}
+	}
+	return out
+}
+
+// PlaceVolume places every PG of a volume: the volume's node set is StripeSet(maxNodes),
+// and each PG gets r of those nodes by Place (weighted HRW with the rack rule), so the
+// PGs spread over the whole set.
+func (m *Map) PlaceVolume(volumeUUID []byte, pgCount uint32, r, maxNodes int) (Layout, error) {
+	if pgCount == 0 {
+		return Layout{}, fmt.Errorf("placement: pg count must be positive")
+	}
+	set, err := NewMap(m.StripeSet(VolumeKey(volumeUUID), maxNodes))
+	if err != nil {
+		return Layout{}, err
+	}
+	l := Layout{PGs: make([][]string, pgCount)}
+	seen := map[string]bool{}
+	for pg := uint32(0); pg < pgCount; pg++ {
+		res, err := set.Place(PGKey(volumeUUID, pg), r)
+		if err != nil {
+			return Layout{}, err
+		}
+		l.PGs[pg] = res.Members
+		l.Degraded = l.Degraded || res.Degraded
+		for _, n := range res.Members {
+			if !seen[n] {
+				seen[n] = true
+				l.Nodes = append(l.Nodes, n)
+			}
+		}
+	}
+	return l, nil
+}
+
 // SegmentToPG returns the PG that owns a segment of a volume.
 func SegmentToPG(volumeUUID []byte, segment uint64, pgCount uint32) uint32 {
 	return uint32(JumpHash(SegmentKey(volumeUUID, segment), int32(pgCount)))

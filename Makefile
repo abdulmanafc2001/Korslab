@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -91,6 +91,11 @@ e2e-jepsen: dataplane controlplane spdk
 # restore, online expansion, unpublish and delete.
 e2e-csi: dataplane controlplane spdk
 	scripts/test-csi.sh
+
+# Phase 3.1 striping: five nodes, one volume's PGs on different nodes; expand keeps the
+# PG count, a node failure replaces each PG's member, snapshot/restore keeps the layout.
+e2e-stripe: dataplane controlplane spdk
+	scripts/test-stripe.sh
 
 bench: spdk
 	scripts/bench.sh

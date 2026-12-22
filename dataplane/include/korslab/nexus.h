@@ -142,6 +142,12 @@ typedef int (*nvx_nexus_commit_fn)(void *ctx, uint32_t pg, const uint32_t *ids, 
 
 struct nvx_nexus_opts {
 	uint8_t volume_uuid[16];
+	/*
+	 * Key of the segment -> PG hash (Phase 3.1). All zero: volume_uuid. A volume restored
+	 * from a snapshot passes its source's layout key, so every segment stays in the PG
+	 * whose members hold its data.
+	 */
+	uint8_t layout_uuid[16];
 	uint64_t size_blocks;
 	uint32_t pg_count;              /* 0 = derive from size_blocks (spec 3.1) */
 	bool read_only;                 /* snapshots: writes fail with -EROFS */
@@ -212,6 +218,7 @@ struct nvx_nexus_stats {
 	uint64_t degraded_marks;      /* grains newly marked in some degraded bitmap */
 	uint64_t rebuild_grains;      /* grains copied by nvx_nexus_rebuild */
 	uint64_t rebuild_zero_skips;  /* zero grains not written to a fresh member */
+	uint64_t rebuild_zero_checks; /* zero grains read back from a member that serves other PGs */
 	uint64_t rejoins;             /* members that became IN_SYNC again */
 	uint64_t intent_sets;         /* grains whose intent bit was set (persist mode) */
 	uint64_t intent_persists;     /* synchronous intent flushes before a write */
@@ -338,11 +345,17 @@ uint64_t nvx_nexus_get_size_blocks(const struct nvx_nexus *n);
 bool nvx_nexus_is_encrypted(const struct nvx_nexus *n);
 /*
  * Online grow (spec 4.4): new size in blocks, never smaller (-EINVAL). pg_count grows
- * to what spec 5.1 gives for the new size; new PGs get PG 0's target.
+ * to what spec 3.1 gives for the new size; new PGs get PG 0's members. Adding PGs is
+ * refused (-EINVAL) unless every PG has the same member ids: Jump Hash moves existing
+ * segments into the new PGs, so with per-PG member sets their data would be missing.
  */
 int nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks);
+/* Same, with an explicit target PG count (0 = derive from the size; never reduced). */
+int nvx_nexus_grow_pgs(struct nvx_nexus *n, uint64_t size_blocks, uint32_t pg_count);
 bool nvx_nexus_is_read_only(const struct nvx_nexus *n);
 const uint8_t *nvx_nexus_get_uuid(const struct nvx_nexus *n);
+/* The segment -> PG hash key: opts->layout_uuid, or the volume uuid when that was zero. */
+const uint8_t *nvx_nexus_get_layout_uuid(const struct nvx_nexus *n);
 void nvx_nexus_get_stats(const struct nvx_nexus *n, struct nvx_nexus_stats *st);
 
 #endif

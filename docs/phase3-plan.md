@@ -18,7 +18,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 
 | # | Step | What it proves | Test |
 |---|---|---|---|
-| 3.1 | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
+| 3.1 ✅ | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
 | 3.2 | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
 | 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
 | 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
@@ -56,9 +56,10 @@ on dev-22 with two full suite runs, and is committed on its own.
 ### PG count
 
 - Default: the spec rule, one PG per 64 GiB of size, 1 to 256.
-- **`pg_count` option** at create time (`korsctl volume create --pg-count`, CSI parameter
-  `pgCount`): any value from the default up to 256. More PGs stripe a small volume over
-  more nodes; it should be set for the volume's expected size, see expansion below.
+- **`pg_count` option** at create time (`korsctl rvol create --pg-count`: any value from
+  the default up to 256; CSI StorageClass parameter `pg_count`: a minimum, raised to the
+  default for large volumes). More PGs stripe a small volume over more nodes; it should be
+  set for the volume's expected size, see expansion below.
 - The data plane gets the count explicitly: `nvx_rvol_create {pg_count}` and
   `nvx_rvol_grow {pg_count}`, so a restart after a grow never derives a different count
   from the new size.
@@ -87,13 +88,17 @@ replacement) a moved segment would be read from nodes that never stored it.
 - Restore creates the new volume with the snapshot's `pg_count` and per-PG sets: each PG's
   members and in-sync set are the snapshot's in-sync set for that PG, and each member node
   clones its local shard snapshot as before.
+- The segment -> PG hash is keyed by a layout key, not the volume uuid: a new volume's
+  layout key is its uuid, and a restored volume inherits its source's (`layout_uuid` in
+  the volume and snapshot records and in `nvx_rvol_create`). Otherwise a segment of the
+  restored volume could map to a PG whose members never held its data.
 - Snapshots taken before 3.1 (no per-PG record) keep the old behavior: every member in
   every PG.
 
 ### Observability
 
-- `korsctl volume show` lists each PG's members and in-sync set, and the volume's node
-  spread (PGs per node).
+- `korsctl rvol info` lists each PG's members and in-sync set, and for each member the
+  number of PGs it hosts and is in sync for.
 
 ### Verification
 
@@ -114,3 +119,32 @@ replacement) a moved segment would be read from nodes that never stored it.
   kill a member node: its PGs fail over, after the grace period each affected PG is
   rebuilt onto its own replacement node, and data stays intact; snapshot and restore of
   the striped volume read back the same data.
+
+### Fixes found while building 3.1
+
+- `rvol` sized its per-PG commit array by the creation-time PG count; a grow that added
+  PGs wrote past it. It is now sized for the maximum PG count.
+- `rvol add_member` refused an id that was already connected (EEXIST), so a member
+  joining a second PG could not be added. The first fix connected a second NVMe controller
+  to the same target and then detached it, which tore down the controller SPDK shares per
+  target and ejected the member from its other PGs. It now reuses the existing connection
+  before connecting anything.
+- Adding PGs to a volume whose PGs have different member sets would route the new PGs'
+  data to nodes that never held it. Grow now refuses to add PGs unless every PG has the
+  same members, and the control plane keeps `pg_count` for striped volumes.
+- A member already hosting other PGs can join a PG holding old data from an earlier
+  membership. The fresh-member rebuild skipped zero grains, which would leave that old
+  data visible; for such members it now reads the grain first and writes zeros where the
+  member's copy is not zero (`rebuild_zero_checks`).
+- Snapshots recorded one member table for all PGs, so a restore could trust a shard for a
+  PG in which it was not in sync. Snapshots now record each PG's in-sync set.
+- A replaced member's shard record stayed in etcd after the member was retired. Its node
+  was down and never removed it, so deleting the volume waited forever (older than 3.1;
+  no earlier test deleted a volume after a node failure). Retiring a member now deletes
+  its shard record, and a volume delete drops records of nodes that are no longer members.
+- A restored volume hashed segments with its own new uuid, so some segments landed in a
+  PG whose members held none of their data and read back as zeros (run 3 of the 5-node
+  test; run 2 passed only because that layout happened to line up). Restored volumes now
+  keep the source's layout key.
+- Node replacement could pick a new member id above 16, which the Nexus cannot track.
+  It now reuses the lowest free id, or only existing members when all 16 are used.

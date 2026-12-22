@@ -84,6 +84,12 @@ struct nx_member {
 	struct nvx_nexus_member m;
 	enum nvx_nexus_member_state state;
 	bool fresh;          /* added empty: all-zero grains need not be copied */
+	/*
+	 * Fresh in this PG, but its shard already serves another PG of the volume (striping):
+	 * it may still hold this PG's data from an earlier membership, so an all-zero grain is
+	 * skipped only if the member reads zero there too.
+	 */
+	bool check_zero;
 	bool all_degraded;   /* every grain of the PG is degraded (bits not expanded yet) */
 	bool exp_pending;    /* expanded bits not durable yet: the header still says "all" */
 	uint64_t degraded;   /* bits set in its track, within this PG's segments */
@@ -103,6 +109,7 @@ struct nx_track {
 
 struct nvx_nexus {
 	uint8_t uuid[16];
+	uint8_t layout[16]; /* segment -> PG hash key (opts->layout_uuid, or uuid) */
 	uint64_t size_blocks;
 	uint32_t pg_count;
 	bool read_only;
@@ -411,7 +418,7 @@ nseg_for(uint64_t size_blocks)
 static uint32_t
 seg_pg(const struct nvx_nexus *n, uint64_t seg)
 {
-	return nvx_nexus_segment_to_pg(n->uuid, seg, n->pg_count);
+	return nvx_nexus_segment_to_pg(n->layout, seg, n->pg_count);
 }
 
 static uint64_t
@@ -1545,6 +1552,12 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 		return -ENOMEM;
 	}
 	memcpy(n->uuid, opts->volume_uuid, sizeof(n->uuid));
+	{
+		static const uint8_t zero[16];
+
+		memcpy(n->layout, memcmp(opts->layout_uuid, zero, 16) ? opts->layout_uuid : opts->volume_uuid,
+		       sizeof(n->layout));
+	}
 	n->size_blocks = opts->size_blocks;
 	n->pg_count = pg_count;
 	n->read_only = opts->read_only;
@@ -1679,11 +1692,17 @@ nvx_nexus_add_member_impl(struct nvx_nexus *n, uint32_t pg, const struct nvx_nex
 	if ((rc = track_ensure(n, m->id))) {
 		return rc;
 	}
+	bool shared = false;
+
+	for (uint32_t q = 0; q < n->pg_count && !shared; q++) {
+		shared = q != pg && find_member(n, q, m->id, NULL);
+	}
 	mem = &p->mem[p->count++];
 	memset(mem, 0, sizeof(*mem));
 	mem->m = *m;
 	mem->state = NVX_NEXUS_REBUILDING;
 	mem->fresh = true;
+	mem->check_zero = shared;
 	mem->all_degraded = true;
 	if (n->persist && n->started) {
 		/*
@@ -2897,7 +2916,7 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 	uint32_t k;
 	struct nx_member *mem = find_member(n, pg, id, &k);
 	struct nx_track *t;
-	uint8_t *buf = NULL;
+	uint8_t *buf = NULL, *cur = NULL;
 	uint64_t *done = NULL;
 	uint32_t budget = max_grains, ndone = 0;
 	uint64_t tg;
@@ -2925,7 +2944,9 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 	}
 	if (mem->degraded && (!(buf = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE)) ||
 			      !(done = malloc((size_t)(budget < mem->degraded ? budget : mem->degraded) *
-					      sizeof(*done))))) {
+					      sizeof(*done))) ||
+			      (mem->fresh && mem->check_zero &&
+			       !(cur = malloc((size_t)NVX_NEXUS_GRAIN_BLOCKS * NVX_BLOCK_SIZE))))) {
 		rc = -ENOMEM;
 		goto out;
 	}
@@ -2949,7 +2970,18 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 				if ((rc = read_chunk(n, pg, lba, cnt, buf, false))) {
 					goto out;
 				}
-				if (mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE)) {
+				bool skip = mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE);
+
+				if (skip && mem->check_zero) {
+					/* Counted first: tests match every read of a rebuilding member. */
+					n->st.rebuild_zero_checks++;
+					if ((rc = m_read(n, mem, lba, cnt, cur))) {
+						rebuild_failed(n, pg, mem);
+						goto out;
+					}
+					skip = all_zero(cur, (size_t)cnt * NVX_BLOCK_SIZE);
+				}
+				if (skip) {
 					n->st.rebuild_zero_skips++;
 				} else if ((rc = m_write(n, mem, lba, cnt, buf, 0))) {
 					rebuild_failed(n, pg, mem);
@@ -2996,6 +3028,7 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 		rc = settle(n);
 	}
 out:
+	free(cur);
 	free(buf);
 	free(done);
 	if (left) {
@@ -3510,14 +3543,33 @@ nvx_nexus_is_fenced(const struct nvx_nexus *n)
  * any PG is OUT (or REBUILDING) in every new PG, and the new PGs' in-sync sets are
  * committed before the new size is published.
  */
+/* Every PG has the same member ids (Phase 2 layout): only then may PGs be added. */
+static bool
+pgs_uniform(struct nvx_nexus *n)
+{
+	for (uint32_t pg = 1; pg < n->pg_count; pg++) {
+		const struct nx_pg *p = &n->pgs[pg];
+
+		if (p->count != n->pgs[0].count) {
+			return false;
+		}
+		for (uint32_t k = 0; k < p->count; k++) {
+			if (!find_member(n, 0, p->mem[k].m.id, NULL)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 static int
-nvx_nexus_grow_impl(struct nvx_nexus *n, uint64_t size_blocks)
+nvx_nexus_grow_impl(struct nvx_nexus *n, uint64_t size_blocks, uint32_t want_pgs)
 {
 	uint32_t pgs;
 	uint64_t nseg;
 	int rc;
 
-	if (!n || size_blocks < n->size_blocks) {
+	if (!n || size_blocks < n->size_blocks || want_pgs > NVX_NEXUS_MAX_PGS) {
 		return -EINVAL;
 	}
 	if (n->fenced) {
@@ -3526,12 +3578,21 @@ nvx_nexus_grow_impl(struct nvx_nexus *n, uint64_t size_blocks)
 	if (n->persist && size_blocks > NVX_NEXUS_MAX_PERSIST_BLOCKS) {
 		return -EFBIG;
 	}
-	pgs = pg_count_from_blocks(size_blocks);
+	pgs = want_pgs ? want_pgs : pg_count_from_blocks(size_blocks);
 	if (pgs < n->pg_count) {
-		pgs = n->pg_count; /* an explicit pg_count from create is never reduced */
+		pgs = n->pg_count; /* the PG count is never reduced */
 	}
 	if (pgs > n->pg_count && n->pgs[0].count == 0) {
 		return -ENODEV;
+	}
+	/*
+	 * New PGs take over about 1/n of the existing segments (Jump Hash) and get PG 0's
+	 * members: correct only if every PG has those members. With per-PG member sets
+	 * (striped volumes, replacements) moved segments would be read from nodes that never
+	 * stored them, so the caller must keep the count (or move the data first).
+	 */
+	if (pgs > n->pg_count && !pgs_uniform(n)) {
+		return -EINVAL;
 	}
 	nseg = nseg_for(size_blocks);
 	if (nseg > n->nseg) {
@@ -3636,6 +3697,12 @@ const uint8_t *
 nvx_nexus_get_uuid(const struct nvx_nexus *n)
 {
 	return n->uuid;
+}
+
+const uint8_t *
+nvx_nexus_get_layout_uuid(const struct nvx_nexus *n)
+{
+	return n->layout;
 }
 
 void
@@ -3759,7 +3826,7 @@ nvx_nexus_remove_member(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 }
 
 int
-nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
+nvx_nexus_grow_pgs(struct nvx_nexus *n, uint64_t size_blocks, uint32_t pg_count)
 {
 	int rc;
 
@@ -3767,9 +3834,15 @@ nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
 		return -EINVAL;
 	}
 	excl_begin(n);
-	rc = nvx_nexus_grow_impl(n, size_blocks);
+	rc = nvx_nexus_grow_impl(n, size_blocks, pg_count);
 	excl_end(n);
 	return rc;
+}
+
+int
+nvx_nexus_grow(struct nvx_nexus *n, uint64_t size_blocks)
+{
+	return nvx_nexus_grow_pgs(n, size_blocks, 0);
 }
 
 int

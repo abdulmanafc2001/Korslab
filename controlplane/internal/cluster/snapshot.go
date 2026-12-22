@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -78,15 +79,25 @@ func (c *Client) CreateSnapshot(ctx context.Context, o CreateSnapshotOpts) (sche
 	if len(members) == 0 {
 		return schema.Snapshot{}, fmt.Errorf("volume %s has no in-sync members in its member table", s.Name)
 	}
+	// Each PG's in-sync set: a member's shard snapshot is only valid for those PGs
+	// (striped volumes, and any PG whose member was replaced).
+	pgInSync := make([][]uint32, len(s.PGs))
+	for pg := range s.PGs {
+		if len(s.PGs[pg].InSync) == 0 {
+			return schema.Snapshot{}, fmt.Errorf("volume %s PG %d has no in-sync member", s.Name, pg)
+		}
+		pgInSync[pg] = slices.Clone(s.PGs[pg].InSync)
+		slices.Sort(pgInSync[pg])
+	}
 	if o.UUID == "" {
 		o.UUID = NewUUID()
 	}
 	snap := schema.Snapshot{
 		UUID: o.UUID, Name: o.Name, SourceUUID: s.UUID, SizeBytes: s.SizeBytes,
-		Members: members, OwnerNode: s.NexusNode, Generation: s.Generation,
+		Members: members, PGCount: s.PGCount, PGInSync: pgInSync, OwnerNode: s.NexusNode, Generation: s.Generation,
 		State: schema.SnapshotCreating, Created: time.Now().UTC().Truncate(time.Second),
 		ApplicationConsistent: o.ApplicationConsistent, HostNode: s.AttachedNode,
-		Encrypted: s.Encrypted, LineageID: s.LineageID,
+		Encrypted: s.Encrypted, LineageID: s.LineageID, LayoutUUID: s.SegmentLayout(),
 	}
 	if o.ApplicationConsistent {
 		snap.Phase = schema.SnapshotPhaseFreezing

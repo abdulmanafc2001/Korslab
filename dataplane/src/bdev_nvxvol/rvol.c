@@ -42,10 +42,13 @@
  *       updates on the write path and a larger re-sync after a Nexus crash
  *       shard = a local nvx_vol volume, trid = "trtype:TCP adrfam:IPv4 traddr:... trsvcid:... subnqn:..."
  *       in_sync absent: a new volume (all members in sync, fresh metadata)
+ *       pg_count: explicit PG count (default: derived from the size, spec 3.1)
  *   nvx_rvol_delete {name}
  *   nvx_rvol_info   {name}   members, per-PG states and degraded grains, committed sets, stats, qos
  *   nvx_rvol_qos    {name, max_iops?, max_bytes_per_sec?, burst_iops?}  change client I/O limits
- *   nvx_rvol_grow   {name, size_mb}  grow every local shard's view and the Nexus online
+ *   nvx_rvol_grow   {name, size_mb, pg_count?}  grow every local shard's view and the Nexus
+ *                                    online; pg_count is the target PG count (never reduced;
+ *                                    adding PGs needs the same members in every PG)
  *   nvx_rvol_freeze {name, timeout_ms?}  stop new client writes and wait for in-flight writes
  *                                    to drain (snapshot I/O barrier); timeout_ms auto-thaws
  *   nvx_rvol_thaw   {name}   lift the write barrier
@@ -126,11 +129,13 @@ struct rv_vol {
 	char *name;
 	struct nvx_nexus *nexus;
 	uint8_t uuid[16];
+	uint8_t layout_uuid[16]; /* segment -> PG hash key; zero: uuid */
 	uint64_t size_blocks;
 	uint32_t pg_count;
+	uint32_t pg_count_req;                   /* create argument, 0 = derive from size */
 	struct rv_member mem[RV_MAX_MEMBERS];
 	uint32_t nmem;
-	struct nvx_nexus_pg_in_sync *committed;  /* per PG; Nexus thread */
+	struct nvx_nexus_pg_in_sync *committed;  /* NVX_NEXUS_MAX_PGS entries; Nexus thread */
 	struct nvx_nexus_pg_in_sync *in_sync;    /* create argument, NULL: new volume */
 	uint32_t in_sync_n;
 	struct nvx_nexus_pg_in_sync *pg_members; /* create argument: assigned members per PG */
@@ -1263,14 +1268,30 @@ rv_create_run(struct rv_req *r)
 	int rc;
 
 	memcpy(o.volume_uuid, v->uuid, sizeof(v->uuid));
+	memcpy(o.layout_uuid, v->layout_uuid, sizeof(v->layout_uuid));
 	v->pg_count = nvx_nexus_pg_count(v->size_blocks * NVX_BLOCK_SIZE);
+	if (v->pg_count_req) {
+		/*
+		 * The control plane's count wins: a striped volume keeps the count it was created
+		 * with when it grows, so it may be below what the size alone would give.
+		 */
+		if (v->pg_count_req > NVX_NEXUS_MAX_PGS) {
+			SPDK_ERRLOG("nvx_rvol %s: pg_count %u is above %u\n", v->name, v->pg_count_req,
+				    NVX_NEXUS_MAX_PGS);
+			r->rc = -EINVAL;
+			return;
+		}
+		v->pg_count = v->pg_count_req;
+	}
+	o.pg_count = v->pg_count;
 	if (v->in_sync && v->in_sync_n != v->pg_count) {
 		SPDK_ERRLOG("nvx_rvol %s: in_sync has %u sets, the volume has %u PGs\n", v->name, v->in_sync_n,
 			    v->pg_count);
 		r->rc = -EINVAL;
 		return;
 	}
-	if (!(v->committed = calloc(v->pg_count, sizeof(*v->committed)))) {
+	/* Sized for the maximum: a grow may add PGs, and their commits land here. */
+	if (!(v->committed = calloc(NVX_NEXUS_MAX_PGS, sizeof(*v->committed)))) {
 		r->rc = -ENOMEM;
 		return;
 	}
@@ -1560,6 +1581,7 @@ struct rpc_create {
 	char *dek;
 	char *key_id;
 	char *uuid;
+	char *layout_uuid;
 	size_t nmem;
 	struct rpc_member mem[RV_MAX_MEMBERS];
 	size_t nsets;
@@ -1577,6 +1599,7 @@ struct rpc_create {
 	uint64_t burst_iops;
 	char *commit_socket;
 	uint64_t generation;
+	uint32_t pg_count;
 };
 
 static int
@@ -1612,6 +1635,7 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"name", offsetof(struct rpc_create, name), spdk_json_decode_string, false},
 	{"size_mb", offsetof(struct rpc_create, size_mb), spdk_json_decode_uint64, false},
 	{"uuid", offsetof(struct rpc_create, uuid), spdk_json_decode_string, true},
+	{"layout_uuid", offsetof(struct rpc_create, layout_uuid), spdk_json_decode_string, true},
 	{"members", offsetof(struct rpc_create, nmem), decode_members, false},
 	{"in_sync", offsetof(struct rpc_create, nsets), decode_sets, true},
 	{"pg_members", offsetof(struct rpc_create, npgm), decode_pg_members, true},
@@ -1624,6 +1648,7 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"burst_iops", offsetof(struct rpc_create, burst_iops), spdk_json_decode_uint64, true},
 	{"commit_socket", offsetof(struct rpc_create, commit_socket), spdk_json_decode_string, true},
 	{"generation", offsetof(struct rpc_create, generation), spdk_json_decode_uint64, true},
+	{"pg_count", offsetof(struct rpc_create, pg_count), spdk_json_decode_uint32, true},
 	{"encrypted", offsetof(struct rpc_create, encrypted), spdk_json_decode_bool, true},
 	{"dek", offsetof(struct rpc_create, dek), spdk_json_decode_string, true},
 	{"key_id", offsetof(struct rpc_create, key_id), spdk_json_decode_string, true},
@@ -1654,6 +1679,7 @@ rpc_create_free(struct rpc_create *c)
 {
 	free(c->name);
 	free(c->uuid);
+	free(c->layout_uuid);
 	free(c->commit_socket);
 	free(c->key_id);
 	if (c->dek) {
@@ -1744,11 +1770,20 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 	} else {
 		uuid_from_name(c->name, v->uuid);
 	}
+	if (c->layout_uuid) {
+		struct spdk_uuid u;
+
+		if (spdk_uuid_parse(&u, c->layout_uuid)) {
+			goto err;
+		}
+		memcpy(v->layout_uuid, &u, sizeof(v->layout_uuid));
+	}
 	v->io_timeout_ms = c->io_timeout_ms;
 	v->no_digest = c->no_digest;
 	v->rebuild_qos_mbps = c->rebuild_qos_mbps;
 	nvx_qos_init(&v->qos, c->max_iops, c->max_bytes_per_sec, c->burst_iops, now_ns());
 	v->generation = c->generation;
+	v->pg_count_req = c->pg_count;
 	v->pr_key = c->generation;      /* fencing key: the etcd generation (spec 10.1) */
 	if (c->commit_socket) {
 		if (!c->generation) {
@@ -1988,6 +2023,8 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "ejections", st.ejections);
 	spdk_json_write_named_uint64(w, "rejoins", st.rejoins);
 	spdk_json_write_named_uint64(w, "rebuild_grains", st.rebuild_grains);
+	spdk_json_write_named_uint64(w, "rebuild_zero_skips", st.rebuild_zero_skips);
+	spdk_json_write_named_uint64(w, "rebuild_zero_checks", st.rebuild_zero_checks);
 	spdk_json_write_named_uint64(w, "rebuild_failures", st.rebuild_failures);
 	spdk_json_write_named_uint64(w, "read_failovers", st.read_failovers);
 	spdk_json_write_named_uint64(w, "read_repairs", st.read_repairs);
@@ -2135,6 +2172,7 @@ SPDK_RPC_REGISTER("nvx_rvol_qos", rpc_nvx_rvol_qos, SPDK_RPC_RUNTIME)
 struct rv_grow_arg {
 	struct spdk_jsonrpc_request *req;
 	uint64_t size_mb;
+	uint32_t pg_count;              /* 0 = derive from the size (uniform PGs only) */
 };
 
 struct rv_resize_msg {
@@ -2177,12 +2215,13 @@ rv_grow_run(struct rv_req *r)
 
 	if (!blocks) {
 		rc = -EINVAL;
-	} else if (blocks < v->size_blocks) {
+	} else if (blocks < v->size_blocks || (a->pg_count && a->pg_count < v->pg_count)) {
 		rc = -EINVAL;
 	} else if (blocks > v->size_blocks) {
-		rc = nvx_nexus_grow(v->nexus, blocks);
+		rc = nvx_nexus_grow_pgs(v->nexus, blocks, a->pg_count);
 		if (!rc) {
 			v->size_blocks = blocks;
+			v->pg_count = nvx_nexus_get_pg_count(v->nexus);
 			for (uint32_t i = 0; i < v->nmem; i++) {
 				if (v->mem[i].shard) {
 					v->mem[i].shard_blocks = blocks + NVX_NEXUS_META_BLOCKS;
@@ -2210,6 +2249,7 @@ rpc_nvx_rvol_grow(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 	static const struct spdk_json_object_decoder dec[] = {
 		{"name", offsetof(struct rpc_create, name), spdk_json_decode_string, false},
 		{"size_mb", offsetof(struct rpc_create, size_mb), spdk_json_decode_uint64, false},
+		{"pg_count", offsetof(struct rpc_create, pg_count), spdk_json_decode_uint32, true},
 	};
 	struct rpc_create c = {};
 	struct rv_vol *v;
@@ -2237,6 +2277,7 @@ rpc_nvx_rvol_grow(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 	}
 	a->req = req;
 	a->size_mb = c.size_mb;
+	a->pg_count = c.pg_count;
 	rv_submit(r, rv_grow_run, rv_create_free, v, a);
 }
 SPDK_RPC_REGISTER("nvx_rvol_grow", rpc_nvx_rvol_grow, SPDK_RPC_RUNTIME)
@@ -2450,10 +2491,10 @@ rv_madd_done(struct rv_req *r)
 {
 	struct rv_madd *a = r->arg;
 
+	if (!a->moved) {
+		rv_member_release(&a->m); /* failed, or an existing connection was reused */
+	}
 	if (r->rc) {
-		if (!a->moved) {
-			rv_member_release(&a->m);
-		}
 		spdk_jsonrpc_send_error_response(a->req, r->rc, spdk_strerror(-r->rc));
 	} else {
 		spdk_jsonrpc_send_bool_response(a->req, true);
@@ -2462,14 +2503,65 @@ rv_madd_done(struct rv_req *r)
 	free(r);
 }
 
+/* Same member target: the same local shard, or the same remote address. */
+static bool
+rv_same_target(const struct rv_member *a, const struct rv_member *b)
+{
+	if (a->shard || b->shard) {
+		return a->shard && b->shard && strcmp(a->shard, b->shard) == 0;
+	}
+	return a->trid && b->trid && strcmp(a->trid, b->trid) == 0;
+}
+
+/* Member id is in some PG of the Nexus (any state). Called with X.vlock held. */
+static bool
+rv_id_in_use(struct rv_vol *v, uint32_t id)
+{
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+
+	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
+		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
+
+		for (int k = 0; k < c; k++) {
+			if (mi[k].id == id) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void
 rv_madd_run(struct rv_req *r)
 {
 	struct rv_madd *a = r->arg;
 	struct rv_vol *v = r->v;
-	struct rv_member *slot;
+	struct rv_member *slot = NULL;
+	bool append = false;
 	uint32_t i;
 	int rc;
+
+	/*
+	 * Already connected for another PG (striped volumes, or a node that replaces a member
+	 * in several PGs): reuse that connection. Never connect a second time first: SPDK
+	 * shares one controller per address within the process, so dropping the duplicate
+	 * would detach the controller the existing member still uses.
+	 */
+	ABT_mutex_lock(X.vlock);
+	for (i = 0; i < v->nmem; i++) {
+		if (v->mem[i].id == a->m.id && rv_same_target(&v->mem[i], &a->m)) {
+			slot = &v->mem[i];
+			rc = a->pg >= v->pg_count ? -EINVAL :
+			     nvx_nexus_add_member(v->nexus, a->pg,
+						  &(struct nvx_nexus_member){ .id = slot->id,
+									      .local = slot->shard != NULL,
+									      .target = slot->t });
+			ABT_mutex_unlock(X.vlock);
+			r->rc = rc; /* done() releases the unconnected claim in a->m */
+			return;
+		}
+	}
+	ABT_mutex_unlock(X.vlock);
 
 	rc = rv_member_connect(v, &a->m);
 	if (rc) {
@@ -2477,21 +2569,41 @@ rv_madd_run(struct rv_req *r)
 		return;
 	}
 	ABT_mutex_lock(X.vlock);
-	if (v->nmem >= RV_MAX_MEMBERS) {
-		rc = -ENOSPC;
-		goto unlock;
-	}
-	for (i = 0; i < v->nmem; i++) {
-		if (v->mem[i].id == a->m.id) {
-			rc = -EEXIST;
-			goto unlock;
-		}
-	}
 	if (a->pg >= v->pg_count) {
 		rc = -EINVAL;
 		goto unlock;
 	}
-	slot = &v->mem[v->nmem];
+	for (i = 0; i < v->nmem; i++) {
+		if (v->mem[i].id != a->m.id) {
+			continue;
+		}
+		if (rv_same_target(&v->mem[i], &a->m)) {
+			/* Added concurrently while we connected: keep both rather than detach. */
+			rc = -EEXIST;
+			a->moved = true; /* leak the duplicate connection instead of breaking the shared one */
+			goto unlock;
+		}
+		if (rv_id_in_use(v, a->m.id)) {
+			rc = -EEXIST;
+			goto unlock;
+		}
+		/*
+		 * The id was retired (in no PG any more) and now names another node: replace the
+		 * stale connection in place. Slots never move: a local shard's target points at
+		 * its slot.
+		 */
+		rv_member_release(&v->mem[i]);
+		slot = &v->mem[i];
+		break;
+	}
+	if (!slot) {
+		if (v->nmem >= RV_MAX_MEMBERS) {
+			rc = -ENOSPC;
+			goto unlock;
+		}
+		slot = &v->mem[v->nmem];
+		append = true;
+	}
 	*slot = a->m;
 	if (slot->shard) {
 		slot->t.ctx = slot;
@@ -2499,21 +2611,26 @@ rv_madd_run(struct rv_req *r)
 			slot->t.pr_acquire = l_pr_acquire;
 		}
 	}
+	a->moved = !append; /* a replaced slot keeps the new connection even if the add fails */
 	rc = nvx_nexus_add_member(v->nexus, a->pg,
 				  &(struct nvx_nexus_member){ .id = slot->id,
 							      .local = slot->shard != NULL,
 							      .target = slot->t });
 	if (rc) {
-		if (slot->shard) {
-			slot->t.ctx = &a->m;
-			if (slot->pr_remote) {
-				slot->t.pr_acquire = NULL;
+		if (append) {
+			if (slot->shard) {
+				slot->t.ctx = &a->m;
+				if (slot->pr_remote) {
+					slot->t.pr_acquire = NULL;
+				}
 			}
+			memset(slot, 0, sizeof(*slot));
 		}
-		memset(slot, 0, sizeof(*slot));
 		goto unlock;
 	}
-	v->nmem++;
+	if (append) {
+		v->nmem++;
+	}
 	a->moved = true;
 unlock:
 	ABT_mutex_unlock(X.vlock);

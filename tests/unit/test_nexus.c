@@ -516,6 +516,12 @@ test_grow(void)
 	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
 	CU_ASSERT_EQUAL(nvx_nexus_grow(n, 20 * GIB), 0);
 	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 7);
+	/* An explicit target count is honoured; a lower one never reduces it. */
+	CU_ASSERT_EQUAL(nvx_nexus_grow_pgs(n, 30 * GIB, 9), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 9);
+	CU_ASSERT_EQUAL(nvx_nexus_grow_pgs(n, 40 * GIB, 3), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), 9);
+	CU_ASSERT_EQUAL(nvx_nexus_grow_pgs(n, 50 * GIB, NVX_NEXUS_MAX_PGS + 1), -EINVAL);
 	nvx_nexus_destroy(n);
 	free(f.data);
 }
@@ -568,6 +574,7 @@ static struct {
 	uint32_t ids[NVX_NEXUS_MAX_PGS][NVX_NEXUS_MAX_MEMBERS];
 	uint32_t cnt[NVX_NEXUS_MAX_PGS];
 	int bad_reads;        /* reads served by a member that is not IN_SYNC */
+	uint64_t check_reads; /* reads of rebuilding members (rebuild stale-data checks) */
 	int empty_commits;
 	uint64_t moff;        /* persist mode: member block of client block 0 */
 	int crash_in;         /* >0: the Nexus dies during that many-th member write */
@@ -789,10 +796,21 @@ rep_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 		return 0;
 	}
 	if (R.n && lba >= R.moff) {
-		uint32_t pg = nvx_nexus_segment_to_pg(nvx_nexus_get_uuid(R.n), (lba - R.moff) / SEG_BLOCKS,
+		uint32_t pg = nvx_nexus_segment_to_pg(nvx_nexus_get_layout_uuid(R.n), (lba - R.moff) / SEG_BLOCKS,
 						      nvx_nexus_get_pg_count(R.n));
 
-		if (state_of(R.n, pg, r->id) != NVX_NEXUS_IN_SYNC) {
+		enum nvx_nexus_member_state st = state_of(R.n, pg, r->id);
+
+		if (st == NVX_NEXUS_REBUILDING) {
+			/* Only the rebuild's stale-data check may read a rebuilding member, and it
+			 * counts every such read before making it. */
+			struct nvx_nexus_stats ns;
+
+			nvx_nexus_get_stats(R.n, &ns);
+			if (++R.check_reads > ns.rebuild_zero_checks) {
+				R.bad_reads++;
+			}
+		} else if (st != NVX_NEXUS_IN_SYNC) {
 			R.bad_reads++;
 		}
 	}
@@ -1622,6 +1640,244 @@ test_repl_read_repair_encrypted(void)
 	nvx_nexus_destroy(n);
 	rep_fini(&r[0]);
 	rep_fini(&r[1]);
+}
+
+/*
+ * Striped layout (Phase 3.1): each PG has its own pair of the four replicas. Writes reach
+ * only their PG's members, reads come back from them, and a grow keeps the PG count:
+ * adding PGs would move segments into PGs whose members never stored them.
+ */
+static void
+test_repl_striped_grow(void)
+{
+	const uint64_t nseg = 8, blocks = nseg * SEG_BLOCKS, grown = 2 * blocks;
+	const uint32_t pgs = 4;
+	struct rep r[4];
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pgs, .commit_in_sync = rep_commit };
+	struct nvx_nexus *n = NULL;
+	uint8_t buf[BS], out[BS];
+
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_init(&r[i], 1 + i, grown);
+	}
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	memset(&R, 0, sizeof(R));
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	for (uint32_t pg = 0; pg < pgs; pg++) {
+		struct nvx_nexus_member m[2] = { rep_member(&r[pg], true), rep_member(&r[(pg + 1) % 4], false) };
+
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, pg, m, 2), 0);
+		R.cnt[pg] = 2;
+		R.ids[pg][0] = m[0].id;
+		R.ids[pg][1] = m[1].id;
+	}
+	R.n = n;
+	for (uint64_t s = 0; s < nseg; s++) {
+		uint64_t lba = s * SEG_BLOCKS + 7;
+		uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, pgs);
+
+		fill_block(buf, lba, 1);
+		CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+		for (uint32_t i = 0; i < 4; i++) {
+			bool member = i == pg || i == (pg + 1) % 4;
+
+			CU_ASSERT_EQUAL(r[i].grain[lba / GB] != NULL, member);
+		}
+		memset(out, 0, sizeof(out));
+		CU_ASSERT_EQUAL(nvx_nexus_read(n, lba, 1, out), 0);
+		CU_ASSERT_EQUAL(memcmp(buf, out, BS), 0);
+	}
+	/* Adding PGs to per-PG member sets is refused and changes nothing. */
+	CU_ASSERT_EQUAL(nvx_nexus_grow_pgs(n, grown, pgs + 1), -EINVAL);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), pgs);
+	CU_ASSERT_EQUAL(nvx_nexus_get_size_blocks(n), blocks);
+	/* Growing with the same count keeps every old segment where it was. */
+	CU_ASSERT_EQUAL(nvx_nexus_grow_pgs(n, grown, pgs), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_get_pg_count(n), pgs);
+	CU_ASSERT_EQUAL(nvx_nexus_get_size_blocks(n), grown);
+	for (uint64_t s = 0; s < 2 * nseg; s++) {
+		uint64_t lba = s * SEG_BLOCKS + 7;
+
+		if (s >= nseg) {
+			fill_block(buf, lba, 2);
+			CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+		} else {
+			fill_block(buf, lba, 1);
+		}
+		memset(out, 0, sizeof(out));
+		CU_ASSERT_EQUAL(nvx_nexus_read(n, lba, 1, out), 0);
+		CU_ASSERT_EQUAL(memcmp(buf, out, BS), 0);
+	}
+	CU_ASSERT_EQUAL(R.bad_reads, 0);
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/*
+ * Striping and restore: a restored volume has a new uuid but its source's per-PG member
+ * sets, so its Nexus must hash segments with the source's layout key. With its own uuid,
+ * some segments would map to a PG whose members never held them and read back zeros.
+ */
+static void
+test_repl_restore_layout(void)
+{
+	const uint64_t nseg = 8, blocks = nseg * SEG_BLOCKS;
+	const uint32_t pgs = 4;
+	struct rep r[4];
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pgs, .commit_in_sync = rep_commit };
+	struct nvx_nexus *n = NULL;
+	uint8_t buf[BS], out[BS], restored[16];
+	bool moved = false;
+
+	/* A restored uuid under which at least one segment changes PG (as in the e2e failure). */
+	memcpy(restored, g_uuid, sizeof(restored));
+	for (uint8_t k = 1; !moved && k; k++) {
+		restored[15] = (uint8_t)(g_uuid[15] ^ k);
+		for (uint64_t s = 0; s < nseg; s++) {
+			moved |= nvx_nexus_segment_to_pg(restored, s, pgs) != nvx_nexus_segment_to_pg(g_uuid, s, pgs);
+		}
+	}
+	CU_ASSERT_FATAL(moved);
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_init(&r[i], 1 + i, blocks);
+	}
+	/* The source volume writes every segment to its PG's two members only. */
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	for (int pass = 0; pass < 2; pass++) {
+		memset(&R, 0, sizeof(R));
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+		for (uint32_t pg = 0; pg < pgs; pg++) {
+			struct nvx_nexus_member m[2] = { rep_member(&r[pg], true), rep_member(&r[(pg + 1) % 4], false) };
+
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, pg, m, 2), 0);
+			R.cnt[pg] = 2;
+			R.ids[pg][0] = m[0].id;
+			R.ids[pg][1] = m[1].id;
+		}
+		R.n = n;
+		CU_ASSERT_EQUAL(memcmp(nvx_nexus_get_layout_uuid(n), g_uuid, 16), 0);
+		CU_ASSERT_EQUAL(memcmp(nvx_nexus_get_uuid(n), pass ? restored : g_uuid, 16), 0);
+		for (uint64_t s = 0; s < nseg; s++) {
+			uint64_t lba = s * SEG_BLOCKS + 7;
+
+			fill_block(buf, lba, 1);
+			if (pass == 0) {
+				CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+			}
+			memset(out, 0, sizeof(out));
+			CU_ASSERT_EQUAL(nvx_nexus_read(n, lba, 1, out), 0);
+			CU_ASSERT_EQUAL(memcmp(buf, out, BS), 0);
+		}
+		/* A new write of the restored volume reaches the source PG's members only. */
+		if (pass == 1) {
+			for (uint64_t s = 0; s < nseg; s++) {
+				uint64_t lba = s * SEG_BLOCKS + 3 * GB;
+				uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, pgs);
+
+				fill_block(buf, lba, 2);
+				CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+				for (uint32_t i = 0; i < 4; i++) {
+					CU_ASSERT_EQUAL(r[i].grain[lba / GB] != NULL, i == pg || i == (pg + 1) % 4);
+				}
+			}
+		}
+		CU_ASSERT_EQUAL(R.bad_reads, 0);
+		nvx_nexus_destroy(n);
+		n = NULL;
+		/* Pass 1: the restored volume, new uuid, source layout key, same shards. */
+		memcpy(o.volume_uuid, restored, sizeof(restored));
+		memcpy(o.layout_uuid, g_uuid, sizeof(g_uuid));
+	}
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/*
+ * Striping: a member that already serves PG 1 joins PG 0. Its shard may still hold PG 0
+ * data from an earlier membership, so a grain that is zero on the in-sync copies must not
+ * be skipped while the joining copy holds stale bytes there. A brand-new member still
+ * skips zero grains without reading.
+ */
+static void
+test_repl_shared_member_stale(void)
+{
+	const uint64_t blocks = 8 * SEG_BLOCKS;
+	struct rep r[4];
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = 2, .commit_in_sync = rep_commit };
+	struct nvx_nexus *n = NULL;
+	struct nvx_nexus_stats st;
+	uint8_t buf[BS], junk[BS], zero[BS] = { 0 }, out[BS];
+	uint64_t seg0 = UINT64_MAX, seg1 = UINT64_MAX, left = 1, checks;
+
+	for (uint64_t s = 0; s < 8; s++) {
+		uint32_t pg = nvx_nexus_segment_to_pg(g_uuid, s, 2);
+
+		if (pg == 0 && seg0 == UINT64_MAX) {
+			seg0 = s;
+		} else if (pg == 1 && seg1 == UINT64_MAX) {
+			seg1 = s;
+		}
+	}
+	CU_ASSERT_FATAL(seg0 != UINT64_MAX && seg1 != UINT64_MAX);
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_init(&r[i], 1 + i, blocks);
+	}
+	memcpy(o.volume_uuid, g_uuid, sizeof(g_uuid));
+	memset(&R, 0, sizeof(R));
+	CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&n, &o), 0);
+	{
+		struct nvx_nexus_member m0[2] = { rep_member(&r[0], true), rep_member(&r[1], false) };
+		struct nvx_nexus_member m1[2] = { rep_member(&r[1], false), rep_member(&r[2], false) };
+
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, 0, m0, 2), 0);
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_members(n, 1, m1, 2), 0);
+		R.cnt[0] = R.cnt[1] = 2;
+		R.ids[0][0] = 1, R.ids[0][1] = 2, R.ids[1][0] = 2, R.ids[1][1] = 3;
+	}
+	R.n = n;
+	const uint64_t la = seg0 * SEG_BLOCKS + 3 * GB, lb = seg0 * SEG_BLOCKS + 9 * GB;
+
+	fill_block(buf, la, 1);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, la, 1, buf, 0), 0);
+	fill_block(junk, lb, 99);
+	rep_put(&r[2], lb, 1, junk); /* stale PG 0 data left on member 3's shard */
+	rep_put(&r[2], la, 1, junk);
+
+	struct nvx_nexus_member m = rep_member(&r[2], false);
+
+	CU_ASSERT_EQUAL(nvx_nexus_add_member(n, 0, &m), 0);
+	while (left) {
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_rebuild(n, 0, 3, 1000, &left), 0);
+	}
+	CU_ASSERT_EQUAL(state_of(n, 0, 3), NVX_NEXUS_IN_SYNC);
+	rep_get(&r[2], lb, 1, out);
+	CU_ASSERT_EQUAL(memcmp(out, zero, BS), 0);
+	rep_get(&r[2], la, 1, out);
+	CU_ASSERT_EQUAL(memcmp(out, buf, BS), 0);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], seg0 * SEG_BLOCKS, SEG_BLOCKS));
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_TRUE(st.rebuild_zero_checks > 0);
+	CU_ASSERT_EQUAL(st.rebuild_zero_checks, R.check_reads);
+	checks = st.rebuild_zero_checks;
+
+	/* A member new to the volume skips zero grains without reading them. */
+	m = rep_member(&r[3], false);
+	left = 1;
+	CU_ASSERT_EQUAL(nvx_nexus_add_member(n, 1, &m), 0);
+	while (left) {
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_rebuild(n, 1, 4, 1000, &left), 0);
+	}
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.rebuild_zero_checks, checks);
+	CU_ASSERT_TRUE(rep_equal(&r[1], &r[3], seg1 * SEG_BLOCKS, SEG_BLOCKS));
+	CU_ASSERT_EQUAL(R.bad_reads, 0);
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 4; i++) {
+		rep_fini(&r[i]);
+	}
 }
 
 /* A new empty member copies every non-zero grain of its PG; zero grains are skipped. */
@@ -3421,6 +3677,9 @@ main(void)
 	CU_add_test(s, "replication: read failover from the local member", test_repl_read_failover);
 	CU_add_test(s, "replication: read repair from an in-sync peer", test_repl_read_repair);
 	CU_add_test(s, "encryption: read repair copies ciphertext", test_repl_read_repair_encrypted);
+	CU_add_test(s, "striping: per-PG members, grow keeps the PG count", test_repl_striped_grow);
+	CU_add_test(s, "striping: shared member never keeps stale data", test_repl_shared_member_stale);
+	CU_add_test(s, "striping: a restored volume keeps its source's segment layout", test_repl_restore_layout);
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
 	CU_add_test(s, "replication: remote members get writes in parallel", test_repl_async_fanout);

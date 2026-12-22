@@ -31,7 +31,7 @@ in the I/O path. The control plane is written in Go and keeps the cluster state 
 > **Status:** Korslab is under active development and not yet production ready.
 > Single-node storage (Phase 1) and replicated block storage with CSI (Phase 2) are
 > complete, so the v1.0 feature set is in place; it has not yet been proven on production
-> hardware and workloads. Distribution and RWX (Phase 3) are next.
+> hardware and workloads. Phase 3 (distribution and RWX) has started: striped volumes are done.
 > See the [roadmap](docs/ROADMAP.md).
 
 ## Key features

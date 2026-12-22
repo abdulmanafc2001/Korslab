@@ -94,20 +94,20 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Detailed in [phase3-plan.md](phase3-plan.md); 3.1 is next.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1 is done, 3.2 is next.
 
-| Step | What |
-|---|---|
-| 3.1 | Striped volumes over many placement groups (Jump Hash) |
-| 3.2 | Parallel rebuild across nodes |
-| 3.3 | Make-before-break rebalancer |
-| 3.4 | Distributed (crash-consistent) snapshots across placement groups |
-| 3.5 | HA NFS-Ganesha gateway over block (RWX) |
-| 3.6 | NVMe-oF over RDMA |
-| 3.7 | TLS 1.3 PSK on NVMe/TCP |
-| 3.8 | iSCSI target |
-| 3.9 | Async WAL replication to a second site |
-| 3.10 | Prometheus telemetry |
+| Step | What | Status |
+|---|---|---|
+| 3.1 | Striped volumes over many placement groups (Jump Hash) | ✅ |
+| 3.2 | Parallel rebuild across nodes | ⬜ |
+| 3.3 | Make-before-break rebalancer | ⬜ |
+| 3.4 | Distributed (crash-consistent) snapshots across placement groups | ⬜ |
+| 3.5 | HA NFS-Ganesha gateway over block (RWX) | ⬜ |
+| 3.6 | NVMe-oF over RDMA | ⬜ |
+| 3.7 | TLS 1.3 PSK on NVMe/TCP | ⬜ |
+| 3.8 | iSCSI target | ⬜ |
+| 3.9 | Async WAL replication to a second site | ⬜ |
+| 3.10 | Prometheus telemetry | ⬜ |
 
 ### Phase 4: Tiering, erasure coding, HDD GC, native RWX ⬜
 

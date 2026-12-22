@@ -16,6 +16,7 @@ metadata:
 provisioner: csi.korslab.io
 parameters:
   replicas: "3"
+  # pg_count: "8"   # optional: stripe even small volumes over more nodes (minimum PGs)
 reclaimPolicy: Delete
 allowVolumeExpansion: true
 volumeBindingMode: WaitForFirstConsumer

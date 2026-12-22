@@ -26,6 +26,8 @@ func parseRvolCreate(args []string) (cluster.CreateVolumeOpts, error) {
 	maxBW := fs.Uint64("max-bw-mbps", 0, "volume bandwidth limit in MB/s (0 = unlimited)")
 	burst := fs.Uint64("burst-iops", 0, "IOPS burst bucket depth (0 = one second of --max-iops)")
 	encrypted := fs.Bool("encrypted", false, "encrypt data at rest (requires --kek-file on create)")
+	snapshot := fs.String("snapshot", "", "restore this snapshot (name or uuid)")
+	pgCount := fs.Uint("pg-count", 0, "placement groups, striped over the nodes (default: 1 per 64 GiB; up to 256)")
 	if err := fs.Parse(args); err != nil {
 		return cluster.CreateVolumeOpts{}, err
 	}
@@ -42,7 +44,7 @@ func parseRvolCreate(args []string) (cluster.CreateVolumeOpts, error) {
 	}
 	return cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
 		NexusNode: *nexus, QoS: schema.QoS{MaxIOPS: *maxIOPS, MaxBytesPerSec: bps, BurstIOPS: *burst},
-		Encrypted: *encrypted}, nil
+		Encrypted: *encrypted, PGCount: uint32(*pgCount), SourceSnapshot: *snapshot}, nil
 }
 
 func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
@@ -183,14 +185,20 @@ func rvolList(ctx context.Context, c *cluster.Client, asJSON bool) error {
 	return w.Flush()
 }
 
-// inSyncSummary is "3/3" when every PG has every member in sync, else the smallest
-// count over the PGs ("2/3").
+// inSyncSummary is "3/3" when every PG has all its members in sync, else the PG with
+// the fewest in-sync members ("2/3"). With striping each PG has its own members.
 func inSyncSummary(s cluster.VolumeState) string {
-	low := len(s.Members)
-	for _, p := range s.PGs {
-		low = min(low, len(p.InSync))
+	low, of := -1, 0
+	for i := range s.PGs {
+		in, all := len(s.PGs[i].InSync), len(s.PGMembers(&s.PGs[i]))
+		if low < 0 || in*max(of, 1) < low*max(all, 1) {
+			low, of = in, all
+		}
 	}
-	return fmt.Sprintf("%d/%d", low, len(s.Members))
+	if low < 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%d/%d", low, of)
 }
 
 func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
@@ -221,10 +229,13 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "\nMEMBER\tNODE\tSHARD\tIN_SYNC_PGS\tTRID")
 	for _, m := range s.Members {
-		n := 0
-		for _, p := range s.PGs {
-			if slices.Contains(p.InSync, m.ID) {
+		n, of := 0, 0
+		for i := range s.PGs {
+			if slices.Contains(s.PGs[i].InSync, m.ID) {
 				n++
+			}
+			if slices.Contains(s.PGMembers(&s.PGs[i]), m.ID) {
+				of++
 			}
 		}
 		sh, ok := shard[m.ID]
@@ -232,18 +243,22 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 		if ok && sh.Ready {
 			state = "ready"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%d/%d\t%s\n", m.ID, m.Node, state, n, len(s.PGs), dash(sh.Trid))
+		fmt.Fprintf(w, "%d\t%s\t%s\t%d/%d\t%s\n", m.ID, m.Node, state, n, of, dash(sh.Trid))
 	}
 	w.Flush()
-	fmt.Println("\nPG  IN_SYNC  EPOCH")
-	for pg, p := range s.PGs {
-		ids := make([]string, len(p.InSync))
-		for i, id := range p.InSync {
-			ids[i] = fmt.Sprint(id)
-		}
-		fmt.Printf("%-3d {%s}  %d\n", pg, strings.Join(ids, ","), p.Epoch)
+	fmt.Println("\nPG  MEMBERS  IN_SYNC  EPOCH")
+	for pg := range s.PGs {
+		fmt.Printf("%-3d {%s}  {%s}  %d\n", pg, joinIDs(s.PGMembers(&s.PGs[pg])), joinIDs(s.PGs[pg].InSync), s.PGs[pg].Epoch)
 	}
 	return nil
+}
+
+func joinIDs(ids []uint32) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = fmt.Sprint(id)
+	}
+	return strings.Join(parts, ",")
 }
 
 func rvolDelete(ctx context.Context, c *cluster.Client, args []string) error {
@@ -275,5 +290,75 @@ func rvolMove(ctx context.Context, c *cluster.Client, args []string) error {
 		return err
 	}
 	fmt.Printf("volume %s: nexus on %s, generation %d (the old Nexus is fenced)\n", v.Name, v.NexusNode, v.Generation)
+	return nil
+}
+
+func rvolExpand(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	if len(args) != 2 {
+		return fmt.Errorf("rvol expand needs a name or uuid and a size")
+	}
+	size, err := parseSize(args[1])
+	if err != nil {
+		return err
+	}
+	v, err := c.ExpandVolume(ctx, args[0], size)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(v)
+	}
+	fmt.Printf("volume %s: %d MiB, %d PG(s) (the Nexus agent grows the shards and the Nexus)\n",
+		v.Name, v.SizeBytes>>20, v.PGCount)
+	return nil
+}
+
+func rvolSnapshot(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	fs := flag.NewFlagSet("rvol snapshot", flag.ContinueOnError)
+	vol := fs.String("volume", "", "source volume (name or uuid)")
+	name := fs.String("name", "", "snapshot name")
+	wait := fs.Duration("wait", 2*time.Minute, "wait this long for the snapshot to be ready (0: do not wait)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *vol == "" || *name == "" {
+		return fmt.Errorf("rvol snapshot needs --volume and --name")
+	}
+	snap, err := c.CreateSnapshot(ctx, cluster.CreateSnapshotOpts{Name: *name, SourceRef: *vol})
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(*wait)
+	for *wait > 0 && snap.State == schema.SnapshotCreating {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("snapshot %s still %s after %s", snap.Name, snap.State, *wait)
+		}
+		time.Sleep(200 * time.Millisecond)
+		st, err := c.GetSnapshot(ctx, snap.UUID)
+		if err != nil {
+			return err
+		}
+		snap = st.Snapshot
+	}
+	if snap.State == schema.SnapshotFailed {
+		return fmt.Errorf("snapshot %s failed: %s", snap.Name, snap.Error)
+	}
+	if asJSON {
+		return printJSON(snap)
+	}
+	fmt.Printf("snapshot %s (%s) of %s: %s, %d PG(s) over %d member(s)\n", snap.Name, snap.UUID, *vol, snap.State,
+		snap.PGCount, len(snap.Members))
+	return nil
+}
+
+func rvolSnapshotDelete(ctx context.Context, c *cluster.Client, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: korsctl rvol snapshot-delete NAME|UUID")
+	}
+	snap, err := c.DeleteSnapshot(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("snapshot %s (%s) %s\n", snap.Name, snap.UUID, snap.State)
 	return nil
 }

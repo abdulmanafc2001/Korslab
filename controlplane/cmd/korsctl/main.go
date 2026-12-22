@@ -44,16 +44,24 @@ commands:
   placement show --size SIZE   show how a volume would be spread (dry run)
            [--replicas N] [--volume UUID]
 
-  rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE]
+  rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE] [--pg-count N]
               [--encrypted] [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
-                               create a replicated volume in etcd: members placed with HRW
-                               (one per rack), the agents build shards and start the Nexus
+              [--snapshot SNAP]
+                               create a replicated volume in etcd: each PG placed on its own
+                               nodes with HRW (one per rack, striped over up to 16 nodes);
+                               --snapshot restores a snapshot's layout and data. The agents
+                               build shards and start the Nexus
   rvol list                    replicated volumes: state, generation, nexus node, in sync
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
   rvol qos NAME|UUID [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
                                show or set per-volume IOPS/bandwidth limits (0 = unlimited)
   rvol lease NAME|UUID         show the active Nexus node's QoS rate lease
   rvol delete NAME|UUID        delete (the agents tear the volume down)
+  rvol expand NAME|UUID SIZE   grow online (a striped volume keeps its PG count)
+  rvol snapshot --volume NAME|UUID --name SNAP [--wait DURATION]
+                               crash-consistent snapshot of every PG; waits until ready
+  rvol snapshot-delete NAME|UUID
+                               delete a snapshot (the agents remove it on every node)
   rvol move NAME|UUID --to NODE
                                fail the Nexus over to NODE: new generation; the old Nexus is
                                fenced (etcd refuses its commits, the shards its I/O)
@@ -184,6 +192,12 @@ func main() {
 		err = rvolLease(ctx, c, *jsonOut, args[2:])
 	case "rvol delete":
 		err = rvolDelete(ctx, c, args[2:])
+	case "rvol expand":
+		err = rvolExpand(ctx, c, *jsonOut, args[2:])
+	case "rvol snapshot":
+		err = rvolSnapshot(ctx, c, *jsonOut, args[2:])
+	case "rvol snapshot-delete":
+		err = rvolSnapshotDelete(ctx, c, args[2:])
 	case "rvol move":
 		err = rvolMove(ctx, c, args[2:])
 	case "key rewrap":
@@ -235,6 +249,7 @@ func placementShow(ctx context.Context, c *cluster.Client, args []string) error 
 	size := fs.String("size", "", "volume size, e.g. 500GiB, 1TiB")
 	replicas := fs.Int("replicas", 3, "copies per PG")
 	vol := fs.String("volume", "00000000-0000-0000-0000-000000000001", "volume uuid")
+	pgCount := fs.Uint("pg-count", 0, "placement groups (default: 1 per 64 GiB)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -257,24 +272,33 @@ func placementShow(ctx context.Context, c *cluster.Client, args []string) error 
 		return err
 	}
 	pgs := placement.PGCount(bytes)
-	fmt.Printf("volume %s, %s -> %d PG(s) of up to 64 GiB, %d replicas, %d eligible nodes\n\n",
-		*vol, *size, pgs, *replicas, len(cand))
+	if *pgCount != 0 {
+		pgs = uint32(*pgCount)
+	}
+	layout, err := m.PlaceVolume([]byte(*vol), pgs, *replicas, cluster.MaxMembers)
+	if err != nil {
+		return fmt.Errorf("%w (need %d up+in nodes)", err, *replicas)
+	}
+	fmt.Printf("volume %s, %s -> %d PG(s), %d replicas, %d eligible nodes, striped over %d\n\n",
+		*vol, *size, pgs, *replicas, len(cand), len(layout.Nodes))
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "PG\tMEMBERS (first = preferred read)\tNOTE")
 	perNode := map[string]int{}
-	for pg := uint32(0); pg < pgs; pg++ {
-		res, err := m.Place(placement.PGKey([]byte(*vol), pg), *replicas)
-		if err != nil {
-			return fmt.Errorf("pg %d: %w (need %d up+in nodes)", pg, err, *replicas)
-		}
+	for pg, members := range layout.PGs {
 		note := ""
-		if res.Degraded {
-			note = "PLACEMENT_DEGRADED: fewer racks than replicas"
-		}
-		for _, id := range res.Members {
+		racks := map[string]bool{}
+		for _, id := range members {
 			perNode[id]++
+			for _, n := range cand {
+				if n.ID == id {
+					if racks[n.Rack] {
+						note = "PLACEMENT_DEGRADED: fewer racks than replicas"
+					}
+					racks[n.Rack] = true
+				}
+			}
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\n", pg, strings.Join(res.Members, ", "), note)
+		fmt.Fprintf(w, "%d\t%s\t%s\n", pg, strings.Join(members, ", "), note)
 	}
 	w.Flush()
 	fmt.Println("\nreplicas per node:")

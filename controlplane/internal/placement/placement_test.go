@@ -244,3 +244,113 @@ func TestSegmentToPGParityWithC(t *testing.T) {
 		}
 	}
 }
+
+func stripeNodes(n, racks int) []Node {
+	var nodes []Node
+	for i := 0; i < n; i++ {
+		nodes = append(nodes, Node{ID: fmt.Sprintf("node-%02d", i), Rack: fmt.Sprintf("rack-%d", i%racks), Weight: 1})
+	}
+	return nodes
+}
+
+// Phase 3.1: PGs of one volume spread over many nodes, each PG keeps r distinct nodes in
+// distinct racks, and the result is deterministic.
+func TestPlaceVolumeStripes(t *testing.T) {
+	nodes := stripeNodes(8, 4)
+	rack := map[string]string{}
+	for _, n := range nodes {
+		rack[n.ID] = n.Rack
+	}
+	m, err := NewMap(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uuid := []byte("3f9a5c1e-6b2d-4e8f-9a7c-0d1e2f3a4b5c")
+	l, err := m.PlaceVolume(uuid, 16, 3, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Degraded {
+		t.Fatal("4 racks for 3 replicas must not be degraded")
+	}
+	perNode := map[string]int{}
+	for pg, set := range l.PGs {
+		if len(set) != 3 {
+			t.Fatalf("PG %d has %d members", pg, len(set))
+		}
+		racks := map[string]bool{}
+		for _, n := range set {
+			if racks[rack[n]] {
+				t.Fatalf("PG %d puts two members in %s: %v", pg, rack[n], set)
+			}
+			racks[rack[n]] = true
+			perNode[n]++
+		}
+		// Each PG is exactly what Place gives for it within the stripe set.
+		want, _ := m.Place(PGKey(uuid, uint32(pg)), 3)
+		if fmt.Sprint(want.Members) != fmt.Sprint(set) {
+			t.Fatalf("PG %d: %v, Place gives %v", pg, set, want.Members)
+		}
+	}
+	if len(perNode) < 6 || len(l.Nodes) != len(perNode) {
+		t.Fatalf("volume uses %d nodes (%v), want at least 6 of 8", len(perNode), perNode)
+	}
+	// Nodes lists first appearances in PG order.
+	seen := map[string]bool{}
+	var order []string
+	for _, set := range l.PGs {
+		for _, n := range set {
+			if !seen[n] {
+				seen[n] = true
+				order = append(order, n)
+			}
+		}
+	}
+	if fmt.Sprint(order) != fmt.Sprint(l.Nodes) {
+		t.Fatalf("Nodes %v, want %v", l.Nodes, order)
+	}
+	again, _ := m.PlaceVolume(uuid, 16, 3, 16)
+	if fmt.Sprint(again) != fmt.Sprint(l) {
+		t.Fatal("PlaceVolume is not deterministic")
+	}
+}
+
+// A volume uses at most maxNodes nodes, spread over racks, however large the cluster.
+func TestPlaceVolumeNodeCap(t *testing.T) {
+	m, _ := NewMap(stripeNodes(40, 4))
+	for v := 0; v < 50; v++ {
+		uuid := []byte(fmt.Sprintf("vol-%d", v))
+		set := m.StripeSet(VolumeKey(uuid), 16)
+		if len(set) != 16 {
+			t.Fatalf("stripe set has %d nodes", len(set))
+		}
+		racks := map[string]int{}
+		for _, n := range set {
+			racks[n.Rack]++
+		}
+		for r, c := range racks {
+			if c != 4 {
+				t.Fatalf("volume %d: rack %s has %d of 16 nodes, want 4", v, r, c)
+			}
+		}
+		l, err := m.PlaceVolume(uuid, 256, 3, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(l.Nodes) > 16 {
+			t.Fatalf("volume %d uses %d nodes", v, len(l.Nodes))
+		}
+	}
+	// Fewer nodes than the cap: every node is used; fewer than r: error.
+	small, _ := NewMap(stripeNodes(3, 3))
+	l, err := small.PlaceVolume([]byte("v"), 4, 3, 16)
+	if err != nil || len(l.Nodes) != 3 {
+		t.Fatalf("3-node layout %v, %v", l, err)
+	}
+	if _, err := small.PlaceVolume([]byte("v"), 4, 4, 16); err == nil {
+		t.Fatal("4 replicas on 3 nodes must fail")
+	}
+	if _, err := small.PlaceVolume([]byte("v"), 0, 3, 16); err == nil {
+		t.Fatal("0 PGs must fail")
+	}
+}

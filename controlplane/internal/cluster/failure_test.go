@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -94,6 +95,9 @@ func TestNodeFailureGraceReplacementAndFinalize(t *testing.T) {
 	if victim.ID == 0 {
 		t.Fatal("no non-nexus member")
 	}
+	if err := c.PutShard(ctx, v.UUID, schema.Shard{Node: victim.Node, ID: victim.ID, Trid: "t", Ready: true}); err != nil {
+		t.Fatal(err)
+	}
 	hbs[victim.Node].stop()
 	waitFor(t, "victim node down", func() bool {
 		ns, _ := status(t, c, victim.Node)
@@ -161,6 +165,31 @@ func TestNodeFailureGraceReplacementAndFinalize(t *testing.T) {
 	}
 	if s.MemberNode(victim.ID) != "" || s.MemberNode(pm.ID) == "" {
 		t.Fatalf("volume members after cleanup: %+v", s.Members)
+	}
+	// The retired member's shard record goes with it: its node is down and would never
+	// remove the record itself, so a later delete would wait forever.
+	for _, sh := range s.Shards {
+		if sh.Node == victim.Node {
+			t.Fatalf("retired member's shard record left behind: %+v", sh)
+		}
+	}
+	// A record left by an earlier version is dropped when the volume is deleted.
+	if err := c.PutShard(ctx, v.UUID, schema.Shard{Node: victim.Node, ID: victim.ID, Trid: "t", Ready: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PutShard(ctx, v.UUID, schema.Shard{Node: s.MemberNode(pm.ID), ID: pm.ID, Trid: "t", Ready: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DeleteVolume(ctx, v.UUID); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range s.Members {
+		if err := c.RemoveShard(ctx, v.UUID, m.Node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.GetVolume(ctx, v.UUID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("volume after every member removed its shard: %v, want ErrNotFound", err)
 	}
 }
 

@@ -340,3 +340,44 @@ func TestControllerSnapshotRestoreDelete(t *testing.T) {
 		t.Fatalf("idempotent delete snapshot: %v", err)
 	}
 }
+
+// StorageClass pg_count (Phase 3.1): a minimum PG count, raised to the default for large
+// volumes; invalid values are rejected.
+func TestControllerPGCountParam(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, ctrl, _ := upCSICluster(t, 4)
+	simulateAgents(t, ctx, c)
+
+	for _, tc := range []struct {
+		name  string
+		size  uint64
+		param string
+		want  uint32
+	}{
+		{"pvc-pg-small", 100 << 20, "4", 4},
+		{"pvc-pg-large", 300 << 30, "2", 5}, // default for 300 GiB is 5
+		{"pvc-pg-none", 100 << 20, "", 1},
+	} {
+		params := map[string]string{"replicas": "2"}
+		if tc.param != "" {
+			params["pg_count"] = tc.param
+		}
+		if _, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: tc.name,
+			CapacityRange: &csi.CapacityRange{RequiredBytes: int64(tc.size)}, Parameters: params}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		st, err := c.GetVolume(ctx, tc.name)
+		if err != nil || st.PGCount != tc.want || len(st.PGs) != int(tc.want) {
+			t.Fatalf("%s: pg_count %d, %v (want %d)", tc.name, st.PGCount, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"0", "257", "x"} {
+		_, err := ctrl.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-pg-bad",
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 100 << 20},
+			Parameters:    map[string]string{"replicas": "2", "pg_count": bad}})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("pg_count %q: %v, want InvalidArgument", bad, err)
+		}
+	}
+}

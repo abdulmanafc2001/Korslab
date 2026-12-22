@@ -15,6 +15,7 @@ import (
 
 	"korslab/controlplane/internal/agent"
 	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/placement"
 	"korslab/controlplane/internal/schema"
 )
 
@@ -90,6 +91,20 @@ func (c *Controller) replicas(params map[string]string) (int, error) {
 		return 0, status.Errorf(codes.InvalidArgument, "replicas %q must be an integer 1-%d", s, cluster.MaxMembers)
 	}
 	return n, nil
+}
+
+// pgCountParam is the StorageClass "pg_count" (Phase 3.1): the minimum number of PGs
+// to stripe a volume over; 0 (absent) keeps the default of one per 64 GiB.
+func pgCountParam(params map[string]string) (uint32, error) {
+	s := params["pg_count"]
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n < 1 || n > cluster.MaxPGs {
+		return 0, status.Errorf(codes.InvalidArgument, "pg_count %q must be an integer 1-%d", s, cluster.MaxPGs)
+	}
+	return uint32(n), nil
 }
 
 func parseQoSParam(params map[string]string, key string) (uint64, error) {
@@ -187,6 +202,10 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if err != nil {
 		return nil, err
 	}
+	pgCount, err := pgCountParam(req.GetParameters())
+	if err != nil {
+		return nil, err
+	}
 
 	srcSnapUUID := ""
 	wantEncrypted := encSet && encReq
@@ -230,9 +249,15 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		return nil, mapErr(err, "get volume")
 	}
 
+	if srcSnapUUID != "" {
+		pgCount = 0 // a restore keeps the snapshot's PG layout
+	} else if pgCount != 0 {
+		// A StorageClass serves every size: its pg_count is a minimum, never below the default.
+		pgCount = max(pgCount, placement.PGCount(size))
+	}
 	v, err := c.C.CreateVolume(ctx, cluster.CreateVolumeOpts{
 		Name: req.GetName(), SizeBytes: size, Replicas: replicas, SourceSnapshot: srcSnapUUID, QoS: qos,
-		Encrypted: wantEncrypted,
+		Encrypted: wantEncrypted, PGCount: pgCount,
 	})
 	if err != nil {
 		if errors.Is(err, cluster.ErrExists) {

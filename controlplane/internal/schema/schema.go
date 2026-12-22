@@ -58,8 +58,9 @@ type Member struct {
 	Node string `json:"node"`
 }
 
-// Volume is /korslab/v1/volumes/<uuid> (spec 5.3). In Phase 2 every PG of a volume has
-// the same member set; per-PG sets (striping over different nodes) come in Phase 3.
+// Volume is /korslab/v1/volumes/<uuid> (spec 5.3). Members lists every node that hosts
+// at least one PG; each PG record has its own member and in-sync sets (Phase 3.1
+// striping: PGs of one volume are placed on different nodes).
 //
 // Generation is the fencing token: a Nexus claims the volume by incrementing it, and
 // every in-sync change it commits is conditioned on the value it claimed. A Nexus that
@@ -86,6 +87,10 @@ type Volume struct {
 	// SourceSnapshot is set when this volume is restored from a snapshot; each member
 	// clones its local shard snapshot instead of creating an empty shard.
 	SourceSnapshot string `json:"source_snapshot,omitempty"`
+	// LayoutUUID (Phase 3.1) keys the segment -> PG hash; empty means UUID. A restored
+	// volume inherits its snapshot source's layout key: its per-PG member sets are the
+	// source's, so each segment must map to the same PG to find its data.
+	LayoutUUID string `json:"layout_uuid,omitempty"`
 	// AppliedSizeBytes is the size the Nexus has actually grown to (online expansion).
 	AppliedSizeBytes uint64 `json:"applied_size_bytes,omitempty"`
 
@@ -126,7 +131,25 @@ func (q QoS) Validate() error {
 	return nil
 }
 
-// MemberNode returns the node of member id, or "".
+// SegmentLayout returns the key of the volume's segment -> PG hash.
+func (v *Volume) SegmentLayout() string {
+	if v.LayoutUUID != "" {
+		return v.LayoutUUID
+	}
+	return v.UUID
+}
+
+// MemberID returns the member id of node, or 0 if the node is not a member.
+func (v *Volume) MemberID(node string) uint32 {
+	for _, m := range v.Members {
+		if m.Node == node {
+			return m.ID
+		}
+	}
+	return 0
+}
+
+// MemberNode returns the node of member id, or "" if the volume has no such member.
 func (v *Volume) MemberNode(id uint32) string {
 	for _, m := range v.Members {
 		if m.ID == id {
@@ -230,12 +253,20 @@ const SnapshotPhaseSnapshotting = "snapshotting"
 
 // Snapshot is /korslab/v1/snapshots/<uuid>. Members is the in-sync member layout at
 // snapshot time; restoring clones the local snapshot on each of those nodes.
+//
+// PGInSync (Phase 3.1) is each PG's in-sync member ids at snapshot time: a member's
+// shard snapshot is trusted only for the PGs it was in sync for. Empty (snapshots from
+// before 3.1) means every member in every PG. PGCount is the source's PG count.
 type Snapshot struct {
-	UUID       string    `json:"uuid"`
-	Name       string    `json:"name"`
-	SourceUUID string    `json:"source_uuid"`
-	SizeBytes  uint64    `json:"size_bytes"`
-	Members    []Member  `json:"members"`
+	UUID       string     `json:"uuid"`
+	Name       string     `json:"name"`
+	SourceUUID string     `json:"source_uuid"`
+	SizeBytes  uint64     `json:"size_bytes"`
+	Members    []Member   `json:"members"`
+	PGCount    uint32     `json:"pg_count,omitempty"`
+	PGInSync   [][]uint32 `json:"pg_in_sync,omitempty"`
+	// LayoutUUID is the source's segment -> PG hash key (empty: SourceUUID).
+	LayoutUUID string    `json:"layout_uuid,omitempty"`
 	OwnerNode  string    `json:"owner_node,omitempty"`
 	Generation uint64    `json:"generation,omitempty"`
 	Phase      string    `json:"phase,omitempty"`

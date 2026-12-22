@@ -1030,6 +1030,10 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		pgMembers[pg] = slices.Clone(s.PGMembers(&s.PGs[pg]))
 	}
 	params["pg_members"] = pgMembers
+	if v.LayoutUUID != "" {
+		params["layout_uuid"] = v.LayoutUUID
+	}
+	params["pg_count"] = len(s.PGs)
 	if cv.Initialized {
 		sets := make([][]uint32, len(s.PGs))
 		for pg, p := range s.PGs {
@@ -1073,7 +1077,10 @@ func (a *Agent) reconcileExpansion(ctx context.Context, l *local, v schema.Volum
 			}
 		}
 	}
-	if err := l.dp.Call("nvx_rvol_grow", map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20}, nil); err != nil {
+	// The PG count is explicit: a striped volume keeps its count as it grows (see
+	// cluster.ExpandVolume), and the data plane must not derive one from the size.
+	if err := l.dp.Call("nvx_rvol_grow", map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20,
+		"pg_count": v.PGCount}, nil); err != nil {
 		return fmt.Errorf("nvx_rvol_grow: %w", err)
 	}
 	if err := a.C.MarkExpanded(ctx, v.UUID, v.SizeBytes); err != nil {

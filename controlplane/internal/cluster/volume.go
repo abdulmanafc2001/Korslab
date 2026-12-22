@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -28,8 +29,64 @@ var (
 	ErrAttached = errors.New("volume is attached to another node")
 )
 
-// MaxMembers is the data plane's member limit per volume (NVX_NEXUS_MAX_MEMBERS).
+// MaxMembers is the data plane's member limit per volume (NVX_NEXUS_MAX_TRACKED, ids
+// 1..16): a striped volume uses at most this many nodes.
 const MaxMembers = 16
+
+// MaxPGs is the data plane's PG limit per volume (NVX_NEXUS_MAX_PGS).
+const MaxPGs = 256
+
+// uniformSets reports whether every PG has the same member ids (the Phase 2 layout).
+// Only then may a volume gain PGs: Jump Hash moves existing segments into new PGs, which
+// get the same members, so the data is already there.
+func uniformSets(sets [][]uint32) bool {
+	for _, s := range sets[min(1, len(sets)):] {
+		if len(s) != len(sets[0]) {
+			return false
+		}
+		for _, id := range s {
+			if !slices.Contains(sets[0], id) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// snapshotPGSets returns the PG member sets of a volume restored from snap with the
+// given size: the snapshot's per-PG in-sync sets (every member in every PG for
+// snapshots taken before Phase 3.1). Uniform sets may grow to the size's PG count;
+// per-PG sets keep the snapshot's count.
+func snapshotPGSets(snap *schema.Snapshot, ids []uint32, size uint64) ([][]uint32, error) {
+	want := placement.PGCount(size)
+	var sets [][]uint32
+	if len(snap.PGInSync) == 0 {
+		for pg := uint32(0); pg < want; pg++ {
+			sets = append(sets, slices.Clone(ids))
+		}
+		return sets, nil
+	}
+	if snap.PGCount != 0 && int(snap.PGCount) != len(snap.PGInSync) {
+		return nil, fmt.Errorf("snapshot %s records %d PG sets for %d PGs", snap.Name, len(snap.PGInSync), snap.PGCount)
+	}
+	for pg, set := range snap.PGInSync {
+		if len(set) == 0 {
+			return nil, fmt.Errorf("snapshot %s has no in-sync member for PG %d", snap.Name, pg)
+		}
+		for _, id := range set {
+			if !slices.Contains(ids, id) {
+				return nil, fmt.Errorf("snapshot %s PG %d names member %d outside its member table", snap.Name, pg, id)
+			}
+		}
+		sets = append(sets, slices.Clone(set))
+	}
+	if uniformSets(sets) {
+		for uint32(len(sets)) < want {
+			sets = append(sets, slices.Clone(sets[0]))
+		}
+	}
+	return sets, nil
+}
 
 // CreateVolumeOpts are the inputs of CreateVolume.
 type CreateVolumeOpts struct {
@@ -41,6 +98,10 @@ type CreateVolumeOpts struct {
 	SourceSnapshot string // empty: a new empty volume; else clone the snapshot's shard copies
 	QoS            schema.QoS
 	Encrypted      bool // encrypt at rest; a restored snapshot inherits its source lineage
+	// PGCount overrides the spec's PG count (1 per 64 GiB) for a new volume: from that
+	// count up to 256. More PGs stripe a small volume over more nodes. 0: the default.
+	// Not allowed with SourceSnapshot (a restore keeps the snapshot's layout).
+	PGCount uint32
 }
 
 // NewUUID returns a random RFC 4122 version 4 UUID.
@@ -52,9 +113,10 @@ func NewUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// CreateVolume places the volume on Replicas eligible nodes (up and admin "in") with
-// HRW and writes the volume, its name and its PG records in one transaction. Every PG
-// starts with all members in sync. Phase 2: every PG gets PG 0's member set.
+// CreateVolume places the volume's PGs on eligible nodes (up and admin "in"): each PG
+// gets Replicas nodes by weighted HRW within the volume's stripe set of at most
+// MaxMembers nodes (Phase 3.1), and the volume, its name and its PG records are written
+// in one transaction. Every PG starts with all its members in sync.
 // With SourceSnapshot the members are the snapshot's in-sync member layout and each
 // member agent clones its local shard snapshot when it creates the new shard.
 func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.Volume, error) {
@@ -139,49 +201,84 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	var members []schema.Member
 	var replicas int
 	var pgCount uint32
+	var pgSets [][]uint32 // each PG's member ids, also its initial in-sync set
+	degraded := false
 	if snap != nil {
+		if o.PGCount != 0 {
+			return schema.Volume{}, fmt.Errorf("pg count cannot be set when restoring a snapshot")
+		}
 		members = slices.Clone(snap.Members)
 		if len(members) == 0 || len(members) > MaxMembers {
 			return schema.Volume{}, fmt.Errorf("snapshot %s has %d members (1-%d supported)", snap.Name, len(members), MaxMembers)
 		}
 		seenNode := map[string]bool{}
-		for _, m := range members {
+		ids := make([]uint32, len(members))
+		for i, m := range members {
 			if m.Node == "" || seenNode[m.Node] {
 				return schema.Volume{}, fmt.Errorf("snapshot %s has an invalid member layout", snap.Name)
 			}
 			seenNode[m.Node] = true
+			ids[i] = m.ID
 		}
-		replicas = len(members)
-		pgCount = placement.PGCount(o.SizeBytes)
+		pgSets, err = snapshotPGSets(snap, ids, o.SizeBytes)
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		pgCount = uint32(len(pgSets))
+		for _, set := range pgSets {
+			replicas = max(replicas, len(set))
+		}
 	} else {
+		pgCount = placement.PGCount(o.SizeBytes)
+		if o.PGCount != 0 {
+			if o.PGCount < pgCount || o.PGCount > MaxPGs {
+				return schema.Volume{}, fmt.Errorf("pg count %d is outside %d-%d for %d bytes", o.PGCount, pgCount, MaxPGs, o.SizeBytes)
+			}
+			pgCount = o.PGCount
+		}
 		m, err := placement.NewMap(cand)
 		if err != nil {
 			return schema.Volume{}, err
 		}
-		res, err := m.Place(placement.PGKey([]byte(o.UUID), 0), o.Replicas)
+		layout, err := m.PlaceVolume([]byte(o.UUID), pgCount, o.Replicas, MaxMembers)
 		if err != nil {
 			return schema.Volume{}, fmt.Errorf("%w: %d eligible (up and in), %d needed", err, len(cand), o.Replicas)
 		}
-		for i, node := range res.Members {
+		id := map[string]uint32{}
+		for i, node := range layout.Nodes {
+			id[node] = uint32(i + 1)
 			members = append(members, schema.Member{ID: uint32(i + 1), Node: node})
 		}
+		pgSets = make([][]uint32, pgCount)
+		for pg, nodes := range layout.PGs {
+			for _, node := range nodes {
+				pgSets[pg] = append(pgSets[pg], id[node])
+			}
+		}
 		replicas = o.Replicas
-		pgCount = placement.PGCount(o.SizeBytes)
+		degraded = layout.Degraded
 	}
 	if o.NexusNode == "" {
-		if snap != nil {
-			for _, m := range members {
-				if up[m.Node] {
-					o.NexusNode = m.Node
-					break
+		// The member hosting the most PGs serves the most reads locally.
+		best, bestN := "", 0
+		for _, m := range members {
+			if !up[m.Node] {
+				continue
+			}
+			n := 0
+			for _, set := range pgSets {
+				if slices.Contains(set, m.ID) {
+					n++
 				}
 			}
-			if o.NexusNode == "" {
-				return schema.Volume{}, fmt.Errorf("no snapshot member is up and in")
+			if n > bestN {
+				best, bestN = m.Node, n
 			}
-		} else {
-			o.NexusNode = members[0].Node
 		}
+		if best == "" {
+			return schema.Volume{}, fmt.Errorf("no volume member is up and in")
+		}
+		o.NexusNode = best
 	} else if !up[o.NexusNode] {
 		return schema.Volume{}, fmt.Errorf("nexus node %q is not up and in", o.NexusNode)
 	}
@@ -189,22 +286,24 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 		UUID: o.UUID, Name: o.Name, SizeBytes: o.SizeBytes, Replicas: replicas,
 		PGCount: pgCount, Members: members, NexusNode: o.NexusNode, State: schema.VolCreating,
 		Created: time.Now().UTC().Truncate(time.Second), AppliedSizeBytes: o.SizeBytes,
-		Encrypted: encrypted, LineageID: lineageID,
+		Encrypted: encrypted, LineageID: lineageID, Degraded: degraded,
 	}
 	if snap != nil {
 		v.SourceSnapshot = snap.UUID
+		// Same segment -> PG mapping as the source, whose per-PG sets the volume copies.
+		v.LayoutUUID = snap.LayoutUUID
+		if v.LayoutUUID == "" {
+			v.LayoutUUID = snap.SourceUUID
+		}
 	}
 	v.SetQoS(o.QoS)
-	ids := make([]uint32, len(members))
-	for i, m := range members {
-		ids[i] = m.ID
-	}
 	ops := []clientv3.Op{
 		clientv3.OpPut(schema.NameKey(v.Name), v.UUID),
 		clientv3.OpPut(schema.VolumeKey(v.UUID), mustJSON(v)),
 	}
 	for pg := uint32(0); pg < v.PGCount; pg++ {
-		ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg), mustJSON(schema.PG{Members: slices.Clone(ids), InSync: slices.Clone(ids)})))
+		ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg),
+			mustJSON(schema.PG{Members: slices.Clone(pgSets[pg]), InSync: slices.Clone(pgSets[pg])})))
 	}
 	cmps := []clientv3.Cmp{
 		clientv3.Compare(clientv3.CreateRevision(schema.NameKey(v.Name)), "=", 0),
@@ -457,36 +556,79 @@ func (c *Client) ExpandVolume(ctx context.Context, ref string, size uint64) (sch
 	if size == s.SizeBytes {
 		return s.Volume, nil
 	}
-	var extendFrom uint32
-	return c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+	return c.expandVolume(ctx, s.UUID, size)
+}
+
+// expandVolume raises the size in one transaction with the PG records it read, so a
+// concurrent member change (replacement, finalize) forces a re-read. PGs are added only
+// when every PG has the same members and none is pending (see uniformSets); a striped
+// volume keeps its PG count and the new segments spread over its existing PGs.
+func (c *Client) expandVolume(ctx context.Context, uuid string, size uint64) (schema.Volume, error) {
+	key := schema.VolumeKey(uuid)
+	for {
+		get, err := c.etcd.Get(ctx, key)
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		if len(get.Kvs) == 0 {
+			return schema.Volume{}, fmt.Errorf("%s: %w", uuid, ErrNotFound)
+		}
+		var v schema.Volume
+		if err := json.Unmarshal(get.Kvs[0].Value, &v); err != nil {
+			return schema.Volume{}, err
+		}
 		if v.State == schema.VolDeleting {
-			return fmt.Errorf("volume %s is being deleted", v.Name)
+			return schema.Volume{}, fmt.Errorf("volume %s is being deleted", v.Name)
 		}
 		if size < v.SizeBytes {
-			return fmt.Errorf("cannot shrink volume %s from %d to %d", v.Name, v.SizeBytes, size)
+			return schema.Volume{}, fmt.Errorf("cannot shrink volume %s from %d to %d", v.Name, v.SizeBytes, size)
+		}
+		pgs, err := c.etcd.Get(ctx, schema.PGsPrefix(uuid), clientv3.WithPrefix())
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", get.Kvs[0].ModRevision)}
+		sets := make([][]uint32, v.PGCount)
+		pending := false
+		for _, kv := range pgs.Kvs {
+			var n uint32
+			if _, err := fmt.Sscanf(schema.IDFromKey(string(kv.Key)), "%d", &n); err != nil || n >= v.PGCount {
+				continue
+			}
+			var p schema.PG
+			if err := json.Unmarshal(kv.Value, &p); err != nil {
+				return schema.Volume{}, err
+			}
+			sets[n] = v.PGMembers(&p)
+			pending = pending || len(p.Pending) != 0
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kv.Key)), "=", kv.ModRevision))
+		}
+		for pg := range sets {
+			if sets[pg] == nil {
+				return schema.Volume{}, fmt.Errorf("volume %s has no record for PG %d", v.Name, pg)
+			}
 		}
 		if v.AppliedSizeBytes == 0 {
 			v.AppliedSizeBytes = v.SizeBytes
 		}
-		extendFrom = v.PGCount
+		extendFrom := v.PGCount
 		v.SizeBytes = size
-		v.PGCount = placement.PGCount(size)
-		return nil
-	}, func(v *schema.Volume) []clientv3.Op {
-		if extendFrom >= v.PGCount {
-			return nil
+		if !pending && uniformSets(sets) {
+			v.PGCount = max(v.PGCount, placement.PGCount(size))
 		}
-		ids := make([]uint32, len(v.Members))
-		for i, m := range v.Members {
-			ids[i] = m.ID
-		}
-		ops := make([]clientv3.Op, 0, v.PGCount-extendFrom)
+		ops := []clientv3.Op{clientv3.OpPut(key, mustJSON(v))}
 		for pg := extendFrom; pg < v.PGCount; pg++ {
 			ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg),
-				mustJSON(schema.PG{Members: slices.Clone(ids), InSync: slices.Clone(ids)})))
+				mustJSON(schema.PG{Members: slices.Clone(sets[0]), InSync: slices.Clone(sets[0])})))
 		}
-		return ops
-	})
+		txn, err := c.etcd.Txn(ctx).If(cmps...).Then(ops...).Commit()
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		if txn.Succeeded {
+			return v, nil
+		}
+	}
 }
 
 // MarkExpanded records the size the Nexus has actually reached (after every in-sync
@@ -603,6 +745,29 @@ func (c *Client) DeleteVolume(ctx context.Context, ref string) (schema.Volume, e
 	return v, c.finishDelete(ctx, s.UUID)
 }
 
+// dropOrphanShards deletes the shard records of nodes that are no longer members of v: a
+// replaced member whose node stayed down never removes its own record, and a deleting
+// volume would otherwise wait for it forever. Should such a node come back, its agent
+// finds no member id for itself and drops the local shard.
+func (c *Client) dropOrphanShards(ctx context.Context, v *schema.Volume) error {
+	sh, err := c.etcd.Get(ctx, schema.ShardsPrefix(v.UUID), clientv3.WithPrefix())
+	if err != nil {
+		return err
+	}
+	for _, kv := range sh.Kvs {
+		node := strings.TrimPrefix(string(kv.Key), schema.ShardsPrefix(v.UUID))
+		if v.MemberID(node) != 0 {
+			continue
+		}
+		if _, err := c.etcd.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(string(kv.Key)), "=", kv.ModRevision)).
+			Then(clientv3.OpDelete(string(kv.Key))).Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RemoveShard drops node's shard record of a volume being deleted, and the volume's
 // records once no shard is left.
 func (c *Client) RemoveShard(ctx context.Context, uuid, node string) error {
@@ -621,6 +786,9 @@ func (c *Client) finishDelete(ctx context.Context, uuid string) error {
 	}
 	var v schema.Volume
 	if err := json.Unmarshal(get.Kvs[0].Value, &v); err != nil || v.State != schema.VolDeleting {
+		return err
+	}
+	if err := c.dropOrphanShards(ctx, &v); err != nil {
 		return err
 	}
 	sh, err := c.etcd.Get(ctx, schema.ShardsPrefix(uuid), clientv3.WithPrefix(), clientv3.WithCountOnly())

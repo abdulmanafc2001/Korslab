@@ -53,20 +53,17 @@ func TestVolumeCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Members) != 3 || v.PGCount != 2 || v.State != schema.VolCreating || v.Generation != 0 {
-		t.Fatalf("volume %+v: want 3 members, 2 PGs (100 GiB), creating, generation 0", v)
+	if v.PGCount != 2 || v.State != schema.VolCreating || v.Generation != 0 || len(v.Members) < 3 {
+		t.Fatalf("volume %+v: want 2 PGs (100 GiB) over at least 3 members, creating, generation 0", v)
 	}
-	if v.NexusNode != v.Members[0].Node {
-		t.Fatalf("nexus node %s: want the first member %s", v.NexusNode, v.Members[0].Node)
-	}
-	racks := map[string]bool{}
+	nodes := map[string]bool{}
 	for i, m := range v.Members {
 		if m.ID != uint32(i+1) {
-			t.Fatalf("member ids %+v: want 1..3", v.Members)
+			t.Fatalf("member ids %+v: want 1..%d", v.Members, len(v.Members))
 		}
-		racks[m.Node] = true
+		nodes[m.Node] = true
 	}
-	if len(racks) != 3 {
+	if len(nodes) != len(v.Members) {
 		t.Fatalf("members %+v share a node", v.Members)
 	}
 	s, err := c.GetVolume(ctx, "vol1")
@@ -76,10 +73,32 @@ func TestVolumeCreate(t *testing.T) {
 	if s.UUID != v.UUID || len(s.PGs) != 2 {
 		t.Fatalf("get by name: %+v", s)
 	}
+	// Each PG has its own 3 members (striping), all in sync; every member hosts a PG and
+	// the Nexus runs on a member hosting the most PGs.
+	hosted := map[uint32]int{}
 	for pg, p := range s.PGs {
-		if !slices.Equal(p.InSync, []uint32{1, 2, 3}) {
-			t.Fatalf("PG %d in-sync %v: want every member", pg, p.InSync)
+		if len(p.Members) != 3 || !slices.Equal(p.InSync, p.Members) {
+			t.Fatalf("PG %d members %v in-sync %v: want 3, all in sync", pg, p.Members, p.InSync)
 		}
+		seen := map[string]bool{}
+		for _, id := range p.Members {
+			n := v.MemberNode(id)
+			if n == "" || seen[n] {
+				t.Fatalf("PG %d members %v: unknown or repeated node", pg, p.Members)
+			}
+			seen[n] = true
+			hosted[id]++
+		}
+	}
+	most := 0
+	for _, m := range v.Members {
+		if hosted[m.ID] == 0 {
+			t.Fatalf("member %d hosts no PG", m.ID)
+		}
+		most = max(most, hosted[m.ID])
+	}
+	if hosted[v.MemberID(v.NexusNode)] != most {
+		t.Fatalf("nexus on %s hosts %d PGs, the most is %d", v.NexusNode, hosted[v.MemberID(v.NexusNode)], most)
 	}
 	if _, err := c.GetVolume(ctx, v.UUID); err != nil {
 		t.Fatalf("get by uuid: %v", err)

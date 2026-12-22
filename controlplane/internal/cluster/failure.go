@@ -506,9 +506,13 @@ func (c *Client) maybeAddReplacement(ctx context.Context, s *pgSnapshot, uuid st
 				exclude[mn] = true
 			}
 		}
+		// With every member id taken (a striped volume uses at most MaxMembers nodes),
+		// the replacement must be a node the volume already uses.
+		full := freeMemberID(&s.v) == 0
 		var cands []placement.Node
 		for _, nn := range nodes {
-			if nn.Up && nn.Admin == schema.AdminIn && nn.WeightTB > 0 && !exclude[nn.ID] {
+			if nn.Up && nn.Admin == schema.AdminIn && nn.WeightTB > 0 && !exclude[nn.ID] &&
+				(!full || s.v.MemberID(nn.ID) != 0) {
 				cands = append(cands, placement.Node{ID: nn.ID, Rack: nn.Rack, Weight: nn.WeightTB})
 			}
 		}
@@ -565,24 +569,13 @@ func (c *Client) addPendingReplacement(ctx context.Context, s *pgSnapshot, pg ui
 			return false, 0, nil
 		}
 	}
-	var id uint32
-	for _, m := range s.v.Members {
-		if m.Node == target {
-			id = m.ID
-			break
-		}
-	}
+	id := s.v.MemberID(target)
 	v := s.v
 	if id == 0 {
-		var maxID uint32
-		for _, m := range v.Members {
-			maxID = max(maxID, m.ID)
-		}
-		if maxID >= MaxMembers {
+		if id = freeMemberID(&v); id == 0 {
 			return false, 0, nil
 		}
-		id = maxID + 1
-		v.Members = append(v.Members, schema.Member{ID: id, Node: target})
+		v.Members = append(slices.Clone(v.Members), schema.Member{ID: id, Node: target})
 	}
 	p := s.p
 	p.Members = slices.Clone(members)
@@ -630,19 +623,28 @@ func (c *Client) cleanupVolumeMembers(ctx context.Context, uuid string) error {
 		if !explicit {
 			return nil
 		}
-		changed := false
+		var removed []string
 		v := s.Volume
 		v.Members = slices.DeleteFunc(slices.Clone(v.Members), func(m schema.Member) bool {
 			if referenced[m.ID] {
 				return false
 			}
-			changed = true
+			removed = append(removed, m.Node)
 			return true
 		})
-		if !changed {
+		if len(removed) == 0 {
 			return nil
 		}
-		ok, err := c.casVolumeAt(ctx, &v, s.Rev)
+		// The removed members' shard records go with them (unless the node is still a
+		// member under another id): a node that stays down never removes its own record,
+		// and the volume could otherwise never finish deleting.
+		var drop []clientv3.Op
+		for _, node := range removed {
+			if v.MemberID(node) == 0 {
+				drop = append(drop, clientv3.OpDelete(schema.ShardKey(uuid, node)))
+			}
+		}
+		ok, err := c.casVolumeAt(ctx, &v, s.Rev, drop...)
 		if err != nil {
 			return err
 		}
@@ -652,13 +654,25 @@ func (c *Client) cleanupVolumeMembers(ctx context.Context, uuid string) error {
 	}
 }
 
-func (c *Client) casVolumeAt(ctx context.Context, v *schema.Volume, rev int64) (bool, error) {
+func (c *Client) casVolumeAt(ctx context.Context, v *schema.Volume, rev int64, extra ...clientv3.Op) (bool, error) {
 	key := schema.VolumeKey(v.UUID)
 	txn, err := c.etcd.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
-		Then(clientv3.OpPut(key, mustJSON(v))).Commit()
+		Then(append([]clientv3.Op{clientv3.OpPut(key, mustJSON(v))}, extra...)...).Commit()
 	if err != nil {
 		return false, err
 	}
 	return txn.Succeeded, nil
+}
+
+// freeMemberID returns the lowest member id (1..MaxMembers) the volume does not use, or
+// 0 if all are taken. Ids of members cleaned up after a replacement are reused, so a
+// volume never runs out of ids while it has fewer than MaxMembers members.
+func freeMemberID(v *schema.Volume) uint32 {
+	for id := uint32(1); id <= MaxMembers; id++ {
+		if v.MemberNode(id) == "" {
+			return id
+		}
+	}
+	return 0
 }
