@@ -20,6 +20,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 |---|---|---|---|
 | 3.1 ✅ | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
 | 3.2 ✅ | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
+| 3.2a | **Node resource footprint**: measure the data plane's real hugepage and RAM use on dev-22 at idle and under load; make the buffer pools named, sized settings with defaults near 2 GiB of hugepages per node (1 GiB for small nodes); add CPU, memory and hugepage requests to the Kubernetes node pod; correct the spec's "at least 4 GB per node" | a storage node fits in about 2 GiB of hugepages and 3-4 GB of RAM in total, as Mayastor does | measured hugepage use reported by a script; all suites pass at the new defaults with real hugepages |
 | 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
 | 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
 | 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
@@ -232,3 +233,22 @@ Two full dev-22 runs passed after these fixes. `make e2e-rebuild` measured 5.9 a
 6.1 MB/s with one rebuild at a time and 10.5 and 11.3 MB/s with up to eight (5 to 6
 copying at once, cap 8 MB/s per target node): the gain is bounded by the Nexus node's
 path, as noted under Known limit.
+
+## 3.2a detail: node resource footprint
+
+The spec (12.2) budgets about 12 MB of hugepages per TB for the extent table plus "at
+least 4 GB per node" of I/O buffer pools. That 4 GB is not measured: every test already
+runs each data plane in 1 GiB (`-s 1024 --no-huge`), and SPDK's default buffer pools are a
+few hundred MB. A 20 TB node needs about 240 MB for the extent table.
+
+- Measure: hugepage and RSS use of `korslab-dataplane` on dev-22, idle and under fio
+  load (many volumes, rebuild running), with real hugepages (`NVX_HUGE=1`).
+- Settings: buffer pool sizes (SPDK iobuf, NVMe-oF transport shared buffers, journal and
+  metadata buffers) as named data plane options with documented defaults; target
+  about 2 GiB of hugepages per node, 1 GiB for small nodes.
+- Kubernetes: CPU, memory and `hugepages-2Mi` requests and limits in
+  `deploy/kubernetes/node.yaml` (today it sets none).
+- Docs: replace the spec's 4 GB line and add a sizing table to the user guide
+  (hugepages = base + about 12 MB per TB).
+- Check: all suites pass with real hugepages at the new defaults; throughput with the
+  smaller pools reported next to the old numbers.

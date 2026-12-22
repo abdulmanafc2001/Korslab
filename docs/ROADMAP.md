@@ -100,6 +100,7 @@ Detailed in [phase3-plan.md](phase3-plan.md); 3.1 and 3.2 are done.
 |---|---|---|
 | 3.1 | Striped volumes over many placement groups (Jump Hash) | ✅ |
 | 3.2 | Parallel rebuild across nodes | ✅ |
+| 3.2a | Node resource footprint: measure and cut hugepages/RAM to about 2 GiB per node | ⬜ |
 | 3.3 | Make-before-break rebalancer | ⬜ |
 | 3.4 | Distributed (crash-consistent) snapshots across placement groups | ⬜ |
 | 3.5 | HA NFS-Ganesha gateway over block (RWX) | ⬜ |
