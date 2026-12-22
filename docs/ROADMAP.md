@@ -32,7 +32,7 @@ These are estimates of work, not dates.
 | Release | Contents | State |
 |---|---|---|
 | **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export, TRIM, background flattening, degraded open | ✅ done |
-| **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | 🟡 most of it done; dead-disk handling left |
+| **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | ✅ done |
 | **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ✅ done |
 | **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics | ⬜ |
 | **v2.5** direct client | Phase 5: libnexus, vhost-user-blk and ublk, live migration, OpenStack / Proxmox integration, ANA standby Nexus | ⬜ |
