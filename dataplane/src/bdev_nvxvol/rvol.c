@@ -1440,7 +1440,9 @@ rv_create_run(struct rv_req *r)
 		.pr_key = v->pr_key,
 		.xts_key = v->encrypted ? v->dek : NULL,
 	};
-	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
+	/* One per distinct volume member: a striped volume spreads over up to RV_MAX_MEMBERS
+	 * nodes, while each PG holds at most NVX_NEXUS_MAX_MEMBERS of them. */
+	struct nvx_nexus_member m[RV_MAX_MEMBERS];
 	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
 	int rc;
 
@@ -1471,6 +1473,10 @@ rv_create_run(struct rv_req *r)
 	if (!(v->committed = calloc(NVX_NEXUS_MAX_PGS, sizeof(*v->committed)))) {
 		r->rc = -ENOMEM;
 		return;
+	}
+	if (v->nmem > RV_MAX_MEMBERS) {
+		r->rc = -EINVAL;
+		goto fail;
 	}
 	for (uint32_t i = 0; i < v->nmem; i++) {
 		struct rv_member *mm = &v->mem[i];

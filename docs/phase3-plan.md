@@ -21,6 +21,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 | 3.1 ✅ | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
 | 3.2 ✅ | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
 | 3.2a | **Node resource footprint**: measure the data plane's real hugepage and RAM use on dev-22 at idle and under load; make the buffer pools named, sized settings with defaults near 2 GiB of hugepages per node (1 GiB for small nodes); add CPU, memory and hugepage requests to the Kubernetes node pod; correct the spec's "at least 4 GB per node" | a storage node fits in about 2 GiB of hugepages and 3-4 GB of RAM in total, as Mayastor does | measured hugepage use reported by a script; all suites pass at the new defaults with real hugepages |
+| 3.2b | **Real 3-node benchmark through CSI**: install Korslab with `deploy/kubernetes` on 3 real nodes with dedicated disks (NVMe, SSD or HDD) and real hugepages; provision PVCs from the StorageClass and run fio from application pods (raw block and ext4/xfs) over the kernel NVMe/TCP path; report IOPS, bandwidth and p50/p99 latency for 1 and 3 replicas, striped and not, plus rebuild speed after a node loss; same profiles on the bare disk and on Mayastor on the same hardware | spec 12.1 performance gate: real numbers a user would see, against a known baseline | `scripts/bench-k8s.sh` writes a JSON result and a table; results and hardware recorded in `docs/benchmarks.md` |
 | 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
 | 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
 | 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
@@ -215,7 +216,7 @@ about 1.05 TB at a throttled 500 MB/s, which takes about 35 minutes.
 - Go tests: progress records are written and removed; `korsctl` formatting; limits hold
   with many PGs of striped volumes.
 - `scripts/test-rebuild.sh` (`make e2e-rebuild`): six nodes; a striped volume with R = 2
-  and 16 PGs, filled with data; kill a member node; after the grace period its PGs
+  and 32 PGs, filled with data, at most 2 rebuilds into one node; kill a member node; after the grace period its PGs
   rebuild onto at least three different nodes, at least two at the same time (seen in
   the progress records); data reads back intact; the total rebuild rate is reported, and
   compared with `--rebuild-parallel 1` on the same layout.
@@ -229,10 +230,19 @@ about 1.05 TB at a throttled 500 MB/s, which takes about 35 minutes.
 - The two new C tests assumed Argobots was still running, but the concurrent crash model
   finalizes it when it ends; each test now starts and stops it itself.
 
-Two full dev-22 runs passed after these fixes. `make e2e-rebuild` measured 5.9 and
-6.1 MB/s with one rebuild at a time and 10.5 and 11.3 MB/s with up to eight (5 to 6
-copying at once, cap 8 MB/s per target node): the gain is bounded by the Nexus node's
-path, as noted under Known limit.
+- The first version of the checks was weaker than this plan: the e2e test used five
+  nodes and accepted two target nodes, and no Go test drove the limits with many PGs.
+  Closing that gap (`TestRebuildLimitsManyStripedPGs`: 8 nodes, 3 striped volumes of
+  16 PGs, limits 1 in / 2 out; the e2e test on six nodes, ≥3 targets) found a bug older
+  than 3.2: `rv_create_run` sized its member list for one PG's members (5) but filled
+  it with every member of the volume (up to 16), so creating a striped volume over six
+  or more nodes overwrote the stack and crashed the Nexus node. It is now sized
+  `RV_MAX_MEMBERS` and checked.
+
+Two full dev-22 runs passed after the first fixes, and two more after closing the gaps.
+In the six-node `make e2e-rebuild` (last two runs) one rebuild at a time gave 5.0 and
+4.9 MB/s; up to eight at once, onto five nodes, gave 13.4 and 16.2 MB/s (cap 8 MB/s per
+target node): the gain is bounded by the Nexus node's path, as noted under Known limit.
 
 ## 3.2a detail: node resource footprint
 
@@ -252,3 +262,36 @@ few hundred MB. A 20 TB node needs about 240 MB for the extent table.
   (hugepages = base + about 12 MB per TB).
 - Check: all suites pass with real hugepages at the new defaults; throughput with the
   smaller pools reported next to the old numbers.
+
+## 3.2b detail: real 3-node benchmark through CSI
+
+All numbers so far come from RAM disks inside one test pod (`--no-huge`, all nodes on
+one machine). They prove correctness, not speed. Spec 12.1 asks for fio 4 KB random
+read/write QD1 latency and QD128 IOPS against a Mayastor baseline on identical hardware.
+
+- Hardware: 3 real nodes, each with at least one dedicated disk that Korslab may wipe
+  (NVMe, SATA/SAS SSD or HDD: every tier works; the disk type is recorded with the
+  results), 2 GiB of hugepages and a 10/25 GbE link between them. Not dev-22's existing
+  disks: those are never touched, so the nodes and disks must be set aside first.
+- Known limit to measure first: pool disks are still opened as kernel block devices
+  and read/written with blocking `pread`/`pwrite` (no `O_DIRECT`) on one worker thread
+  per pool (`dataplane/src/format/blkdev.c`, `bdev_nvxvol.c` header). Expect QD128 IOPS
+  to be capped by that thread and reads to be helped by the page cache; the benchmark
+  reports this baseline, and moving to asynchronous direct I/O (io_uring or SPDK
+  `bdev_nvme`) becomes its own step.
+- Install: `deploy/kubernetes` as a user would (controller, node DaemonSet, CSI driver,
+  StorageClass), with the 3.2a resource requests.
+- Workload: fio in pods on PVCs from `korslab-replicated`, through the CSI node plugin
+  and the kernel NVMe/TCP initiator. Raw block and a filesystem (ext4, xfs).
+- Profiles: the six from `scripts/bench.sh` (4k random read/write at QD1 and QD128,
+  128k sequential read/write at QD32), 60 s each after a ramp, 3 runs, median reported.
+- Variants: replicas 1 and 3; one PG and `pg_count` 8; 1, 4 and 16 volumes at once;
+  application pod on a storage node and on a non-storage node.
+- Rebuild: fill a 3-replica volume, take one node down, time the rebuild with fio
+  running, and report the I/O dip.
+- Baselines: the bare NVMe disk (fio on the device) and Mayastor on the same 3 nodes
+  and disks with the same profiles.
+- Output: `scripts/bench-k8s.sh` writes JSON next to `scripts/bench.sh` results;
+  `docs/benchmarks.md` records hardware, versions and the result table.
+- Check: the script runs end to end twice with results within 10%; findings
+  that need code changes become their own steps.
