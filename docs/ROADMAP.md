@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M9 done).
+Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M9 done; M10 planned).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -90,7 +90,7 @@ storage work and verified on dev-22.
 | M10 | Encryption at rest: AES-256-XTS in the Nexus | ⬜ |
 | M11 | End-to-end CRC with read repair from a peer copy | ⬜ |
 
-M8, M9 and the remaining M10-M11 are detailed in [phase2-plan.md](phase2-plan.md).
+M8 and M9 are complete and M10 is detailed in [phase2-plan.md](phase2-plan.md); M11 is next after M10.
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 

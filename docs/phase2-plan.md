@@ -1,7 +1,7 @@
 # Phase 2 plan: replicated block
 
 Spec: sections 5.5-5.8 (in-sync set, bitmaps, reads, rebuild), 6 (digests), 10.1 (PR fencing),
-10.2 (end-to-end CRC), 12.1 (verification). Phase 2 keeps `pg_count` as the spec derives it but every
+10.2 (end-to-end CRC), 10.4 (encryption), 12.1 (verification), 13.7 (security). Phase 2 keeps `pg_count` as the spec derives it but every
 PG of a volume gets the same member set; striping across different nodes is Phase 3.
 
 Each milestone ends with unit or crash tests that fail when its rule is broken, and is committed on its own.
@@ -19,8 +19,9 @@ Each milestone ends with unit or crash tests that fail when its rule is broken, 
 | M7 ✅ | **End-to-end and Jepsen-style tests** on 3 nodes: `scripts/test-jepsen.sh` starts etcd and three complete nodes with image-backed pools; `scripts/jepsen_workload.py` runs two concurrent 4 KiB slot workers whose blocks carry a sequence number, checking every read is neither older than the last acknowledged write nor corrupt, while the test kills and freezes followers, stops etcd, stops a follower agent, restarts the Nexus, and moves the Nexus to B while stale A is still running; final readback proves no acknowledged write was lost and stale A refuses both reads and writes | 12.1: no acked write lost, no stale read | `scripts/test-jepsen.sh` (`make e2e-jepsen`); local seeds 1-3 and dev-22 pass (dev-22 seed 1: 493 ops, 254 acked writes) |
 | M8 ✅ | **CSI driver (RWO)**: CSI v1.9 controller and node plugin in `controlplane/cmd/korslab-csi`; etcd-backed create/delete RWO attach with host-NQN allow-list, crash-consistent snapshots with a Nexus write barrier, opt-in `fsfreeze` application-consistent snapshots through the node plugin, snapshot restore by shard clone, online expansion including cross-64 GiB PG growth, NVMe/TCP connect/format/mount/rescan via the node plugin, and Kubernetes controller/node/sidecar manifests in `deploy/kubernetes`. Includes multi-node integration script `scripts/test-csi.sh` driving real data planes | 5.5-5.8 and Kubernetes CSI volume lifecycle | Go tests for cluster attach/snapshot/restore/expand, agent reconciliation against etcd with a fake data-plane RPC server, application-consistent snapshot freeze/thaw hooks, CSI controller and node services; `scripts/test-csi.sh` (`make e2e-csi`) creates, publishes with host allow-list, snapshots under writes, restores, expands online, unpublishes and deletes |
 | M9 ✅ | **Per-volume QoS and rate leases**: per-volume `max_iops`, `max_bytes_per_sec`, `burst_iops` stored in the volume record; an etcd-TTL QoS lease held by the active Nexus node (default 5 min TTL, renewed every 30 s) with generation fencing, takeover by a newer generation, and release/delete cleanup; the agent acquires the lease before starting a Nexus and applies limits via `nvx_rvol_qos`; token buckets in the Nexus thread (reads and batched writes, yielding ULTs while throttled), with counters in `nvx_rvol_info`; `korsctl rvol qos` / `rvol lease` and CSI `max_iops`, `max_burst_iops`, `max_bw_mbps` parameters. Volume `SizeBytes` remains the capacity hard limit; tenant-wide demand-weighted splitting (8.2) is deferred until Phase 3 tenants/placement groups | 8.1/8.2: rate limits cluster-wide per volume with expiring leases | C unit tests for token buckets; Go tests for lease acquire/renew/expiry/takeover/release, agent apply/update/clear, and CSI parameter validation/idempotency; `scripts/test-csi.sh` checks a bandwidth-limited read and lease cleanup through real data planes |
+| M10 ⬜ | **Encryption at rest**: per-lineage AES-256-XTS in the Nexus; encrypted volumes create/use a wrapped DEK, snapshots and clones inherit the lineage key, replicas store and replicate ciphertext, and the active Nexus node receives the key only at the current generation; key material is never stored in etcd or logs and is wiped on stop/fence, with a file-backed KEK provider (Vault/KMIP can implement the same provider boundary) | 10.4/13.7: data is encrypted before leaving the Nexus; keys follow volume ownership | C unit tests with NIST XTS vectors and encrypted Nexus fan-out/read/rebuild; Go tests for key wrap/unwrap, lineage inheritance, key GC and missing-key fail-closed; `scripts/test-csi.sh` encrypted create/snapshot/restore and shard-image plaintext check |
 
-Later Phase 2 items, after M9: end-to-end CRC (10.2) with read repair from a peer, Nexus-side AES-256-XTS.
+Later Phase 2 item after M10: end-to-end CRC (10.2) with read repair from a peer.
 
 ## M8 detail: CSI driver (RWO)
 
@@ -138,3 +139,68 @@ per-reactor buckets become meaningful once one tenant can span volumes/PGs in Ph
   fake data plane and CSI parameter validation/idempotency; `scripts/test-csi.sh` sets a
   bandwidth limit with `korsctl`, verifies the Nexus reports the lease/QoS, checks a read
   is throttled, clears the limit and checks the lease is gone.
+
+## M10 detail: encryption at rest (Nexus AES-256-XTS)
+
+Phase 2 has no tenant object. A **volume lineage** is a root volume plus every snapshot
+taken from it and every volume restored from those snapshots; all copies of a lineage
+share one data-encryption key (DEK), so clones can read shared extents without
+re-encryption. Cross-tenant clone with a new lineage and a full re-encrypting copy is a
+Phase 3 feature.
+
+- **Records**: `schema.Volume` and `schema.Snapshot` gain `Encrypted` and `LineageID`
+  (JSON `encrypted`, `lineage_id`). A new encrypted root volume gets a random 64-byte
+  DEK (two 256-bit AES-XTS halves) and uses its own UUID as `LineageID`; snapshots and
+  restores copy `Encrypted`/`LineageID` from their source. An unencrypted snapshot stays
+  unencrypted; a request that disagrees with an inherited lineage is refused. The DEK is
+  stored only wrapped: `/korslab/v1/keys/<lineage_id>` holds `schema.KeyRecord`
+  (`lineage_id`, `kek_id`, `wrapped_dek`, `created`), wrapped with AES-256-GCM under a
+  32-byte KEK, with the lineage ID as AAD. Plaintext DEKs never go to etcd, logs or
+  `nvx_rvol_info`.
+- **Key provider**: `controlplane/internal/keys` defines a `Provider` interface
+  (`Wrap`/`Unwrap`) and a file-backed reference implementation selected by
+  `--kek-file` (or `KORSLAB_KEK_FILE`), with `kek_id` = SHA-256 fingerprint of the KEK.
+  The agent, CSI controller and `korsctl` receive the same KEK file; Vault Transit/KMIP
+  can implement the same interface as a drop-in provider. A key record with an unknown
+  `kek_id`, corrupt wrapped bytes or wrong AAD is an error, never a fallback to plaintext.
+  KEK rotation re-wraps key records with a new KEK (`korsctl key rewrap` with active and
+  old KEK files); DEK rotation is an explicit re-encrypting clone in a new lineage.
+- **Cluster and agent**: `CreateVolumeOpts.Encrypted` makes creation generate and store
+  the key record in the same transaction as the volume; `CreateSnapshot` and restore
+  propagate the lineage IDs. `cluster` exposes key-record read/create/delete helpers and
+  deletes a key record when the last volume and snapshot of its lineage are gone (a
+  conservative transaction recheck is enough to avoid deleting a concurrent clone's key).
+  The agent unwraps the DEK only when it is the current `NexusNode` at the volume's current
+  generation, passes it to the data plane with `nvx_rvol_create`, and never logs it.
+  Missing/corrupt keys fail reconciliation for a new Nexus rather than starting an
+  unencrypted volume. Stop, move, delete, stale-generation cleanup and detected fencing
+  stop the Nexus and wipe its key.
+- **Data plane**: add `korslab/crypto.h` and a pure C XTS module built on the AES-NI
+  ISA-L crypto already shipped with SPDK. `nvx_xts` takes the 64-byte key and encrypts
+  or decrypts one 4 KiB block at a time with the 16-byte tweak equal to the logical block
+  number (little-endian, remaining bytes zero), matching spec 10.4. `nvx_rvol_create`
+  accepts optional `encrypted`/`dek` (hex) and `key_id`; `nvx_rvol_info` reports
+  `encrypted` and `key_id` but never key bytes. The Nexus owns a locked key buffer and
+  wipes it on destroy or fence. The top-level Nexus read/write hooks are a transform
+  pipeline: encrypt client bytes into scratch ciphertext before fan-out (without
+  modifying the caller's buffer), then (M11) CRC the ciphertext; on read, CRC-verify then
+  decrypt after a successful member read, including read failover. Rebuild, resync and
+  member repair use the member-level raw paths and copy ciphertext unchanged; metadata
+  bitmaps stay unencrypted. This keeps snapshots and raw replica repair key-free beyond
+  the Nexus.
+- **CLI/CSI/Kubernetes**: `korsctl rvol create --encrypted` and `korsctl rvol info`
+  (shows encryption and lineage ID); `korsctl key rewrap`; CSI `CreateVolume` parameter
+  `encrypted: "true"` (inherited for restores; conflicting values return
+  `InvalidArgument`/`AlreadyExists` as appropriate). `korslab-agent`, `korslab-csi` and
+  `korsctl` gain `--kek-file`; Kubernetes manifests mount the KEK from a Secret and the
+  sample StorageClass documents the `encrypted` parameter.
+- **Verification**: CUnit `test_crypto` uses NIST AES-256-XTS vectors and checks
+  per-LBA 4 KiB tweaks, round-trip and wrong-key divergence. Nexus tests check that
+  members hold ciphertext rather than plaintext, reads return plaintext, replication and
+  rebuild copy ciphertext, and a restored snapshot decrypts with the inherited DEK. Go
+  tests cover key wrap/unwrap with AAD and wrong-KEK rejection, lineage inheritance and
+  mismatch errors, key cleanup, agent key handoff and wipe on stop, and CSI/CLI
+  parameters. `scripts/test-csi.sh` runs the data planes/agents/CSI with a temporary KEK,
+  creates an encrypted volume, writes and reads data, snapshots and restores it, and
+  checks the local shard image does not contain the known plaintext pattern; a wrong KEK
+  must fail to start the Nexus.
