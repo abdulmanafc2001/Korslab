@@ -20,7 +20,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 |---|---|---|---|
 | 3.1 ✅ | **Striped volumes**: every PG placed on its own R nodes by weighted HRW over a per-volume node set of at most 16 nodes; per-PG layout through create, expand, snapshot, restore and node replacement; optional `pg_count` per volume | a volume's data and load spread over many nodes; no layout change can route a read to a node without the data | Go placement/cluster tests; C Nexus grow tests; `scripts/test-stripe.sh` on 5 nodes |
 | 3.2 ✅ | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
-| 3.2a | **Node resource footprint**: measure the data plane's real hugepage and RAM use on dev-22 at idle and under load; make the buffer pools named, sized settings with defaults near 2 GiB of hugepages per node (1 GiB for small nodes); add CPU, memory and hugepage requests to the Kubernetes node pod; correct the spec's "at least 4 GB per node" | a storage node fits in about 2 GiB of hugepages and 3-4 GB of RAM in total, as Mayastor does | measured hugepage use reported by a script; all suites pass at the new defaults with real hugepages |
+| 3.2a ✅ | **Node resource footprint**: measure the data plane's real hugepage and RAM use on dev-22 at idle and under load; make the largest pools named, sized settings with smaller defaults; a sizing table in the user guide; correct the spec's "at least 4 GB per node" | a storage node needs far less than the spec's 4 GB: measured about 155 MiB of hugepages at start, 180-250 MiB under load, and about 110-150 MiB of other RAM | `scripts/measure-footprint.sh` (`make footprint`) reports it per node and phase; all suites pass at the new defaults |
 | 3.2b | **Real 3-node benchmark through CSI**: install Korslab with `deploy/kubernetes` on 3 real nodes with dedicated disks (NVMe, SSD or HDD) and real hugepages; provision PVCs from the StorageClass and run fio from application pods (raw block and ext4/xfs) over the kernel NVMe/TCP path; report IOPS, bandwidth and p50/p99 latency for 1 and 3 replicas, striped and not, plus rebuild speed after a node loss; same profiles on the bare disk and on Mayastor on the same hardware | spec 12.1 performance gate: real numbers a user would see, against a known baseline | `scripts/bench-k8s.sh` writes a JSON result and a table; results and hardware recorded in `docs/benchmarks.md` |
 | 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
 | 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
@@ -263,12 +263,51 @@ few hundred MB. A 20 TB node needs about 240 MB for the extent table.
 - Check: all suites pass with real hugepages at the new defaults; throughput with the
   smaller pools reported next to the old numbers.
 
+### Results
+
+`scripts/measure-footprint.sh` (`make footprint`): three data planes, NVOL replicated
+volumes of 3 copies, memory read from DPDK's heap statistics and `/proc/<pid>/smaps` at
+start, after creating the volumes, under 4 KiB random write, 128 KiB sequential write,
+4 KiB random read, and during a rebuild under load. Peak per node on dev-22:
+
+| Pools | Volumes | Hugepages (heap in use): Nexus node / copy nodes | RAM outside the heap | 4 KiB write / read IOPS |
+|---|---|---|---|---|
+| SPDK defaults | 8 | 411 / 398 MiB | 118 / 105 MiB | 7,243 / 22,923 |
+| Korslab defaults | 8 | 179 / 166 MiB (runs in `-s 256`) | 111 / 96 MiB | 6,679 / 24,846 |
+| SPDK defaults | 32 | 487 / 435 MiB | 146 / 117 MiB | 4,288 / 5,725 |
+| Korslab defaults | 32 | 254 / 202 MiB | 145 / 117 MiB | 4,544 / 6,498 |
+
+- Almost all hugepage memory is fixed pools made at start: SPDK's bdev I/O pool (100 MiB),
+  iobuf data buffers (about 200 MiB) and the thread message pool (48 MiB). Korslab's own
+  metadata (extent table, maps, Nexus state) is ordinary `malloc` memory, not hugepages.
+  Each volume adds about 3 MiB of hugepages on its Nexus node and 1.5 MiB per shard.
+- New defaults in `korslab-dataplane`, each an option: `--io-pool` 16383 (SPDK 65535),
+  `--small-bufs` 4096 (8192), `--large-bufs` 512 (1024), `--msg-mempool-size` 65535
+  (262143). The I/O pool only serves client I/O to the node's volumes (member I/O uses
+  NVMe queue pairs directly), and an empty pool makes SPDK queue and retry the request.
+- The spec's "at least 4 GB per node" was about 20 times too high. Recommended now:
+  1 GiB of hugepages per node, 512 MiB on small nodes; sizing table in the user guide.
+  The spec PDF (v4.3) is left as issued; the correction goes into its next revision.
+- Measured with `--no-huge` (the standing rule for the shared dev-22 pod): DPDK uses the
+  same heap allocator either way, so the heap figures are what hugepages must hold. A
+  run with real hugepages is part of 3.2b.
+- Kubernetes: the manifests install only the CSI driver; there is no storage-node pod
+  (data plane plus agent) to carry CPU, memory and `hugepages-2Mi` requests yet. That pod
+  and its image move to 3.2b, which must install Korslab as a user would, with requests
+  from the sizing table.
+- The measuring script first overloaded the single-core test nodes with 32 volumes at
+  QD128 each (4,096 I/Os in flight): a member timed out and was rebuilt, with either pool
+  size. The host queue depth is now 1024 / NVOL per volume, the same total load.
+
 ## 3.2b detail: real 3-node benchmark through CSI
 
 All numbers so far come from RAM disks inside one test pod (`--no-huge`, all nodes on
 one machine). They prove correctness, not speed. Spec 12.1 asks for fio 4 KB random
 read/write QD1 latency and QD128 IOPS against a Mayastor baseline on identical hardware.
 
+- First: a storage-node DaemonSet and image (data plane plus agent, hugepages mounted,
+  CPU/memory/`hugepages-2Mi` requests from the 3.2a sizing table); today the manifests
+  install only the CSI driver.
 - Hardware: 3 real nodes, each with at least one dedicated disk that Korslab may wipe
   (NVMe, SATA/SAS SSD or HDD: every tier works; the disk type is recorded with the
   results), 2 GiB of hugepages and a 10/25 GbE link between them. Not dev-22's existing

@@ -71,6 +71,11 @@ This creates:
 - Controller Deployment with `csi-provisioner`, `csi-attacher`, `csi-resizer` and `csi-snapshotter`.
 - Node DaemonSet with the privileged node plugin and `node-driver-registrar`.
 
+These manifests do not yet run the storage node itself (`korslab-dataplane` and
+`korslab-agent`); that DaemonSet is planned in Phase 3 step 3.2b. Size its nodes from
+the [node sizing table](../../docs/user-guide.md#node-sizing): about 1 GiB of 2 MiB
+hugepages per node is enough for a few hundred volumes.
+
 The node plugin uses host networking, the host `/var/lib/kubelet` mount with
 bidirectional propagation, and host `/dev`, `/sys` and `/run` so `nvme connect`, sysfs
 lookup and mounts are visible to the kubelet. It derives the host NQN deterministically

@@ -4,6 +4,31 @@ Commands, RPCs and test scripts of Korslab. Start with the [README](../README.md
 overview, building and a first run. Paths are relative to the repository root; `sock` is the
 data plane's RPC socket (`korslab-dataplane -r sock`).
 
+## Node sizing
+
+Measured with `make footprint` (Phase 3 step 3.2a). The data plane's hugepage memory is
+mostly fixed pools made at start; the per-volume part is small.
+
+| Per storage node | Amount |
+|---|---|
+| Hugepages, base (Korslab default pools) | about 155 MiB |
+| Hugepages, per volume whose Nexus runs on the node | about 3 MiB |
+| Hugepages, per shard (copy) the node holds | about 1.5 MiB |
+| RAM outside hugepages, base | about 110 MiB |
+| RAM, extent table | about 15 MiB per TiB of pool disks (48-byte entry per 4 MiB extent plus 8 bytes of free lists; ordinary RAM, not hugepages) |
+| CPU | 1 core for the data plane reactor (polls at 100%), plus about half a core for the agent and pool worker |
+
+Recommended hugepages: **1 GiB per node** (`vm.nr_hugepages=512` with 2 MiB pages; room
+for a few hundred volumes), 512 MiB on small nodes (up to about 100 volumes). Start the
+data plane with `-s` equal to the hugepages it may use. A node with 20 TB of disks and
+100 volumes needs about 1 GiB of hugepages and 0.5 GB of other RAM, plus the agent.
+
+Pool sizes are `korslab-dataplane` options: `--io-pool` (bdev I/O descriptors, default
+16383), `--small-bufs` (8 KiB buffers, 4096), `--large-bufs` (132 KiB buffers, 512) and
+SPDK's `--msg-mempool-size` (65535). SPDK's own defaults (65535, 8192, 1024, 262143) use
+about 390 MiB with no measured speed gain on dev-22; raise them only for many
+connections with deep queues.
+
 ## Command reference
 | Command | What |
 |---|---|
@@ -41,4 +66,5 @@ data plane's RPC socket (`korslab-dataplane -r sock`).
 | `make e2e-stripe` (`scripts/test-stripe.sh`) | etcd + five nodes: a 2-copy volume with 8 PGs spreads over at least four nodes (etcd and Nexus agree on each PG's members), data in every segment reads back, online expand keeps 8 PGs, a killed member node is replaced PG by PG, snapshot and restore keep the per-PG layout, delete |
 | `make e2e-rebuild` (`scripts/test-rebuild.sh`) | etcd + six nodes, run twice (`--rebuild-parallel 1`, then 8) with a cap of 8 MB/s per target node and at most 2 rebuilds into one node: a 2-copy volume with 32 PGs and data in every segment, kill the member hosting the most PGs; its PGs rebuild onto at least three nodes, `korsctl rebuild list` shows them (with 8: at least two copying at once), data reads back, records are removed; the parallel run must be at least 1.5x faster and both rates are printed |
 | `scripts/demo-cluster.sh start` | local etcd + 6 agents in 3 racks |
+| `make footprint` (`scripts/measure-footprint.sh`) | node resource footprint: three nodes, 8 replicated volumes (`NVOL`), prints each node's hugepage (DPDK heap) use, resident RAM and RAM outside the heap at start, under 4 KiB random write, 128 KiB sequential write, 4 KiB random read and during a rebuild; `DP_MEM` sets `-s`, `DP_EXTRA_ARGS` passes pool sizes; JSON in `build/footprint/footprint.json` |
 | `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`NVX_BENCH_TOOL=fio`, needs hugepages) |

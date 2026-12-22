@@ -94,13 +94,13 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Detailed in [phase3-plan.md](phase3-plan.md); 3.1 and 3.2 are done.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2 and 3.2a are done.
 
 | Step | What | Status |
 |---|---|---|
 | 3.1 | Striped volumes over many placement groups (Jump Hash) | ✅ |
 | 3.2 | Parallel rebuild across nodes | ✅ |
-| 3.2a | Node resource footprint: measure and cut hugepages/RAM to about 2 GiB per node | ⬜ |
+| 3.2a | Node resource footprint: measured; about 250 MiB of hugepages per node under load, 1 GiB recommended | ✅ |
 | 3.2b | Real 3-node benchmark through CSI on NVMe, SSD or HDD (fio on PVCs, vs bare disk and Mayastor) | ⬜ |
 | 3.3 | Make-before-break rebalancer | ⬜ |
 | 3.4 | Distributed (crash-consistent) snapshots across placement groups | ⬜ |
