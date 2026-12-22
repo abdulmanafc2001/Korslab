@@ -29,7 +29,9 @@ in the I/O path. The control plane is written in Go and keeps the cluster state 
 [etcd](https://etcd.io).
 
 > **Status:** Korslab is under active development and not yet production ready.
-> Single-node storage (Phase 1) is complete; replication (Phase 2) is about 70% done.
+> Single-node storage (Phase 1) and replicated block storage with CSI (Phase 2) are
+> complete, so the v1.0 feature set is in place; it has not yet been proven on production
+> hardware and workloads. Distribution and RWX (Phase 3) are next.
 > See the [roadmap](docs/ROADMAP.md).
 
 ## Key features
