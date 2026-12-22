@@ -214,13 +214,22 @@ func (a *Agent) reconcileFailures(ctx context.Context) error {
 	})
 }
 
+// subsystemInfo is the host-allow policy of an exported NVMe/TCP subsystem.
+type subsystemInfo struct {
+	AllowAnyHost bool     `json:"allow_any_host"`
+	Hosts        []string // host NQNs, from nvmf_get_subsystems
+}
+
 // local is the data plane's state, read once per pass.
 type local struct {
 	dp    *dataplane.Client
-	vols  map[string]bool // nvx_vol names
-	subs  map[string]bool // exported NQNs
+	vols  map[string]dataplane.Volume // nvx_vol objects by name
+	subs  map[string]subsystemInfo    // exported subsystem NQNs
 	tcpOK bool
 }
+
+func (l *local) hasVol(name string) bool { _, ok := l.vols[name]; return ok }
+func (l *local) hasSub(nqn string) bool  { _, ok := l.subs[nqn]; return ok }
 
 // Reconcile runs one pass over every volume this node takes part in.
 func (a *Agent) Reconcile(ctx context.Context) error {
@@ -230,7 +239,11 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	}
 	// Every volume: one whose Nexus moved away may still run here and must be stopped.
 	mine := vols
-	if len(mine) == 0 {
+	snaps, err := a.C.ListSnapshots(ctx)
+	if err != nil {
+		return err
+	}
+	if len(mine) == 0 && len(snaps) == 0 {
 		return nil
 	}
 	dp, err := dataplane.Dial(a.RPC, time.Minute)
@@ -257,6 +270,11 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("volume %s: %w", v.Name, err))
 		}
 	}
+	for _, st := range snaps {
+		if err := a.reconcileSnapshot(ctx, l, st); err != nil {
+			errs = append(errs, fmt.Errorf("snapshot %s: %w", st.Name, err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -270,22 +288,30 @@ func memberID(v *schema.Volume, node string) uint32 {
 }
 
 func (a *Agent) readLocal(dp *dataplane.Client) (*local, error) {
-	l := &local{dp: dp, vols: map[string]bool{}, subs: map[string]bool{}}
+	l := &local{dp: dp, vols: map[string]dataplane.Volume{}, subs: map[string]subsystemInfo{}}
 	var vols []dataplane.Volume
 	if err := dp.Call("nvx_vol_list", nil, &vols); err != nil {
 		return nil, fmt.Errorf("nvx_vol_list (is the pool open?): %w", err)
 	}
 	for _, v := range vols {
-		l.vols[v.Name] = true
+		l.vols[v.Name] = v
 	}
 	var subs []struct {
-		NQN string `json:"nqn"`
+		NQN          string `json:"nqn"`
+		AllowAnyHost bool   `json:"allow_any_host"`
+		Hosts        []struct {
+			NQN string `json:"nqn"`
+		} `json:"hosts"`
 	}
 	if err := dp.Call("nvmf_get_subsystems", nil, &subs); err != nil {
 		return nil, err
 	}
 	for _, s := range subs {
-		l.subs[s.NQN] = true
+		si := subsystemInfo{AllowAnyHost: s.AllowAnyHost}
+		for _, h := range s.Hosts {
+			si.Hosts = append(si.Hosts, h.NQN)
+		}
+		l.subs[s.NQN] = si
 	}
 	var tr []struct {
 		Trtype string `json:"trtype"`
@@ -322,7 +348,7 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 		if err := a.ensureShard(ctx, l, v, id); err != nil {
 			return fmt.Errorf("shard: %w", err)
 		}
-	} else if l.vols[ShardName(v.UUID)] || l.subs[a.ShardNQN(v.UUID)] {
+	} else if l.hasVol(ShardName(v.UUID)) || l.hasSub(a.ShardNQN(v.UUID)) {
 		// A replaced member: no PG refers to this node any more.
 		if err := a.dropShard(ctx, l, v); err != nil {
 			return fmt.Errorf("stale shard: %w", err)
@@ -347,10 +373,13 @@ func (a *Agent) ensureTCP(l *local) error {
 	return nil
 }
 
-// export makes bdev available as subsystem nqn on this node's address.
-func (a *Agent) export(l *local, nqn, bdev string) error {
-	if l.subs[nqn] {
-		return nil
+// export makes bdev available as subsystem nqn on this node's address and applies the
+// host allow-list. allowAny keeps legacy/M7 behavior (any host); otherwise only hosts
+// may connect.
+func (a *Agent) export(l *local, nqn, bdev string, allowAny bool, hosts []string) error {
+	want := normalizeHosts(hosts)
+	if info, ok := l.subs[nqn]; ok {
+		return a.syncHosts(l, nqn, info, allowAny, want)
 	}
 	if err := a.ensureTCP(l); err != nil {
 		return err
@@ -360,27 +389,93 @@ func (a *Agent) export(l *local, nqn, bdev string) error {
 		return fmt.Errorf("node address %q: %w", a.Node.Addr, err)
 	}
 	serial := fmt.Sprintf("NVX%013d", time.Now().UnixNano()%1e13)
-	if err := l.dp.Call("nvmf_create_subsystem", map[string]any{"nqn": nqn, "allow_any_host": true,
+	cleanup := func() {
+		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
+	}
+	if err := l.dp.Call("nvmf_create_subsystem", map[string]any{"nqn": nqn, "allow_any_host": allowAny,
 		"serial_number": serial, "model_number": "Korslab"}, nil); err != nil {
 		return fmt.Errorf("nvmf_create_subsystem: %w", err)
 	}
 	if err := l.dp.Call("nvmf_subsystem_add_ns", map[string]any{"nqn": nqn,
 		"namespace": map[string]any{"bdev_name": bdev}}, nil); err != nil {
-		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
+		cleanup()
 		return fmt.Errorf("nvmf_subsystem_add_ns: %w", err)
 	}
 	if err := l.dp.Call("nvmf_subsystem_add_listener", map[string]any{"nqn": nqn,
 		"listen_address": map[string]any{"trtype": "tcp", "adrfam": "ipv4", "traddr": host, "trsvcid": port}},
 		nil); err != nil {
-		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
+		cleanup()
 		return fmt.Errorf("nvmf_subsystem_add_listener: %w", err)
 	}
-	l.subs[nqn] = true
+	for _, h := range want {
+		if err := l.dp.Call("nvmf_subsystem_add_host", map[string]any{"nqn": nqn, "host": h}, nil); err != nil {
+			cleanup()
+			return fmt.Errorf("nvmf_subsystem_add_host %s: %w", h, err)
+		}
+	}
+	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want}
 	return nil
 }
 
+func normalizeHosts(hosts []string) []string {
+	var out []string
+	for _, h := range hosts {
+		if h != "" && !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// syncHosts reconciles an existing subsystem to the wanted allow-list. Desired hosts are
+// added before any-any is turned off, so the attached CSI host never loses access during
+// the update.
+func (a *Agent) syncHosts(l *local, nqn string, info subsystemInfo, allowAny bool, want []string) error {
+	have := normalizeHosts(info.Hosts)
+	for _, h := range want {
+		if !slices.Contains(have, h) {
+			if err := l.dp.Call("nvmf_subsystem_add_host", map[string]any{"nqn": nqn, "host": h}, nil); err != nil {
+				return fmt.Errorf("nvmf_subsystem_add_host %s: %w", h, err)
+			}
+			have = normalizeHosts(append(have, h))
+		}
+	}
+	if info.AllowAnyHost != allowAny {
+		if err := l.dp.Call("nvmf_subsystem_allow_any_host", map[string]any{"nqn": nqn, "allow_any_host": allowAny},
+			nil); err != nil {
+			return fmt.Errorf("nvmf_subsystem_allow_any_host: %w", err)
+		}
+	}
+	for _, h := range have {
+		if allowAny && len(want) == 0 {
+			// An allow-any subsystem needs no host entries.
+		} else if slices.Contains(want, h) {
+			continue
+		}
+		if err := l.dp.Call("nvmf_subsystem_remove_host", map[string]any{"nqn": nqn, "host": h}, nil); err != nil && !isNoEnt(err) {
+			return fmt.Errorf("nvmf_subsystem_remove_host %s: %w", h, err)
+		}
+		have = slices.DeleteFunc(have, func(x string) bool { return x == h })
+	}
+	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want}
+	return nil
+}
+
+// exportVolume exports a volume's Nexus subsystem, restricting access to the CSI-attached
+// host when the volume is attached, and leaving legacy (unattached) volumes open as M7 did.
+func (a *Agent) exportVolume(l *local, v schema.Volume) error {
+	if v.AttachedNode == "" {
+		return a.export(l, a.VolumeNQN(v.Name), v.Name, true, nil)
+	}
+	if v.AttachedHostNQN == "" {
+		return fmt.Errorf("volume %s is attached to %s without a host NQN", v.Name, v.AttachedNode)
+	}
+	return a.export(l, a.VolumeNQN(v.Name), v.Name, false, []string{v.AttachedHostNQN})
+}
+
 func (a *Agent) unexport(l *local, nqn string) error {
-	if !l.subs[nqn] {
+	if _, ok := l.subs[nqn]; !ok {
 		return nil
 	}
 	if err := l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil); err != nil {
@@ -392,23 +487,45 @@ func (a *Agent) unexport(l *local, nqn string) error {
 
 func (a *Agent) ensureShard(ctx context.Context, l *local, v schema.Volume, id uint32) error {
 	name := ShardName(v.UUID)
-	if !l.vols[name] {
-		if err := l.dp.Call("nvx_vol_create", map[string]any{"name": name,
-			"size_mb": v.SizeBytes>>20 + MetaMB}, nil); err != nil {
-			return fmt.Errorf("nvx_vol_create %s: %w", name, err)
+	desiredMB := v.SizeBytes>>20 + MetaMB
+	if !l.hasVol(name) {
+		if v.SourceSnapshot != "" {
+			snapName := schema.SnapshotVolumeName(v.SourceSnapshot)
+			src, ok := l.vols[snapName]
+			if !ok || !src.Snapshot {
+				return fmt.Errorf("source shard snapshot %s is missing on %s", snapName, a.Node.ID)
+			}
+			if err := l.dp.Call("nvx_vol_clone", map[string]any{"snapshot": snapName, "name": name}, nil); err != nil {
+				return fmt.Errorf("nvx_vol_clone %s -> %s: %w", snapName, name, err)
+			}
+			l.vols[name] = dataplane.Volume{Name: name, SizeMB: src.SizeMB}
+			a.Log.Info("shard cloned from snapshot", "volume", v.Name, "shard", name, "snapshot", snapName, "member", id)
+		} else {
+			if err := l.dp.Call("nvx_vol_create", map[string]any{"name": name,
+				"size_mb": desiredMB}, nil); err != nil {
+				return fmt.Errorf("nvx_vol_create %s: %w", name, err)
+			}
+			l.vols[name] = dataplane.Volume{Name: name, SizeMB: desiredMB}
+			a.Log.Info("shard created", "volume", v.Name, "shard", name, "member", id)
 		}
-		l.vols[name] = true
-		a.Log.Info("shard created", "volume", v.Name, "shard", name, "member", id)
+	}
+	if cur := l.vols[name]; cur.SizeMB < desiredMB {
+		if err := l.dp.Call("nvx_vol_grow", map[string]any{"name": name, "size_mb": desiredMB}, nil); err != nil {
+			return fmt.Errorf("nvx_vol_grow %s to %d MiB: %w", name, desiredMB, err)
+		}
+		cur.SizeMB = desiredMB
+		l.vols[name] = cur
+		a.Log.Info("shard grown", "volume", v.Name, "shard", name, "size_mb", desiredMB)
 	}
 	nqn := a.ShardNQN(v.UUID)
-	if err := a.export(l, nqn, name); err != nil {
+	if err := a.export(l, nqn, name, true, nil); err != nil {
 		return err
 	}
 	trid, err := Trid(a.Node.Addr, nqn)
 	if err != nil {
 		return err
 	}
-	want := schema.Shard{Node: a.Node.ID, ID: id, Trid: trid, Ready: true}
+	want := schema.Shard{Node: a.Node.ID, ID: id, Trid: trid, Ready: true, SizeBytes: v.SizeBytes}
 	s, err := a.C.GetVolume(ctx, v.UUID)
 	if err != nil {
 		return err
@@ -426,7 +543,7 @@ func (a *Agent) dropShard(ctx context.Context, l *local, v schema.Volume) error 
 	if err := a.unexport(l, a.ShardNQN(v.UUID)); err != nil {
 		return err
 	}
-	if l.vols[name] {
+	if l.hasVol(name) {
 		if err := l.dp.Call("nvx_vol_delete", map[string]any{"name": name}, nil); err != nil {
 			return fmt.Errorf("nvx_vol_delete %s: %w", name, err)
 		}
@@ -434,6 +551,235 @@ func (a *Agent) dropShard(ctx context.Context, l *local, v schema.Volume) error 
 		a.Log.Info("shard deleted", "volume", v.Name, "shard", name)
 	}
 	return a.C.RemoveShard(ctx, v.UUID, a.Node.ID)
+}
+
+// snapshotTimeout bounds how long the owner waits for member snapshots. It is shorter
+// than the data-plane barrier's auto-thaw timeout, so the owner fails and thaws before a
+// late write could make the member images diverge.
+const snapshotTimeout = 45 * time.Second
+
+func snapshotHasMember(st schema.Snapshot, node string) bool {
+	for _, m := range st.Members {
+		if m.Node == node {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) reconcileSnapshot(ctx context.Context, l *local, st schema.Snapshot) error {
+	switch st.State {
+	case schema.SnapshotCreating:
+		return a.reconcileSnapshotCreate(ctx, l, st)
+	case schema.SnapshotFailed, schema.SnapshotDeleting:
+		return a.reconcileSnapshotDelete(ctx, l, st)
+	default:
+		return nil
+	}
+}
+
+func (a *Agent) reconcileSnapshotCreate(ctx context.Context, l *local, st schema.Snapshot) error {
+	cur, err := a.C.GetSnapshot(ctx, st.UUID)
+	if err != nil {
+		if errors.Is(err, cluster.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	st = cur.Snapshot
+	owner := st.OwnerNode == a.Node.ID
+	member := snapshotHasMember(st, a.Node.ID)
+	phase := st.Phase
+
+	if phase == "" || phase == schema.SnapshotPhaseFreezing {
+		if !owner {
+			return nil // wait for the owning Nexus to run the hooks, freeze writes and open the phase
+		}
+		v, err := a.C.GetVolume(ctx, st.SourceUUID)
+		if err != nil {
+			if errors.Is(err, cluster.ErrNotFound) {
+				return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "source volume no longer exists")
+			}
+			return err
+		}
+		if v.State == schema.VolDeleting {
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "source volume is being deleted")
+		}
+		if v.NexusNode != a.Node.ID || v.Generation != st.Generation {
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "source volume Nexus changed")
+		}
+		if st.ApplicationConsistent {
+			// Application consistency: the node plugin on the attached host must freeze
+			// its mounted filesystem before the Nexus barrier stops new writes.
+			rec, ok := cur.Freezes[st.HostNode]
+			if ok && rec.Error != "" {
+				return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "fsfreeze: "+rec.Error)
+			}
+			if !ok || !rec.Frozen {
+				if time.Since(st.Created) > snapshotTimeout {
+					return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false,
+						"timed out waiting for fsfreeze on "+st.HostNode)
+				}
+				return nil
+			}
+		}
+		ri, err := a.rvol(l, v.Name)
+		if err != nil {
+			return err
+		}
+		if ri == nil || ri.Fenced || !ri.Etcd || ri.Generation != v.Generation {
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "source volume Nexus is not running")
+		}
+		if err := l.dp.Call("nvx_rvol_freeze", map[string]any{"name": v.Name, "timeout_ms": 60000}, nil); err != nil {
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "freeze writes: "+err.Error())
+		}
+		if err := a.C.BeginSnapshotPhase(ctx, st.UUID, a.Node.ID, st.Generation); err != nil {
+			_ = l.dp.Call("nvx_rvol_thaw", map[string]any{"name": v.Name}, nil)
+			return err
+		}
+		st.Phase, phase = schema.SnapshotPhaseSnapshotting, schema.SnapshotPhaseSnapshotting
+		a.Log.Info("snapshot write barrier active", "snapshot", st.Name, "volume", v.Name,
+			"application_consistent", st.ApplicationConsistent)
+	} else if owner {
+		// Re-check the barrier on the owning node; if it was lost (Nexus restarted,
+		// timed out), the snapshot cannot be trusted.
+		v, err := a.C.GetVolume(ctx, st.SourceUUID)
+		if err != nil {
+			if errors.Is(err, cluster.ErrNotFound) {
+				return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "source volume no longer exists")
+			}
+			return err
+		}
+		ri, err := a.rvol(l, v.Name)
+		if err != nil {
+			return err
+		}
+		if ri == nil || !ri.Frozen || ri.Fenced || !ri.Etcd || ri.Generation != st.Generation || v.Generation != st.Generation {
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "snapshot write barrier was lost")
+		}
+	}
+
+	// Once the barrier is active, every member takes its local read-only shard snapshot.
+	if phase == schema.SnapshotPhaseSnapshotting && member {
+		rec, done := cur.Nodes[a.Node.ID]
+		if !done || (!rec.Done && rec.Error == "") {
+			if time.Since(st.Created) > snapshotTimeout {
+				if err := a.C.PutSnapshotNode(ctx, st.UUID, a.Node.ID,
+					schema.SnapshotNode{Error: "snapshot timed out"}); err != nil {
+					return err
+				}
+			} else if err := a.snapshotLocalShard(ctx, l, st); err != nil {
+				_ = a.C.PutSnapshotNode(ctx, st.UUID, a.Node.ID, schema.SnapshotNode{Error: err.Error()})
+			} else {
+				if err := a.C.PutSnapshotNode(ctx, st.UUID, a.Node.ID,
+					schema.SnapshotNode{Done: true}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !owner {
+		return nil
+	}
+	// Re-read node results after this node's contribution.
+	cur, err = a.C.GetSnapshot(ctx, st.UUID)
+	if err != nil {
+		return err
+	}
+	st = cur.Snapshot
+	if st.State != schema.SnapshotCreating {
+		return nil
+	}
+	failed := ""
+	done := 0
+	for _, m := range st.Members {
+		n, ok := cur.Nodes[m.Node]
+		if ok && n.Error != "" {
+			failed = m.Node + ": " + n.Error
+			break
+		}
+		if ok && n.Done {
+			done++
+		}
+	}
+	if failed == "" && done < len(st.Members) && time.Since(st.Created) > snapshotTimeout {
+		failed = "timed out waiting for member snapshots"
+	}
+	if failed == "" && done < len(st.Members) {
+		return nil
+	}
+	v, err := a.C.GetVolume(ctx, st.SourceUUID)
+	if err == nil {
+		_ = l.dp.Call("nvx_rvol_thaw", map[string]any{"name": v.Name}, nil)
+	} else if !errors.Is(err, cluster.ErrNotFound) {
+		return err
+	}
+	if err := a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, failed == "", failed); err != nil {
+		return err
+	}
+	if failed == "" {
+		a.Log.Info("snapshot ready", "snapshot", st.Name, "volume", st.SourceUUID, "members", len(st.Members))
+	} else {
+		a.Log.Warn("snapshot failed", "snapshot", st.Name, "volume", st.SourceUUID, "err", failed)
+	}
+	return nil
+}
+
+func (a *Agent) snapshotLocalShard(ctx context.Context, l *local, st schema.Snapshot) error {
+	srcName, snapName := ShardName(st.SourceUUID), schema.SnapshotVolumeName(st.UUID)
+	if cur, ok := l.vols[snapName]; ok && cur.Snapshot {
+		return nil
+	}
+	src, ok := l.vols[srcName]
+	if !ok {
+		return fmt.Errorf("local shard %s is missing", srcName)
+	}
+	if err := l.dp.Call("nvx_vol_snapshot", map[string]any{"volume": srcName, "name": snapName}, nil); err != nil {
+		return fmt.Errorf("nvx_vol_snapshot %s: %w", srcName, err)
+	}
+	l.vols[snapName] = dataplane.Volume{Name: snapName, SizeMB: src.SizeMB, Snapshot: true}
+	a.Log.Info("local shard snapshot created", "snapshot", st.Name, "volume", st.SourceUUID, "snapshot_volume", snapName)
+	return nil
+}
+
+func (a *Agent) reconcileSnapshotDelete(ctx context.Context, l *local, st schema.Snapshot) error {
+	cur, err := a.C.GetSnapshot(ctx, st.UUID)
+	if err != nil {
+		if errors.Is(err, cluster.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	st = cur.Snapshot
+	if st.State == schema.SnapshotFailed && st.OwnerNode == a.Node.ID {
+		if v, err := a.C.GetVolume(ctx, st.SourceUUID); err == nil {
+			if ri, err := a.rvol(l, v.Name); err == nil && ri != nil && ri.Frozen {
+				_ = l.dp.Call("nvx_rvol_thaw", map[string]any{"name": v.Name}, nil)
+			}
+		} else if !errors.Is(err, cluster.ErrNotFound) {
+			return err
+		}
+	}
+	if !snapshotHasMember(st, a.Node.ID) {
+		return nil
+	}
+	rec, ok := cur.Nodes[a.Node.ID]
+	if ok && rec.Deleted {
+		return a.C.FinishSnapshotDelete(ctx, st.UUID)
+	}
+	snapName := schema.SnapshotVolumeName(st.UUID)
+	if l.hasVol(snapName) {
+		if err := l.dp.Call("nvx_vol_delete", map[string]any{"name": snapName}, nil); err != nil {
+			return fmt.Errorf("nvx_vol_delete %s: %w", snapName, err)
+		}
+		delete(l.vols, snapName)
+		a.Log.Info("local shard snapshot deleted", "snapshot", st.Name, "snapshot_volume", snapName)
+	}
+	if err := a.C.PutSnapshotNode(ctx, st.UUID, a.Node.ID, schema.SnapshotNode{Deleted: true}); err != nil {
+		return err
+	}
+	return a.C.FinishSnapshotDelete(ctx, st.UUID)
 }
 
 // rvolInfo is the part of nvx_rvol_info the agent uses.
@@ -444,6 +790,7 @@ type rvolMemberInfo struct {
 
 type rvolInfo struct {
 	Fenced     bool               `json:"fenced"`
+	Frozen     bool               `json:"frozen"`
 	Generation uint64             `json:"generation"`
 	Etcd       bool               `json:"etcd"`
 	PGs        [][]rvolMemberInfo `json:"pgs"`
@@ -504,7 +851,10 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			if err := a.syncNexus(ctx, l, v, &s, nodes, ri); err != nil {
 				return err
 			}
-			return a.export(l, a.VolumeNQN(v.Name), v.Name)
+			if err := a.exportVolume(l, v); err != nil {
+				return err
+			}
+			return a.reconcileExpansion(ctx, l, v, &s)
 		}
 		// Fenced (etcd refused or unreachable), or an instance of another generation:
 		// the next claim fences that one for good; start again.
@@ -544,7 +894,7 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			return nil // a new volume starts with every shard: wait
 		}
 		if m.Node == a.Node.ID {
-			if !l.vols[ShardName(v.UUID)] {
+			if !l.hasVol(ShardName(v.UUID)) {
 				return nil
 			}
 			prTrid, err := Trid(a.Node.Addr, a.ShardNQN(v.UUID))
@@ -589,7 +939,39 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			return fmt.Errorf("mark initialized: %w", err)
 		}
 	}
-	return a.export(l, a.VolumeNQN(v.Name), v.Name)
+	if err := a.exportVolume(l, v); err != nil {
+		return err
+	}
+	return a.reconcileExpansion(ctx, l, v, &s)
+}
+
+// reconcileExpansion grows a running Nexus after every in-sync member's shard has been
+// grown to the new target size. Shard agents publish Shard.SizeBytes; the Nexus side
+// applies the growth once and records AppliedSizeBytes in etcd.
+func (a *Agent) reconcileExpansion(ctx context.Context, l *local, v schema.Volume, s *cluster.VolumeState) error {
+	if v.AppliedSizeBytes == 0 || v.AppliedSizeBytes >= v.SizeBytes {
+		return nil
+	}
+	sizeByNode := map[string]uint64{}
+	for _, sh := range s.Shards {
+		sizeByNode[sh.Node] = sh.SizeBytes
+	}
+	for pg := range s.PGs {
+		for _, id := range s.PGs[pg].InSync {
+			node := s.MemberNode(id)
+			if node == "" || sizeByNode[node] < v.SizeBytes {
+				return nil // wait for that member's shard agent
+			}
+		}
+	}
+	if err := l.dp.Call("nvx_rvol_grow", map[string]any{"name": v.Name, "size_mb": v.SizeBytes >> 20}, nil); err != nil {
+		return fmt.Errorf("nvx_rvol_grow: %w", err)
+	}
+	if err := a.C.MarkExpanded(ctx, v.UUID, v.SizeBytes); err != nil {
+		return fmt.Errorf("mark expanded: %w", err)
+	}
+	a.Log.Info("volume expanded", "volume", v.Name, "size_bytes", v.SizeBytes)
+	return nil
 }
 
 // syncNexus applies node DOWN ejections and etcd membership changes to a running Nexus.
@@ -684,7 +1066,7 @@ func (a *Agent) addMemberParams(l *local, v schema.Volume, s *cluster.VolumeStat
 		return nil, true, nil
 	}
 	if m.Node == a.Node.ID {
-		if !l.vols[ShardName(v.UUID)] {
+		if !l.hasVol(ShardName(v.UUID)) {
 			return nil, true, nil
 		}
 		prTrid, err := Trid(a.Node.Addr, a.ShardNQN(v.UUID))

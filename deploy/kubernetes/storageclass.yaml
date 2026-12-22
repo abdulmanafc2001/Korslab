@@ -1,0 +1,33 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.korslab.io
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: None
+  volumeLifecycleModes:
+    - Persistent
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: korslab-replicated
+provisioner: csi.korslab.io
+parameters:
+  replicas: "3"
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: korslab-csi-snapshots
+driver: csi.korslab.io
+deletionPolicy: Delete
+parameters:
+  # Set to "true" for an application-consistent snapshot: the CSI node plugin on the
+  # attached host freezes the mounted filesystem before the Nexus write barrier and
+  # thaws it after the local shard snapshots are taken.
+  fsfreeze: "false"

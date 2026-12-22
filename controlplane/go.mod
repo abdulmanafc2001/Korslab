@@ -2,7 +2,12 @@ module korslab/controlplane
 
 go 1.26.0
 
-require go.etcd.io/etcd/client/v3 v3.6.17
+require (
+	github.com/container-storage-interface/spec v1.9.0
+	go.etcd.io/etcd/client/v3 v3.6.17
+	google.golang.org/grpc v1.83.2
+	google.golang.org/protobuf v1.36.11
+)
 
 require (
 	github.com/coreos/go-semver v0.3.1 // indirect
@@ -19,6 +24,4 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260803160001-6ac0973c030d // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260803160001-6ac0973c030d // indirect
-	google.golang.org/grpc v1.83.2 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
 )

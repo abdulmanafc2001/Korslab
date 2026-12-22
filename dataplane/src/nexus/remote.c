@@ -394,6 +394,11 @@ poll_one(struct nvx_remote *r, uint64_t now)
 		if (spdk_nvme_ctrlr_process_admin_completions(r->ctrlr) < 0 || spdk_nvme_ctrlr_is_failed(r->ctrlr)) {
 			fail_conn(r, "controller failed");
 		}
+		/* An online shard grow sends Namespace Attribute Changed; SPDK re-identifies
+		 * the namespace on the AEN, so pick up the new size for range checks. */
+		if (r->qp && r->ns) {
+			r->blocks = spdk_nvme_ns_get_num_sectors(r->ns);
+		}
 	}
 }
 
@@ -540,6 +545,15 @@ r_start_write(void *ctx, uint64_t lba, uint32_t nblocks, const void *buf, unsign
 		return -EIO;
 	}
 	if (lba + nblocks > r->blocks) {
+		/* Process a pending resize AEN now instead of failing the first I/O. */
+		if (r->ctrlr) {
+			(void)spdk_nvme_ctrlr_process_admin_completions(r->ctrlr);
+		}
+		if (r->ns) {
+			r->blocks = spdk_nvme_ns_get_num_sectors(r->ns);
+		}
+	}
+	if (lba + nblocks > r->blocks) {
 		return -EINVAL;
 	}
 	if ((rc = slot_wait(r, tag, &s))) {
@@ -577,6 +591,14 @@ r_read(void *ctx, uint64_t lba, uint32_t nblocks, void *buf)
 
 	if (!r->qp) {
 		return -EIO;
+	}
+	if (lba + nblocks > r->blocks) {
+		if (r->ctrlr) {
+			(void)spdk_nvme_ctrlr_process_admin_completions(r->ctrlr);
+		}
+		if (r->ns) {
+			r->blocks = spdk_nvme_ns_get_num_sectors(r->ns);
+		}
 	}
 	if (lba + nblocks > r->blocks) {
 		return -EINVAL;

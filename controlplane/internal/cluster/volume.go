@@ -23,6 +23,8 @@ var (
 	// ErrStale: the caller's generation is no longer the volume's. The Nexus that sent
 	// the commit was replaced and must fence itself.
 	ErrStale = errors.New("stale generation: another Nexus owns the volume")
+	// ErrAttached: RWO volume is attached to a different host.
+	ErrAttached = errors.New("volume is attached to another node")
 )
 
 // MaxMembers is the data plane's member limit per volume (NVX_NEXUS_MAX_MEMBERS).
@@ -30,11 +32,12 @@ const MaxMembers = 16
 
 // CreateVolumeOpts are the inputs of CreateVolume.
 type CreateVolumeOpts struct {
-	Name      string
-	SizeBytes uint64
-	Replicas  int
-	UUID      string // empty: a random one
-	NexusNode string // empty: the first placed member (its copy is local to the Nexus)
+	Name           string
+	SizeBytes      uint64
+	Replicas       int
+	UUID           string // empty: a random one
+	NexusNode      string // empty: the first placed member (its copy is local to the Nexus)
+	SourceSnapshot string // empty: a new empty volume; else clone the snapshot's shard copies
 }
 
 // NewUUID returns a random RFC 4122 version 4 UUID.
@@ -49,6 +52,8 @@ func NewUUID() string {
 // CreateVolume places the volume on Replicas eligible nodes (up and admin "in") with
 // HRW and writes the volume, its name and its PG records in one transaction. Every PG
 // starts with all members in sync. Phase 2: every PG gets PG 0's member set.
+// With SourceSnapshot the members are the snapshot's in-sync member layout and each
+// member agent clones its local shard snapshot when it creates the new shard.
 func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.Volume, error) {
 	if err := schema.ValidID(o.Name); err != nil {
 		return schema.Volume{}, fmt.Errorf("volume name: %w", err)
@@ -62,6 +67,20 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	if o.UUID == "" {
 		o.UUID = NewUUID()
 	}
+	var snap *schema.Snapshot
+	if o.SourceSnapshot != "" {
+		st, err := c.GetSnapshot(ctx, o.SourceSnapshot)
+		if err != nil {
+			return schema.Volume{}, fmt.Errorf("source snapshot: %w", err)
+		}
+		if st.State != schema.SnapshotReady {
+			return schema.Volume{}, fmt.Errorf("snapshot %s is %s, not ready", st.Name, st.State)
+		}
+		if o.SizeBytes < st.SizeBytes {
+			return schema.Volume{}, fmt.Errorf("size %d is smaller than snapshot %s (%d)", o.SizeBytes, st.Name, st.SizeBytes)
+		}
+		snap = &st.Snapshot
+	}
 	nodes, err := c.ListNodes(ctx)
 	if err != nil {
 		return schema.Volume{}, err
@@ -74,28 +93,66 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 			up[n.ID] = true
 		}
 	}
-	m, err := placement.NewMap(cand)
-	if err != nil {
-		return schema.Volume{}, err
+	var members []schema.Member
+	var replicas int
+	var pgCount uint32
+	if snap != nil {
+		members = slices.Clone(snap.Members)
+		if len(members) == 0 || len(members) > MaxMembers {
+			return schema.Volume{}, fmt.Errorf("snapshot %s has %d members (1-%d supported)", snap.Name, len(members), MaxMembers)
+		}
+		seenNode := map[string]bool{}
+		for _, m := range members {
+			if m.Node == "" || seenNode[m.Node] {
+				return schema.Volume{}, fmt.Errorf("snapshot %s has an invalid member layout", snap.Name)
+			}
+			seenNode[m.Node] = true
+		}
+		replicas = len(members)
+		pgCount = placement.PGCount(o.SizeBytes)
+	} else {
+		m, err := placement.NewMap(cand)
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		res, err := m.Place(placement.PGKey([]byte(o.UUID), 0), o.Replicas)
+		if err != nil {
+			return schema.Volume{}, fmt.Errorf("%w: %d eligible (up and in), %d needed", err, len(cand), o.Replicas)
+		}
+		for i, node := range res.Members {
+			members = append(members, schema.Member{ID: uint32(i + 1), Node: node})
+		}
+		replicas = o.Replicas
+		pgCount = placement.PGCount(o.SizeBytes)
 	}
-	res, err := m.Place(placement.PGKey([]byte(o.UUID), 0), o.Replicas)
-	if err != nil {
-		return schema.Volume{}, fmt.Errorf("%w: %d eligible (up and in), %d needed", err, len(cand), o.Replicas)
+	if o.NexusNode == "" {
+		if snap != nil {
+			for _, m := range members {
+				if up[m.Node] {
+					o.NexusNode = m.Node
+					break
+				}
+			}
+			if o.NexusNode == "" {
+				return schema.Volume{}, fmt.Errorf("no snapshot member is up and in")
+			}
+		} else {
+			o.NexusNode = members[0].Node
+		}
+	} else if !up[o.NexusNode] {
+		return schema.Volume{}, fmt.Errorf("nexus node %q is not up and in", o.NexusNode)
 	}
 	v := schema.Volume{
-		UUID: o.UUID, Name: o.Name, SizeBytes: o.SizeBytes, Replicas: o.Replicas,
-		PGCount: placement.PGCount(o.SizeBytes), NexusNode: o.NexusNode, State: schema.VolCreating,
-		Degraded: res.Degraded, Created: time.Now().UTC().Truncate(time.Second),
+		UUID: o.UUID, Name: o.Name, SizeBytes: o.SizeBytes, Replicas: replicas,
+		PGCount: pgCount, Members: members, NexusNode: o.NexusNode, State: schema.VolCreating,
+		Created: time.Now().UTC().Truncate(time.Second), AppliedSizeBytes: o.SizeBytes,
 	}
-	ids := make([]uint32, len(res.Members))
-	for i, node := range res.Members {
-		ids[i] = uint32(i + 1)
-		v.Members = append(v.Members, schema.Member{ID: ids[i], Node: node})
+	if snap != nil {
+		v.SourceSnapshot = snap.UUID
 	}
-	if v.NexusNode == "" {
-		v.NexusNode = res.Members[0]
-	} else if !up[v.NexusNode] {
-		return schema.Volume{}, fmt.Errorf("nexus node %q is not up and in", v.NexusNode)
+	ids := make([]uint32, len(members))
+	for i, m := range members {
+		ids[i] = m.ID
 	}
 	ops := []clientv3.Op{
 		clientv3.OpPut(schema.NameKey(v.Name), v.UUID),
@@ -285,6 +342,119 @@ func (c *Client) MoveNexus(ctx context.Context, ref, node string) (schema.Volume
 	return v, err
 }
 
+// AttachVolume attaches an RWO volume to node. A volume already attached to another
+// node refuses the request with ErrAttached. Repeating a publish for the same node is
+// idempotent and refreshes the host NQN.
+func (c *Client) AttachVolume(ctx context.Context, ref, node, hostNQN string) (schema.Volume, error) {
+	if node == "" || hostNQN == "" {
+		return schema.Volume{}, fmt.Errorf("attach needs a node and a host NQN")
+	}
+	s, err := c.GetVolume(ctx, ref)
+	if err != nil {
+		return schema.Volume{}, err
+	}
+	return c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+		if v.State == schema.VolDeleting {
+			return fmt.Errorf("volume %s is being deleted", v.Name)
+		}
+		if v.State != schema.VolReady || !v.Initialized {
+			return fmt.Errorf("volume %s is not ready", v.Name)
+		}
+		if v.AttachedNode != "" && v.AttachedNode != node {
+			return fmt.Errorf("volume %s is attached to %s: %w", v.Name, v.AttachedNode, ErrAttached)
+		}
+		v.AttachedNode, v.AttachedHostNQN = node, hostNQN
+		return nil
+	}, nil)
+}
+
+// DetachVolume clears the attachment if it belongs to node (empty node clears it
+// unconditionally). It is idempotent: an unattached volume or another node's attachment
+// is left alone and succeeds.
+func (c *Client) DetachVolume(ctx context.Context, ref, node string) (schema.Volume, error) {
+	s, err := c.GetVolume(ctx, ref)
+	if err != nil {
+		return schema.Volume{}, err
+	}
+	return c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+		if v.AttachedNode == "" || (node != "" && v.AttachedNode != node) {
+			return nil
+		}
+		v.AttachedNode, v.AttachedHostNQN = "", ""
+		return nil
+	}, nil)
+}
+
+// ExpandVolume updates the desired size of a ready volume. The member agents grow their
+// shards and the Nexus agent grows the Nexus once every in-sync shard is large enough;
+// AppliedSizeBytes records the size the Nexus has reached.
+func (c *Client) ExpandVolume(ctx context.Context, ref string, size uint64) (schema.Volume, error) {
+	if size == 0 || size%(1<<20) != 0 {
+		return schema.Volume{}, fmt.Errorf("size must be a positive multiple of 1 MiB")
+	}
+	s, err := c.GetVolume(ctx, ref)
+	if err != nil {
+		return schema.Volume{}, err
+	}
+	if s.State == schema.VolDeleting {
+		return schema.Volume{}, fmt.Errorf("volume %s is being deleted", s.Name)
+	}
+	if size < s.SizeBytes {
+		return schema.Volume{}, fmt.Errorf("cannot shrink volume %s from %d to %d", s.Name, s.SizeBytes, size)
+	}
+	if size == s.SizeBytes {
+		return s.Volume, nil
+	}
+	var extendFrom uint32
+	return c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+		if v.State == schema.VolDeleting {
+			return fmt.Errorf("volume %s is being deleted", v.Name)
+		}
+		if size < v.SizeBytes {
+			return fmt.Errorf("cannot shrink volume %s from %d to %d", v.Name, v.SizeBytes, size)
+		}
+		if v.AppliedSizeBytes == 0 {
+			v.AppliedSizeBytes = v.SizeBytes
+		}
+		extendFrom = v.PGCount
+		v.SizeBytes = size
+		v.PGCount = placement.PGCount(size)
+		return nil
+	}, func(v *schema.Volume) []clientv3.Op {
+		if extendFrom >= v.PGCount {
+			return nil
+		}
+		ids := make([]uint32, len(v.Members))
+		for i, m := range v.Members {
+			ids[i] = m.ID
+		}
+		ops := make([]clientv3.Op, 0, v.PGCount-extendFrom)
+		for pg := extendFrom; pg < v.PGCount; pg++ {
+			ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg),
+				mustJSON(schema.PG{Members: slices.Clone(ids), InSync: slices.Clone(ids)})))
+		}
+		return ops
+	})
+}
+
+// MarkExpanded records the size the Nexus has actually reached (after every in-sync
+// shard was grown and nvx_rvol_grow succeeded).
+func (c *Client) MarkExpanded(ctx context.Context, uuid string, size uint64) error {
+	_, err := c.updateVolume(ctx, uuid, func(v *schema.Volume) error {
+		if v.State == schema.VolDeleting {
+			return fmt.Errorf("volume %s is being deleted", v.Name)
+		}
+		if size > v.SizeBytes {
+			return fmt.Errorf("volume %s target %d < applied %d", v.Name, v.SizeBytes, size)
+		}
+		if size > v.AppliedSizeBytes {
+			v.AppliedSizeBytes = size
+		}
+		return nil
+	}, nil)
+	return err
+}
+
 // MarkInitialized records that the Nexus of generation gen wrote fresh metadata: later
 // starts must pass the committed in-sync sets.
 func (c *Client) MarkInitialized(ctx context.Context, uuid string, gen uint64) error {
@@ -369,6 +539,9 @@ func (c *Client) DeleteVolume(ctx context.Context, ref string) (schema.Volume, e
 		return schema.Volume{}, err
 	}
 	v, err := c.updateVolume(ctx, s.UUID, func(v *schema.Volume) error {
+		if v.AttachedNode != "" {
+			return fmt.Errorf("volume %s is attached to %s: %w", v.Name, v.AttachedNode, ErrAttached)
+		}
 		v.State = schema.VolDeleting
 		return nil
 	}, nil)

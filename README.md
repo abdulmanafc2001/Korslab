@@ -106,8 +106,13 @@ make e2e-repl            # three data planes: a 3-copy volume under kill -9, fre
 make e2e-cluster         # etcd + three nodes: placement, ejection, fencing, failover
 make e2e-disks           # disk discovery, hot add, drain and remove (image files only)
 make e2e-jepsen          # etcd + three nodes: concurrent workload under kills, freezes and failover
+make e2e-csi             # etcd + three data planes: CSI create, publish, snapshot, restore, expand, delete
 make bench               # benchmark profiles, results in build/bench/*.json
 ```
+
+Kubernetes manifests and a Dockerfile for the CSI controller and node plugin live in
+`deploy/kubernetes` (see `deploy/kubernetes/README.md`); `VolumeSnapshotClass` supports
+opt-in application-consistent snapshots via `parameters.fsfreeze: "true"`.
 
 ### Try the control plane
 
@@ -153,7 +158,7 @@ Every command and RPC is described in the [user guide](docs/user-guide.md).
 |---|---|---|
 | 0 | Foundations: tooling, crash simulator, test harness | ✅ Done |
 | 1 | Single-node block storage: journal, volumes, tiers, snapshots and clones, online grow, TRIM | ✅ Done |
-| 2 | Replicated block storage and CSI: replication, etcd control plane, disk lifecycle, fencing and failover (done); CSI, QoS, encryption, end-to-end CRC (next) | 🟡 ~70% |
+| 2 | Replicated block storage and CSI: replication, etcd control plane, disk lifecycle, fencing, failover and CSI (done); QoS, encryption, end-to-end CRC (next) | 🟡 ~75% |
 | 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | Planned |
 | 4 | Tiering, erasure coding, HDD garbage collection | Planned |
 | 5 | Direct client (vhost/ublk), live migration, ANA standby | Planned |

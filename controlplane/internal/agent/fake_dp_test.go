@@ -1,0 +1,318 @@
+package agent
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+)
+
+type fakeVol struct {
+	Name     string
+	SizeMB   uint64
+	Snapshot bool
+}
+
+type fakeSub struct {
+	AllowAnyHost bool
+	Hosts        []string
+}
+
+type fakeRvol struct {
+	Generation uint64
+	SizeMB     uint64
+	Frozen     bool
+	Fenced     bool
+	Etcd       bool
+}
+
+type fakeDP struct {
+	t      *testing.T
+	path   string
+	ln     net.Listener
+	mu     sync.Mutex
+	vols   map[string]*fakeVol
+	subs   map[string]*fakeSub
+	rvols  map[string]*fakeRvol
+	calls  []string
+	closed bool
+}
+
+func startFakeDP(t *testing.T) *fakeDP {
+	t.Helper()
+	dir := t.TempDir()
+	path := dir + "/dp.sock"
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeDP{t: t, path: path, ln: ln, vols: map[string]*fakeVol{}, subs: map[string]*fakeSub{},
+		rvols: map[string]*fakeRvol{}}
+	go f.serve()
+	t.Cleanup(func() {
+		f.mu.Lock()
+		f.closed = true
+		f.mu.Unlock()
+		ln.Close()
+		os.Remove(path)
+	})
+	return f
+}
+
+func (f *fakeDP) serve() {
+	for {
+		conn, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		go f.handle(conn)
+	}
+}
+
+func (f *fakeDP) handle(conn net.Conn) {
+	defer conn.Close()
+	for {
+		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     uint64          `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			return
+		}
+		result, rpcErr := f.call(req.Method, req.Params)
+		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+		if rpcErr != nil {
+			resp["error"] = map[string]any{"code": rpcErr.code, "message": rpcErr.msg}
+		} else {
+			resp["result"] = result
+		}
+		b, _ := json.Marshal(resp)
+		if _, err := conn.Write(append(b, '\n')); err != nil {
+			return
+		}
+	}
+}
+
+type fakeRPCErr struct {
+	code int
+	msg  string
+}
+
+func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
+	var p map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &p)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, method)
+	str := func(k string) string { s, _ := p[k].(string); return s }
+	num := func(k string) uint64 {
+		switch v := p[k].(type) {
+		case float64:
+			return uint64(v)
+		case int:
+			return uint64(v)
+		}
+		return 0
+	}
+	boolv := func(k string) bool { b, _ := p[k].(bool); return b }
+	enoent := func() (any, *fakeRPCErr) { return nil, &fakeRPCErr{-2, "No such file or directory"} }
+
+	switch method {
+	case "nvx_pr_config":
+		return true, nil
+	case "nvx_vol_list":
+		out := make([]map[string]any, 0, len(f.vols))
+		for _, v := range f.vols {
+			out = append(out, map[string]any{"name": v.Name, "size_mb": v.SizeMB, "snapshot": v.Snapshot})
+		}
+		return out, nil
+	case "nvmf_get_transports":
+		return []map[string]any{{"trtype": "TCP"}}, nil
+	case "nvmf_get_subsystems":
+		out := make([]map[string]any, 0, len(f.subs))
+		for nqn, s := range f.subs {
+			hosts := make([]map[string]any, 0, len(s.Hosts))
+			for _, h := range s.Hosts {
+				hosts = append(hosts, map[string]any{"nqn": h})
+			}
+			out = append(out, map[string]any{"nqn": nqn, "allow_any_host": s.AllowAnyHost, "hosts": hosts})
+		}
+		return out, nil
+	case "nvmf_create_subsystem":
+		nqn := str("nqn")
+		if _, ok := f.subs[nqn]; ok {
+			return nil, &fakeRPCErr{-17, "File exists"}
+		}
+		f.subs[nqn] = &fakeSub{AllowAnyHost: boolv("allow_any_host")}
+		return true, nil
+	case "nvmf_delete_subsystem":
+		delete(f.subs, str("nqn"))
+		return true, nil
+	case "nvmf_subsystem_add_ns", "nvmf_subsystem_add_listener":
+		if _, ok := f.subs[str("nqn")]; !ok {
+			return enoent()
+		}
+		return true, nil
+	case "nvmf_subsystem_add_host":
+		s, ok := f.subs[str("nqn")]
+		if !ok {
+			return enoent()
+		}
+		h := str("host")
+		if !slices.Contains(s.Hosts, h) {
+			s.Hosts = append(s.Hosts, h)
+			slices.Sort(s.Hosts)
+		}
+		return true, nil
+	case "nvmf_subsystem_remove_host":
+		s, ok := f.subs[str("nqn")]
+		if !ok {
+			return enoent()
+		}
+		s.Hosts = slices.DeleteFunc(s.Hosts, func(x string) bool { return x == str("host") })
+		return true, nil
+	case "nvmf_subsystem_allow_any_host":
+		s, ok := f.subs[str("nqn")]
+		if !ok {
+			return enoent()
+		}
+		s.AllowAnyHost = boolv("allow_any_host")
+		return true, nil
+	case "nvx_vol_create":
+		name := str("name")
+		if _, ok := f.vols[name]; ok {
+			return nil, &fakeRPCErr{-17, "File exists"}
+		}
+		f.vols[name] = &fakeVol{Name: name, SizeMB: num("size_mb")}
+		return true, nil
+	case "nvx_vol_grow":
+		v, ok := f.vols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		if num("size_mb") > v.SizeMB {
+			v.SizeMB = num("size_mb")
+		}
+		return true, nil
+	case "nvx_vol_snapshot":
+		src, ok := f.vols[str("volume")]
+		if !ok || src.Snapshot {
+			return enoent()
+		}
+		name := str("name")
+		if _, ok := f.vols[name]; ok {
+			return nil, &fakeRPCErr{-17, "File exists"}
+		}
+		f.vols[name] = &fakeVol{Name: name, SizeMB: src.SizeMB, Snapshot: true}
+		return true, nil
+	case "nvx_vol_clone":
+		snap, ok := f.vols[str("snapshot")]
+		if !ok || !snap.Snapshot {
+			return enoent()
+		}
+		name := str("name")
+		if _, ok := f.vols[name]; ok {
+			return nil, &fakeRPCErr{-17, "File exists"}
+		}
+		f.vols[name] = &fakeVol{Name: name, SizeMB: snap.SizeMB}
+		return true, nil
+	case "nvx_vol_delete":
+		delete(f.vols, str("name"))
+		return true, nil
+	case "nvx_rvol_create":
+		name := str("name")
+		f.rvols[name] = &fakeRvol{Generation: num("generation"), SizeMB: num("size_mb"), Etcd: true}
+		return true, nil
+	case "nvx_rvol_info":
+		r, ok := f.rvols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		return map[string]any{"generation": r.Generation, "size_mb": r.SizeMB, "frozen": r.Frozen,
+			"fenced": r.Fenced, "etcd": r.Etcd, "pgs": []any{}}, nil
+	case "nvx_rvol_delete":
+		delete(f.rvols, str("name"))
+		return true, nil
+	case "nvx_rvol_grow":
+		r, ok := f.rvols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		if num("size_mb") > r.SizeMB {
+			r.SizeMB = num("size_mb")
+		}
+		return true, nil
+	case "nvx_rvol_freeze":
+		r, ok := f.rvols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		r.Frozen = true
+		return true, nil
+	case "nvx_rvol_thaw":
+		r, ok := f.rvols[str("name")]
+		if !ok {
+			return enoent()
+		}
+		r.Frozen = false
+		return true, nil
+	case "nvx_rvol_add_member", "nvx_rvol_remove_member", "nvx_rvol_eject_member":
+		return true, nil
+	default:
+		return nil, &fakeRPCErr{-38, fmt.Sprintf("unsupported method %s", method)}
+	}
+}
+
+func (f *fakeDP) callCount(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == method {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeDP) volume(name string) (fakeVol, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.vols[name]
+	if !ok {
+		return fakeVol{}, false
+	}
+	return *v, true
+}
+
+func (f *fakeDP) subsystem(nqn string) (fakeSub, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.subs[nqn]
+	if !ok {
+		return fakeSub{}, false
+	}
+	out := fakeSub{AllowAnyHost: s.AllowAnyHost, Hosts: slices.Clone(s.Hosts)}
+	return out, true
+}
+
+func (f *fakeDP) rvol(name string) (fakeRvol, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.rvols[name]
+	if !ok {
+		return fakeRvol{}, false
+	}
+	return *r, true
+}

@@ -17,6 +17,76 @@ Each milestone ends with unit or crash tests that fail when its rule is broken, 
 | M5 ✅ | **Fencing and Nexus failover**: NVMe persistent reservations keyed by generation (PTPL), write-intent resync before serving I/O. Done as: a starting Nexus takes an Exclusive Access reservation (key = the etcd volume generation) on every member before any member I/O, preempting an older key and refusing to start under a newer one (`pr_acquire` target op; `remote.c` registers with a stable per-node host ID and acquires/preempts); the target answers a stale Nexus with a reservation conflict, which fences it (no ack, no ejection, no commit); the local member is checked by the same reservation on its own export; reservation state survives restarts (`pr.c`, custom SPDK reservation ops persisting to `--pr-dir`); a conflict from a member this Nexus never took (down at takeover) counts as unreachable, and its rejoin takes it over and rebuilds it whole. `cluster.MoveNexus` + `korsctl rvol move VOL --to NODE`; the old node's agent stops its stale Nexus. Limits: failover was started by hand until M6; M7 verifies that a stale partitioned Nexus refuses both writes and reads | 10.1: a stale Nexus can never write | unit: takeover, stale write refused with no replica write, older generation refused, member down at takeover rejoined whole; Go: `TestMoveNexus`; `scripts/test-cluster.sh` step 9: move with the old agent stopped, stale write fails in <10 s, reservation persists across a data-plane restart |
 | M6 ✅ | **Node-failure rebuild**: failed node marked DOWN after its 15 s liveness lease is missing (`DownSince` is kept until it returns); `down_out_interval` grace (default 10 min) with no replacement; automatic Nexus failover from a DOWN node; a returned node cancels a pending replacement and rejoins incrementally; after grace each failed PG member is replaced by `placement.Next` (HRW, rack preference, spare nodes first) as a `pending` member; the Nexus node adds/ejects/removes live PG members via `nvx_rvol_add_member/eject_member/remove_member`, rebuilds the new member (zero-grain skipping, degraded-bitmap catch-up) and commits it into `in_sync`; cluster-wide per-node limits of 4 inbound/4 outbound PG rebuilds and a configurable `--rebuild-qos-mbps` cap (default 500 MB/s, 0 = unlimited); stale shards on retired nodes are dropped by their agent | 5.8: rebuild and catch up without dropping below R; failed node never blocks I/O | Go tests for grace, auto failover, pending cancel, finalize and member cleanup; `scripts/test-node-failure.sh`: four nodes, kill a member, verify no move in grace, spare replaces it, reaches in-sync, old shard dropped, data intact |
 | M7 ✅ | **End-to-end and Jepsen-style tests** on 3 nodes: `scripts/test-jepsen.sh` starts etcd and three complete nodes with image-backed pools; `scripts/jepsen_workload.py` runs two concurrent 4 KiB slot workers whose blocks carry a sequence number, checking every read is neither older than the last acknowledged write nor corrupt, while the test kills and freezes followers, stops etcd, stops a follower agent, restarts the Nexus, and moves the Nexus to B while stale A is still running; final readback proves no acknowledged write was lost and stale A refuses both reads and writes | 12.1: no acked write lost, no stale read | `scripts/test-jepsen.sh` (`make e2e-jepsen`); local seeds 1-3 and dev-22 pass (dev-22 seed 1: 493 ops, 254 acked writes) |
+| M8 ✅ | **CSI driver (RWO)**: CSI v1.9 controller and node plugin in `controlplane/cmd/korslab-csi`; etcd-backed create/delete RWO attach with host-NQN allow-list, crash-consistent snapshots with a Nexus write barrier, opt-in `fsfreeze` application-consistent snapshots through the node plugin, snapshot restore by shard clone, online expansion including cross-64 GiB PG growth, NVMe/TCP connect/format/mount/rescan via the node plugin, and Kubernetes controller/node/sidecar manifests in `deploy/kubernetes`. Includes multi-node integration script `scripts/test-csi.sh` driving real data planes | 5.5-5.8 and Kubernetes CSI volume lifecycle | Go tests for cluster attach/snapshot/restore/expand, agent reconciliation against etcd with a fake data-plane RPC server, application-consistent snapshot freeze/thaw hooks, CSI controller and node services; `scripts/test-csi.sh` (`make e2e-csi`) creates, publishes with host allow-list, snapshots under writes, restores, expands online, unpublishes and deletes |
 
-Later Phase 2 items, after M7: end-to-end CRC (10.2) with read repair from a peer, quota and QoS leases,
-Nexus-side AES-256-XTS, CSI (RWO).
+Later Phase 2 items, after M8: end-to-end CRC (10.2) with read repair from a peer, quota and QoS leases,
+Nexus-side AES-256-XTS.
+
+## M8 detail: CSI driver (RWO)
+
+The CSI driver is a second Go binary in `controlplane/cmd/korslab-csi`, implementing CSI
+v1.9+ identity, controller and node services. It reuses the control-plane etcd records
+instead of adding a second metadata store.
+
+- **Controller plugin** (`--mode=controller`, needs etcd):
+  - `CreateVolume`: idempotent by CSI name; creates a replicated volume record through
+    `cluster.CreateVolume`, with `replicas` from StorageClass parameters (default 3).
+    Restoring from a snapshot clones each member's local shard snapshot instead of a
+    blank shard (`Volume.SourceSnapshot`).
+  - `DeleteVolume`: refuses while attached, marks the volume deleting (agents tear down
+    shards), idempotent.
+  - `ControllerPublishVolume` / `ControllerUnpublishVolume`: RWO attach/detach stored on
+    the volume record (`AttachedNode`, `AttachedHostNQN`). Publish returns the Nexus
+    address and subsystem NQN in `publish_context`. The Nexus agent exports CSI-attached
+    volumes with `allow_any_host=false` and only the attached host NQN in the allow-list;
+    shard exports stay `allow_any_host=true` for internal replication. Legacy volumes not
+    attached through CSI keep the old export behavior.
+  - `ControllerExpandVolume`: raises the desired size in etcd; waits until the Nexus agent
+    has grown every in-sync shard and the Nexus bdev (`AppliedSizeBytes`).
+  - `CreateSnapshot` / `DeleteSnapshot`: snapshot records in etcd plus a coordinator on
+    the source volume's Nexus agent. Crash-consistent snapshots are the default: the
+    Nexus freezes new writes (`nvx_rvol_freeze`), drains in-flight writes, each in-sync
+    shard agent takes a local O(1) snapshot (`nvx_vol_snapshot`), then the barrier lifts
+    (`nvx_rvol_thaw`). Any failed shard snapshot cleans up all shard snapshots and fails
+    the CSI snapshot.
+  - **Application-consistent snapshots**: `CreateSnapshotRequest.Parameters["fsfreeze"]`
+    (from VolumeSnapshotClass `parameters`) requires an attached source volume and starts
+    the snapshot in `freezing` with `HostNode` set to the attached node. The node plugin
+    runs `fsfreeze -f` on the staging mount, records the result in the snapshot freeze
+    record, and only then does the owner agent take the Nexus write barrier and shard
+    snapshots; it thaws with `fsfreeze -u` after the snapshot leaves `creating`. Freeze
+    markers survive node-plugin restarts; unpublish/unstage refuse to remove a frozen
+    volume. Raw-block or failed freezes fail the snapshot.
+- **Node plugin** (`--mode=node`, DaemonSet, privileged):
+  - `NodeGetInfo` returns the Kubernetes node name; the host NQN is derived
+    deterministically from it so controller and node agree.
+  - `NodeStageVolume`: NVMe/TCP connect to the Nexus (`nvme connect` with the allow-listed
+    host NQN), find the namespace block device in sysfs, format ext4/xfs for filesystem
+    volumes (never reformat a non-empty filesystem), mount at the staging path.
+  - `NodePublishVolume` / `NodeUnpublishVolume`: bind mount filesystem or block device
+    at the target path; unmount on unpublish. Unpublish/unstage fail while the volume has
+    a freeze marker for an active snapshot.
+  - `NodeUnstageVolume`: unmount staging path and `nvme disconnect`.
+  - `NodeExpandVolume`: rescan the namespace, then `resize2fs` or `xfs_growfs` online.
+  - **Snapshot hooks**: in node mode with `--etcd` non-empty (default
+    `127.0.0.1:2379`; empty disables hooks), a background reconciler watches etcd snapshot
+    records, freezes/thaws filesystems for application-consistent snapshots, reports
+    `SnapshotFreezeNode` state, and keeps markers under `<state-dir>/freezes`.
+- **Kubernetes deployment**: `deploy/kubernetes` provides a Dockerfile and kustomize
+  manifests: controller Deployment with provisioner/attacher/resizer/snapshotter sidecars
+  and RBAC, privileged node DaemonSet with node-driver-registrar and host mounts, plus
+  `CSIDriver`, `StorageClass` (`replicas` parameter, expandable) and `VolumeSnapshotClass`
+  (`fsfreeze` opt-in). See `deploy/kubernetes/README.md`.
+- **Placement and layout**: snapshots store the source's in-sync member layout; restoring
+  a snapshot creates a volume on those members so each node can clone its local shard
+  snapshot. Volume expansion grows every shard, updates each `Shard.SizeBytes`, then
+  grows the Nexus (`nvx_rvol_grow`) once all in-sync shards report the new size.
+- **Data plane additions**: `nvx_rvol_grow`, `nvx_rvol_freeze` and `nvx_rvol_thaw` in
+  `rvol.c`. Freeze queues new client writes and waits for in-flight writes to drain; an
+  automatic timeout thaws a barrier whose agent died.
+- **Verification**: Go tests for attach/detach, expansion, snapshots, restore, host
+  allow-listing, agent reconciliation (against the real etcd with a fake data-plane RPC
+  server), application-consistent snapshot freeze/thaw hooks and node refusal while
+  frozen, CSI controller and node services (fake mount/exec/sysfs), plus a multi-node
+  script that drives the CSI controller through an etcd cluster and data planes, takes a
+  snapshot while writes run, restores it, expands, and checks the host NQN allow-list.

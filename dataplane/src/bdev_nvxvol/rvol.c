@@ -41,6 +41,10 @@
  *       in_sync absent: a new volume (all members in sync, fresh metadata)
  *   nvx_rvol_delete {name}
  *   nvx_rvol_info   {name}   members, per-PG states and degraded grains, committed sets, stats
+ *   nvx_rvol_grow   {name, size_mb}  grow every local shard's view and the Nexus online
+ *   nvx_rvol_freeze {name, timeout_ms?}  stop new client writes and wait for in-flight writes
+ *                                    to drain (snapshot I/O barrier); timeout_ms auto-thaws
+ *   nvx_rvol_thaw   {name}   lift the write barrier
  */
 #include "bdev_nvxvol_internal.h"
 #include "korslab/nexus.h"
@@ -129,6 +133,9 @@ struct rv_vol {
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_grains;
+	bool frozen;                    /* write barrier (snapshot) */
+	uint64_t freeze_deadline;       /* auto-thaw if the agent dies holding the barrier */
+	int writes_active;              /* write batches executing (Nexus thread) */
 	struct nvx_nexus_recovery rec;
 	uint64_t commits;
 	char *commit_sock;                      /* agent socket, NULL: commit in memory */
@@ -577,7 +584,13 @@ rv_wbatch_ult(void *arg)
 {
 	struct rv_wbatch *b = arg;
 
+	/* Snapshot barrier: new client writes wait here until the barrier lifts. */
+	while (b->v->frozen) {
+		ABT_thread_yield();
+	}
+	__atomic_add_fetch(&b->v->writes_active, 1, __ATOMIC_SEQ_CST);
 	rv_wbatch_exec(b);
+	__atomic_sub_fetch(&b->v->writes_active, 1, __ATOMIC_SEQ_CST);
 	free(b);
 	rv_ult_done();
 }
@@ -662,8 +675,13 @@ rv_tick_ult(void *arg)
 	ABT_mutex_lock(X.vlock);
 	X.replace_epoch = epoch;
 	TAILQ_FOREACH(v, &X.nx_vols, nx_link) {
-		int rc = nvx_nexus_tick(v->nexus, now);
+		int rc;
 
+		if (v->frozen && now >= v->freeze_deadline) {
+			v->frozen = false;
+			SPDK_WARNLOG("nvx_rvol %s: snapshot barrier timed out, writes resume\n", v->name);
+		}
+		rc = nvx_nexus_tick(v->nexus, now);
 		if (rc) {
 			SPDK_ERRLOG("nvx_rvol %s: tick: %s\n", v->name, spdk_strerror(-rc));
 		}
@@ -1787,6 +1805,7 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "size_mb", v->size_blocks * NVX_BLOCK_SIZE >> 20);
 	spdk_json_write_named_uint32(w, "pg_count", v->pg_count);
 	spdk_json_write_named_bool(w, "fenced", nvx_nexus_is_fenced(v->nexus));
+	spdk_json_write_named_bool(w, "frozen", v->frozen);
 	spdk_json_write_named_uint64(w, "commits", v->commits);
 	spdk_json_write_named_uint64(w, "generation", v->generation);
 	spdk_json_write_named_bool(w, "etcd", v->commit_sock != NULL);
@@ -1891,6 +1910,210 @@ rpc_nvx_rvol_info(struct spdk_jsonrpc_request *req, const struct spdk_json_val *
 	rv_submit(r, rv_info_run, rv_create_free, v, req);
 }
 SPDK_RPC_REGISTER("nvx_rvol_info", rpc_nvx_rvol_info, SPDK_RPC_RUNTIME)
+
+struct rv_grow_arg {
+	struct spdk_jsonrpc_request *req;
+	uint64_t size_mb;
+};
+
+struct rv_resize_msg {
+	struct rv_vol *v;
+	uint64_t blocks;
+	int rc;
+	bool done;
+};
+
+static void
+rv_resize_msg_cb(void *arg)
+{
+	struct rv_resize_msg *m = arg;
+
+	m->rc = spdk_bdev_notify_blockcnt_change(&m->v->bdev, m->blocks);
+	__atomic_store_n(&m->done, true, __ATOMIC_RELEASE);
+}
+
+/* spdk_bdev_notify_blockcnt_change must run on an SPDK thread (it takes bdev locks
+ * that assert the caller is one), while Nexus operations run on the Argobots thread. */
+static int
+rv_notify_resize(struct rv_vol *v, const struct spdk_thread *thread, uint64_t blocks)
+{
+	struct rv_resize_msg m = { .v = v, .blocks = blocks };
+
+	spdk_thread_send_msg(thread, rv_resize_msg_cb, &m);
+	while (!__atomic_load_n(&m.done, __ATOMIC_ACQUIRE)) {
+		ABT_thread_yield();
+	}
+	return m.rc;
+}
+
+static void
+rv_grow_run(struct rv_req *r)
+{
+	struct rv_vol *v = r->v;
+	struct rv_grow_arg *a = r->arg;
+	uint64_t blocks = a->size_mb * (1024 * 1024 / NVX_BLOCK_SIZE);
+	int rc = 0;
+
+	if (!blocks) {
+		rc = -EINVAL;
+	} else if (blocks < v->size_blocks) {
+		rc = -EINVAL;
+	} else if (blocks > v->size_blocks) {
+		rc = nvx_nexus_grow(v->nexus, blocks);
+		if (!rc) {
+			v->size_blocks = blocks;
+			for (uint32_t i = 0; i < v->nmem; i++) {
+				if (v->mem[i].shard) {
+					v->mem[i].shard_blocks = blocks + NVX_NEXUS_META_BLOCKS;
+				}
+			}
+			rc = rv_notify_resize(v, r->thread, blocks);
+			if (rc) {
+				SPDK_ERRLOG("nvx_rvol %s: notify block count: %s\n", v->name,
+					    spdk_strerror(-rc));
+			}
+		}
+	}
+	if (rc) {
+		spdk_jsonrpc_send_error_response(a->req, rc, spdk_strerror(-rc));
+	} else {
+		SPDK_NOTICELOG("nvx_rvol %s: grew to %" PRIu64 " MiB\n", v->name, blocks * NVX_BLOCK_SIZE >> 20);
+		spdk_jsonrpc_send_bool_response(a->req, true);
+	}
+	free(a);
+}
+
+static void
+rpc_nvx_rvol_grow(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	static const struct spdk_json_object_decoder dec[] = {
+		{"name", offsetof(struct rpc_create, name), spdk_json_decode_string, false},
+		{"size_mb", offsetof(struct rpc_create, size_mb), spdk_json_decode_uint64, false},
+	};
+	struct rpc_create c = {};
+	struct rv_vol *v;
+	struct rv_req *r;
+	struct rv_grow_arg *a;
+
+	if (spdk_json_decode_object(params, dec, SPDK_COUNTOF(dec), &c) || !c.size_mb) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		free(c.name);
+		return;
+	}
+	v = rv_by_name(c.name);
+	free(c.name);
+	if (!v) {
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	a = calloc(1, sizeof(*a));
+	r = calloc(1, sizeof(*r));
+	if (!a || !r) {
+		free(a);
+		free(r);
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	a->req = req;
+	a->size_mb = c.size_mb;
+	rv_submit(r, rv_grow_run, rv_create_free, v, a);
+}
+SPDK_RPC_REGISTER("nvx_rvol_grow", rpc_nvx_rvol_grow, SPDK_RPC_RUNTIME)
+
+struct rv_freeze_arg {
+	struct spdk_jsonrpc_request *req;
+	uint64_t timeout_ms;
+};
+
+static void
+rv_freeze_run(struct rv_req *r)
+{
+	struct rv_vol *v = r->v;
+	struct rv_freeze_arg *a = r->arg;
+
+	v->frozen = true;
+	while (__atomic_load_n(&v->writes_active, __ATOMIC_SEQ_CST) > 0) {
+		ABT_thread_yield();
+	}
+	v->freeze_deadline = now_ms() + (a->timeout_ms ? a->timeout_ms : 60000);
+	SPDK_NOTICELOG("nvx_rvol %s: write barrier active\n", v->name);
+	spdk_jsonrpc_send_bool_response(a->req, true);
+	free(a);
+}
+
+static void
+rv_thaw_run(struct rv_req *r)
+{
+	struct rv_vol *v = r->v;
+	struct spdk_jsonrpc_request *req = r->arg;
+
+	v->frozen = false;
+	v->freeze_deadline = 0;
+	SPDK_NOTICELOG("nvx_rvol %s: write barrier lifted\n", v->name);
+	spdk_jsonrpc_send_bool_response(req, true);
+}
+
+static void
+rpc_nvx_rvol_freeze(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	static const struct spdk_json_object_decoder dec[] = {
+		{"name", offsetof(struct rpc_create, name), spdk_json_decode_string, false},
+		{"timeout_ms", offsetof(struct rpc_create, io_timeout_ms), spdk_json_decode_uint32, true},
+	};
+	struct rpc_create c = {};
+	struct rv_vol *v;
+	struct rv_req *r;
+	struct rv_freeze_arg *a;
+
+	if (spdk_json_decode_object(params, dec, SPDK_COUNTOF(dec), &c)) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		free(c.name);
+		return;
+	}
+	v = rv_by_name(c.name);
+	free(c.name);
+	if (!v) {
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	a = calloc(1, sizeof(*a));
+	r = calloc(1, sizeof(*r));
+	if (!a || !r) {
+		free(a);
+		free(r);
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	a->req = req;
+	a->timeout_ms = c.io_timeout_ms ? c.io_timeout_ms : 60000;
+	rv_submit(r, rv_freeze_run, rv_create_free, v, a);
+}
+SPDK_RPC_REGISTER("nvx_rvol_freeze", rpc_nvx_rvol_freeze, SPDK_RPC_RUNTIME)
+
+static void
+rpc_nvx_rvol_thaw(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	struct rpc_name n = {};
+	struct rv_vol *v;
+	struct rv_req *r;
+
+	if (spdk_json_decode_object(params, rpc_name_dec, SPDK_COUNTOF(rpc_name_dec), &n)) {
+		spdk_jsonrpc_send_error_response(req, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+		return;
+	}
+	v = rv_by_name(n.name);
+	free(n.name);
+	if (!v) {
+		spdk_jsonrpc_send_error_response(req, -ENOENT, spdk_strerror(ENOENT));
+		return;
+	}
+	if (!(r = calloc(1, sizeof(*r)))) {
+		spdk_jsonrpc_send_error_response(req, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	rv_submit(r, rv_thaw_run, rv_create_free, v, req);
+}
+SPDK_RPC_REGISTER("nvx_rvol_thaw", rpc_nvx_rvol_thaw, SPDK_RPC_RUNTIME)
 
 
 /* ---------------------------------------------------------------- live membership */

@@ -78,6 +78,16 @@ type Volume struct {
 	Initialized bool      `json:"initialized"` // fresh Nexus metadata written: restarts pass in_sync
 	Degraded    bool      `json:"placement_degraded,omitempty"`
 	Created     time.Time `json:"created"`
+
+	// CSI attachment (Phase 2 M8): RWO volumes have at most one attached host. The
+	// Nexus agent exports an attached volume only to this host NQN.
+	AttachedNode    string `json:"attached_node,omitempty"`
+	AttachedHostNQN string `json:"attached_host_nqn,omitempty"`
+	// SourceSnapshot is set when this volume is restored from a snapshot; each member
+	// clones its local shard snapshot instead of creating an empty shard.
+	SourceSnapshot string `json:"source_snapshot,omitempty"`
+	// AppliedSizeBytes is the size the Nexus has actually grown to (online expansion).
+	AppliedSizeBytes uint64 `json:"applied_size_bytes,omitempty"`
 }
 
 // MemberNode returns the node of member id, or "".
@@ -130,6 +140,9 @@ type Shard struct {
 	ID    uint32 `json:"id"`
 	Trid  string `json:"trid"`
 	Ready bool   `json:"ready"`
+	// SizeBytes is the logical volume size the shard has been grown to (without the
+	// Nexus metadata prefix). The Nexus grows only after every in-sync shard reaches it.
+	SizeBytes uint64 `json:"size_bytes,omitempty"`
 }
 
 // Volume and PG keys (spec 5.3). PGs and shards have prefixes of their own (not
@@ -142,6 +155,73 @@ func PGKey(uuid string, pg uint32) string { return fmt.Sprintf("%s%d", PGsPrefix
 func ShardsPrefix(uuid string) string     { return Prefix + "/shards/" + uuid + "/" }
 func ShardKey(uuid, node string) string   { return ShardsPrefix(uuid) + node }
 func LeaseKey(uuid string) string         { return Prefix + "/leases/" + uuid }
+
+// Snapshot states (Phase 2 M8). A snapshot record is per volume image, not per node:
+// each member node keeps one local read-only shard snapshot named snap-<uuid>.
+const (
+	SnapshotCreating = "creating" // agents coordinate the barrier and local snapshots
+	SnapshotReady    = "ready"    // every member holds its local shard snapshot
+	SnapshotDeleting = "deleting" // agents delete local snapshots; the last removes the record
+	SnapshotFailed   = "failed"   // creation failed; agents clean up local snapshots
+)
+
+// SnapshotPhaseFreezing is set for an application-consistent snapshot before the Nexus
+// I/O barrier: the node plugin on HostNode freezes the mounted filesystem and reports
+// the result in a SnapshotFreezeNode record.
+const SnapshotPhaseFreezing = "freezing"
+
+// SnapshotPhaseSnapshotting is set by the owning Nexus agent after the I/O barrier is
+// active: member agents may now take their local shard snapshots.
+const SnapshotPhaseSnapshotting = "snapshotting"
+
+// Snapshot is /korslab/v1/snapshots/<uuid>. Members is the in-sync member layout at
+// snapshot time; restoring clones the local snapshot on each of those nodes.
+type Snapshot struct {
+	UUID       string    `json:"uuid"`
+	Name       string    `json:"name"`
+	SourceUUID string    `json:"source_uuid"`
+	SizeBytes  uint64    `json:"size_bytes"`
+	Members    []Member  `json:"members"`
+	OwnerNode  string    `json:"owner_node,omitempty"`
+	Generation uint64    `json:"generation,omitempty"`
+	Phase      string    `json:"phase,omitempty"`
+	State      string    `json:"state"`
+	Error      string    `json:"error,omitempty"`
+	Created    time.Time `json:"created"`
+
+	// ApplicationConsistent requests an fsfreeze hook before the Nexus write barrier.
+	// HostNode is the CSI-attached node whose node plugin freezes the staging mount.
+	ApplicationConsistent bool   `json:"application_consistent,omitempty"`
+	HostNode              string `json:"host_node,omitempty"`
+}
+
+// SnapshotNode is /korslab/v1/snapshotnodes/<uuid>/<node>: one member's result.
+type SnapshotNode struct {
+	Node    string `json:"node"`
+	Done    bool   `json:"done,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Deleted bool   `json:"deleted,omitempty"`
+}
+
+// SnapshotFreezeNode is /korslab/v1/snapshotfreezes/<uuid>/<node>: the CSI node plugin's
+// fsfreeze hook result for an application-consistent snapshot.
+type SnapshotFreezeNode struct {
+	Node   string `json:"node"`
+	Frozen bool   `json:"frozen,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func SnapshotsPrefix() string                  { return Prefix + "/snapshots/" }
+func SnapshotKey(uuid string) string           { return SnapshotsPrefix() + uuid }
+func SnapshotNameKey(name string) string       { return Prefix + "/snapshotnames/" + name }
+func SnapshotNamePrefix() string               { return Prefix + "/snapshotnames/" }
+func SnapshotNodesPrefix(uuid string) string   { return Prefix + "/snapshotnodes/" + uuid + "/" }
+func SnapshotNodeKey(uuid, node string) string { return SnapshotNodesPrefix(uuid) + node }
+func SnapshotFreezesPrefix(uuid string) string { return Prefix + "/snapshotfreezes/" + uuid + "/" }
+func SnapshotFreezeKey(uuid, node string) string {
+	return SnapshotFreezesPrefix(uuid) + node
+}
+func SnapshotVolumeName(uuid string) string { return "snap-" + uuid }
 
 // IDFromKey returns the last path element of a key.
 func IDFromKey(key string) string {

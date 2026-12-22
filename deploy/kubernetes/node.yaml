@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: korslab-csi-node
+  namespace: korslab-system
+  labels:
+    app.kubernetes.io/name: korslab-csi
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: korslab-csi
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: korslab-csi
+        app.kubernetes.io/component: node
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: korslab-csi
+          image: korslab/korslab-csi:latest # replace with your built image
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          args:
+            - --mode=node
+            - --endpoint=unix:///csi/csi.sock
+            - --node-id=$(NODE_NAME)
+            - --etcd=$(ETCD_ENDPOINTS)
+            - --nqn=nqn.2026-12.io.korslab
+            - --state-dir=/var/lib/korslab/csi
+            - --timeout=2m
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: ETCD_ENDPOINTS
+              value: "http://etcd.korslab-system.svc.cluster.local:2379" # CHANGE ME
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: kubelet-dir
+              mountPath: /var/lib/kubelet
+              mountPropagation: Bidirectional
+            - name: dev-dir
+              mountPath: /dev
+            - name: sys-dir
+              mountPath: /sys
+            - name: state-dir
+              mountPath: /var/lib/korslab/csi
+            - name: run-dir
+              mountPath: /run
+              mountPropagation: HostToContainer
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --registration-dir=/registration
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.korslab.io/csi.sock
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi.korslab.io
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: DirectoryOrCreate
+        - name: kubelet-dir
+          hostPath:
+            path: /var/lib/kubelet
+            type: Directory
+        - name: dev-dir
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: sys-dir
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: state-dir
+          hostPath:
+            path: /var/lib/korslab/csi
+            type: DirectoryOrCreate
+        - name: run-dir
+          hostPath:
+            path: /run
+            type: Directory

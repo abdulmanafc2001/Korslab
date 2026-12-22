@@ -15,7 +15,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 |---|---|---|---|---|
 | 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
 | 1 | Single-node block storage | 6–8 months | ✅ | 100% |
-| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~70% |
+| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~75% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
 | 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
 | 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
@@ -85,7 +85,7 @@ storage work and verified on dev-22.
 | M5 | Fencing and Nexus failover: NVMe persistent reservations keyed by generation; `korsctl rvol move` (failover is started by hand until M6) | ✅ |
 | M6 | Node-failure rebuild: mark a node down, automatic Nexus failover, HRW replacement, copy and catch up, per-node rebuild limits and QoS cap | ✅ |
 | M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ✅ |
-| M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ⬜ |
+| M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ✅ |
 | M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ⬜ |
 | M10 | Encryption at rest: AES-256-XTS in the Nexus | ⬜ |
 | M11 | End-to-end CRC with read repair from a peer copy | ⬜ |
