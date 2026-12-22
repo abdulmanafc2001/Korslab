@@ -4,6 +4,7 @@
  * replication: in-sync set, ejection, fencing, read failover, rebuild (spec 5.5-5.8).
  */
 #include "korslab/nexus.h"
+#include "korslab/crypto.h"
 #include "korslab/rng.h"
 
 #include <CUnit/Basic.h>
@@ -972,9 +973,10 @@ fill_block(uint8_t *b, uint64_t lba, uint32_t ver)
 }
 
 static struct nvx_nexus *
-repl_nexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep)
+repl_nexus_key(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep, const uint8_t *key)
 {
-	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit };
+	struct nvx_nexus_opts o = { .size_blocks = blocks, .pg_count = pg_count, .commit_in_sync = rep_commit,
+		.xts_key = key };
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	struct nvx_nexus *n = NULL;
 
@@ -994,6 +996,12 @@ repl_nexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep)
 	}
 	R.n = n;
 	return n;
+}
+
+static struct nvx_nexus *
+repl_nexus(uint64_t blocks, uint32_t pg_count, struct rep *reps, uint32_t nrep)
+{
+	return repl_nexus_key(blocks, pg_count, reps, nrep, NULL);
 }
 
 static bool
@@ -1305,6 +1313,111 @@ test_repl_rejoin_full(void)
 	for (uint32_t i = 0; i < 3; i++) {
 		rep_fini(&r[i]);
 	}
+}
+
+/* Encryption at rest: client plaintext is encrypted before fan-out, decrypted after read,
+ * batches leave caller buffers untouched, rebuild copies raw ciphertext, and TRIM is refused. */
+static void
+test_encryption(void)
+{
+	const uint64_t blocks = 4096;
+	struct rep r[2];
+	struct nvx_nexus *n;
+	uint8_t key[NVX_XTS_KEY_SIZE], buf[8 * BS], orig[8 * BS], out[8 * BS], expected[8 * BS];
+	struct nvx_xts x;
+	uint8_t b[2][4 * BS];
+	struct nvx_nexus_wreq w[2];
+	uint64_t left = 0;
+
+	for (uint32_t i = 0; i < NVX_XTS_KEY_SIZE; i++) {
+		key[i] = (uint8_t)(0x20 + i * 7);
+	}
+	CU_ASSERT_EQUAL(nvx_xts_init(&x, key), 0);
+	rep_init(&r[0], 10, blocks);
+	rep_init(&r[1], 11, blocks);
+	n = repl_nexus_key(blocks, 1, r, 2, key);
+	CU_ASSERT_TRUE(nvx_nexus_is_encrypted(n));
+
+	for (uint32_t i = 0; i < 8; i++) {
+		fill_block(buf + i * BS, 100 + i, 1);
+	}
+	memcpy(orig, buf, sizeof(buf));
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 100, 8, buf, 0), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, orig, sizeof(buf)), 0);
+	CU_ASSERT_EQUAL(nvx_xts_encrypt(&x, 100, 8, orig, expected), 0);
+	CU_ASSERT_TRUE(memcmp(expected, orig, sizeof(expected)) != 0);
+	for (uint32_t i = 0; i < 8; i++) {
+		uint8_t got[BS];
+
+		rep_get(&r[0], 100 + i, 1, got);
+		CU_ASSERT_EQUAL(memcmp(got, expected + i * BS, BS), 0);
+		rep_get(&r[1], 100 + i, 1, got);
+		CU_ASSERT_EQUAL(memcmp(got, expected + i * BS, BS), 0);
+	}
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 100, 8, out), 0);
+	CU_ASSERT_EQUAL(memcmp(out, orig, sizeof(out)), 0);
+
+	/* Batch: two disjoint chunks, caller buffers unchanged, each LBA uses its own tweak. */
+	for (uint32_t k = 0; k < 2; k++) {
+		for (uint32_t i = 0; i < 4; i++) {
+			fill_block(b[k] + i * BS, 200 + k * 8 + i, 2);
+		}
+		w[k] = (struct nvx_nexus_wreq){ .lba = 200 + k * 8, .nblocks = 4, .buf = b[k] };
+	}
+	uint8_t b0[4 * BS], b1[4 * BS];
+
+	memcpy(b0, b[0], sizeof(b0));
+	memcpy(b1, b[1], sizeof(b1));
+	CU_ASSERT_EQUAL(nvx_nexus_write_batch(n, w, 2), 0);
+	CU_ASSERT_EQUAL(w[0].rc, 0);
+	CU_ASSERT_EQUAL(w[1].rc, 0);
+	CU_ASSERT_EQUAL(memcmp(b[0], b0, sizeof(b0)), 0);
+	CU_ASSERT_EQUAL(memcmp(b[1], b1, sizeof(b1)), 0);
+	CU_ASSERT_EQUAL(nvx_xts_encrypt(&x, 200, 4, b0, expected), 0);
+	for (uint32_t i = 0; i < 4; i++) {
+		uint8_t got[BS];
+
+		rep_get(&r[0], 200 + i, 1, got);
+		CU_ASSERT_EQUAL(memcmp(got, expected + i * BS, BS), 0);
+	}
+	CU_ASSERT_EQUAL(nvx_xts_encrypt(&x, 208, 4, b1, expected), 0);
+	for (uint32_t i = 0; i < 4; i++) {
+		uint8_t got[BS];
+
+		rep_get(&r[0], 208 + i, 1, got);
+		CU_ASSERT_EQUAL(memcmp(got, expected + i * BS, BS), 0);
+	}
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 200, 4, out), 0);
+	CU_ASSERT_EQUAL(memcmp(out, b0, sizeof(b0)), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 208, 4, out), 0);
+	CU_ASSERT_EQUAL(memcmp(out, b1, sizeof(b1)), 0);
+
+	/* Rebuild copies ciphertext bit for bit; a later read still yields plaintext once. */
+	r[1].broken = true;
+	for (uint32_t i = 0; i < 8; i++) {
+		fill_block(buf + i * BS, 1000 + i, 3);
+	}
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 1000, 8, buf, 0), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_OUT);
+	r[1].broken = false;
+	CU_ASSERT_EQUAL(nvx_nexus_rejoin(n, 0, 11), 0);
+	while (left || state_of(n, 0, 11) == NVX_NEXUS_REBUILDING) {
+		CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 11, 16, &left), 0);
+		if (!left) {
+			break;
+		}
+	}
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 0, blocks));
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 1000, 8, out), 0);
+	CU_ASSERT_EQUAL(memcmp(out, buf, sizeof(out)), 0);
+
+	/* TRIM cannot preserve XTS plaintext zero semantics without re-encrypting. */
+	CU_ASSERT_EQUAL(nvx_nexus_unmap(n, 0, 1), -ENOTSUP);
+	nvx_nexus_destroy(n);
+	nvx_xts_wipe(&x);
+	rep_fini(&r[0]);
+	rep_fini(&r[1]);
 }
 
 /* All in-sync members fail: the write fails and nothing is committed. A refused commit fences. */
@@ -3191,6 +3304,7 @@ main(void)
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
 	CU_add_test(s, "replication: remote members get writes in parallel", test_repl_async_fanout);
 	CU_add_test(s, "replication: batched writes go out together, in order", test_repl_batch);
+	CU_add_test(s, "encryption: XTS write/read/batch/rebuild", test_encryption);
 	CU_add_test(s, "replication: randomized fault model", test_repl_model);
 	CU_add_test(s, "persist: in-flight write re-synced after a crash", test_persist_intent_resync);
 	CU_add_test(s, "persist: intent chunks: one update per chunk, whole chunk re-synced", test_persist_intent_chunk);

@@ -16,7 +16,7 @@ import (
 
 // Replicated volumes: records in etcd, built by the agents (internal/agent).
 
-func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+func parseRvolCreate(args []string) (cluster.CreateVolumeOpts, error) {
 	fs := flag.NewFlagSet("rvol create", flag.ContinueOnError)
 	name := fs.String("name", "", "volume name")
 	size := fs.String("size", "", "size, e.g. 100GiB")
@@ -25,22 +25,32 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	maxIOPS := fs.Uint64("max-iops", 0, "volume IOPS limit (0 = unlimited)")
 	maxBW := fs.Uint64("max-bw-mbps", 0, "volume bandwidth limit in MB/s (0 = unlimited)")
 	burst := fs.Uint64("burst-iops", 0, "IOPS burst bucket depth (0 = one second of --max-iops)")
+	encrypted := fs.Bool("encrypted", false, "encrypt data at rest (requires --kek-file on create)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return cluster.CreateVolumeOpts{}, err
 	}
 	if *name == "" || *size == "" {
-		return fmt.Errorf("rvol create needs --name and --size")
+		return cluster.CreateVolumeOpts{}, fmt.Errorf("rvol create needs --name and --size")
 	}
 	bytes, err := parseSize(*size)
 	if err != nil {
-		return err
+		return cluster.CreateVolumeOpts{}, err
 	}
 	bps, err := mbpsToBytes(*maxBW)
 	if err != nil {
+		return cluster.CreateVolumeOpts{}, err
+	}
+	return cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
+		NexusNode: *nexus, QoS: schema.QoS{MaxIOPS: *maxIOPS, MaxBytesPerSec: bps, BurstIOPS: *burst},
+		Encrypted: *encrypted}, nil
+}
+
+func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+	opts, err := parseRvolCreate(args)
+	if err != nil {
 		return err
 	}
-	v, err := c.CreateVolume(ctx, cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
-		NexusNode: *nexus, QoS: schema.QoS{MaxIOPS: *maxIOPS, MaxBytesPerSec: bps, BurstIOPS: *burst}})
+	v, err := c.CreateVolume(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -54,6 +64,9 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	}
 	if v.QoS() != (schema.QoS{}) {
 		fmt.Printf("  qos: %s\n", formatQoS(v.QoS()))
+	}
+	if v.Encrypted {
+		fmt.Printf("  encrypted: lineage %s\n", v.LineageID)
 	}
 	if v.Degraded {
 		fmt.Println("  PLACEMENT_DEGRADED: fewer racks than replicas")
@@ -195,6 +208,11 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 		s.Name, s.UUID, s.SizeBytes>>20, s.PGCount, s.Replicas, s.State, s.Generation, s.NexusNode)
 	if s.QoS() != (schema.QoS{}) {
 		fmt.Printf("  qos %s\n", formatQoS(s.QoS()))
+	}
+	if s.Encrypted {
+		fmt.Printf("  encrypted: lineage %s\n", s.LineageID)
+	} else {
+		fmt.Println("  encryption: none")
 	}
 	shard := map[uint32]schema.Shard{}
 	for _, sh := range s.Shards {

@@ -20,6 +20,22 @@ reclaimPolicy: Delete
 allowVolumeExpansion: true
 volumeBindingMode: WaitForFirstConsumer
 ---
+# Encrypted volumes: the driver wraps a per-lineage AES-256-XTS key with the KEK
+# mounted by the controller (Secret korslab-kek). Snapshots and restores inherit the
+# lineage and its key. A restore may specify encrypted: "true" (it must agree with the
+# snapshot) but never switches an unencrypted snapshot to encrypted.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: korslab-replicated-encrypted
+provisioner: csi.korslab.io
+parameters:
+  replicas: "3"
+  encrypted: "true"
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
 metadata:

@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M9 done; M10 planned).
+Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M10 done; M11 next).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -15,7 +15,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 |---|---|---|---|---|
 | 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
 | 1 | Single-node block storage | 6–8 months | ✅ | 100% |
-| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~85% |
+| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~90% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
 | 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
 | 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
@@ -87,10 +87,10 @@ storage work and verified on dev-22.
 | M7 | 3-node end-to-end and Jepsen-style tests: no acknowledged write lost, no stale read | ✅ |
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ✅ |
 | M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ✅ |
-| M10 | Encryption at rest: AES-256-XTS in the Nexus | ⬜ |
+| M10 | Encryption at rest: AES-256-XTS in the Nexus | ✅ |
 | M11 | End-to-end CRC with read repair from a peer copy | ⬜ |
 
-M8 and M9 are complete and M10 is detailed in [phase2-plan.md](phase2-plan.md); M11 is next after M10.
+M8, M9 and M10 are complete and M11 is detailed next in [phase2-plan.md](phase2-plan.md).
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 

@@ -86,7 +86,7 @@ start_agent() {
   local n=$1
   "$BUILD/korslab-agent" --etcd "$EP" --id "node-$n" --rack "rack-$n" --addr "127.0.0.1:${PORT[$n]}" \
     --rpc "$WORK/$n.sock" --commit-socket "$WORK/$n.agent.sock" --pr-dir "$WORK/$n.pr" --ttl 3s \
-    --no-auto-failover >>"$WORK/agent-$n.log" 2>&1 &
+    --kek-file "$WORK/kek" --no-auto-failover >>"$WORK/agent-$n.log" 2>&1 &
   AGENT[$n]=$!
 }
 hostcore() { printf '0x%x' $((1 << CH)); }
@@ -137,11 +137,51 @@ import json,sys
 q=json.load(sys.stdin)['qos']
 sys.exit(0 if q['max_iops']==$3 and q['max_bytes_per_sec']==$4 else 1)"
 }
+rvol_info_json() { ctl --json rvol info "$1"; }
+rvol_lineage() { rvol_info_json "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("lineage_id", ""))'; }
+raw_plaintext_absent() {  # raw_plaintext_absent PATTERN; scans allocated extents of pool images
+  python3 - "$1" "$WORK"/*.img <<'PY'
+import os, sys
+needle = sys.argv[1].encode()
+for path in sys.argv[2:]:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        continue
+    try:
+        size = os.fstat(fd).st_size
+        off = 0
+        while off < size:
+            try:
+                start = os.lseek(fd, off, os.SEEK_DATA)
+            except OSError:
+                break
+            try:
+                end = min(os.lseek(fd, start, os.SEEK_HOLE), size)
+            except OSError:
+                end = size
+            tail = b""
+            pos = start
+            while pos < end:
+                data = os.pread(fd, min(1 << 20, end - pos), pos)
+                if not data:
+                    break
+                if needle in tail + data:
+                    print(f"plaintext pattern found in {path} near offset {pos}", file=sys.stderr)
+                    sys.exit(1)
+                tail = (tail + data)[-len(needle):]
+                pos += len(data)
+            off = end + 1
+    finally:
+        os.close(fd)
+PY
+}
 
 mkdir -p "$WORK"
 cd "$WORK"
 rm -f -- ./*.img ./*.log ./*.bin ./*.json ./*.sock; rm -rf -- ./*.pr
 rm -rf -- etcd-data
+head -c 32 /dev/urandom > "$WORK/kek"
 (cd "$ROOT/controlplane" && go build -o "$WORK/csi_call" "$ROOT/scripts/csi_call.go")
 csi() { CSI_ENDPOINT="unix://$WORK/csi.sock" "$WORK/csi_call" "$@"; }
 
@@ -159,7 +199,7 @@ for n in a b c; do
 done
 wait_for 20 "three nodes up" bash -c "'$BUILD/korsctl' --etcd '$EP' node list | grep -q '3 nodes, 3 up'"
 "$BUILD/korslab-csi" --mode controller --endpoint "unix://$WORK/csi.sock" --etcd "$EP" --nqn "$NQN" \
-  --timeout 2m >"$WORK/csi.log" 2>&1 &
+  --kek-file "$WORK/kek" --timeout 2m >"$WORK/csi.log" 2>&1 &
 CSI_PID=$!
 for _ in $(seq 100); do [[ -S "$WORK/csi.sock" ]] && break; sleep 0.1; done
 [[ -S "$WORK/csi.sock" ]] || fail "CSI socket did not appear"
@@ -266,4 +306,73 @@ for id in "$VOL" "$REST"; do
   for _ in $(seq 40); do ctl rvol info "$id" >/dev/null 2>&1 || break; sleep 0.25; done
   ! ctl rvol info "$id" >/dev/null 2>&1 || fail "record $id still present"
 done
-step "PASS: CSI create/publish/snapshot/restore/expand/qos/unpublish/delete through real data planes"
+step "11. Encryption at rest: KEK, encrypted volume, snapshot/restore, raw shard images"
+MARKER="KORSLAB-ENCRYPTION-E2E-PLAINTEXT-MARKER-0123456789abcdef"
+python3 - "$WORK/enc-plain.bin" "$MARKER" <<'PY'
+import sys
+path, marker = sys.argv[1], sys.argv[2].encode() + b"\n"
+data = (marker * (((4 << 20) // len(marker)) + 1))[:4 << 20]
+open(path, "wb").write(data)
+PY
+EVOL=$(csi create --name vol-enc --size-mib 64 --replicas 3 --encrypted true)
+[[ "$EVOL" =~ ^[0-9a-f-]{36}$ ]] || fail "encrypted CreateVolume returned '$EVOL'"
+LINEAGE=$(rvol_lineage "$EVOL")
+[[ -n "$LINEAGE" ]] || fail "encrypted volume has no lineage"
+EVOL_UUID=$(rvol_info_json "$EVOL" | python3 -c 'import json,sys; print(json.load(sys.stdin)["uuid"])')
+[[ "$LINEAGE" == "$EVOL_UUID" ]] || fail "root lineage $LINEAGE != volume uuid $EVOL_UUID"
+csi publish --volume "$EVOL" --node k8s-node-1 >"$WORK/pc-enc"
+trsvcid_e=$(sed -n 's/^trsvcid=//p' "$WORK/pc-enc"); subnqn_e=$(sed -n 's/^subnqn=//p' "$WORK/pc-enc")
+hostnqn_e=$(sed -n 's/^hostnqn=//p' "$WORK/pc-enc")
+NEXUS_E=$(nexus_letter "$EVOL")
+wait_for 15 "encrypted export restricted to $hostnqn_e" subsys_restricted "$NEXUS_E" "$subnqn_e" "$hostnqn_e"
+write_init "$WORK/init-enc.json" "$trsvcid_e" "$subnqn_e" "$hostnqn_e"
+host_write "$WORK/init-enc.json" "$WORK/enc-plain.bin" 0 "$WORK/write-enc.log" || { tail -20 "$WORK/write-enc.log"; fail "write encrypted"; }
+host_read "$WORK/init-enc.json" "$WORK/read-enc.bin" 0 4 "$WORK/read-enc.log" || { tail -20 "$WORK/read-enc.log"; fail "read encrypted"; }
+cmp "$WORK/read-enc.bin" "$WORK/enc-plain.bin" || fail "encrypted read-back differs"
+rpc "$NEXUS_E" nvx_rvol_info "{\"name\":\"vol-enc\"}" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+assert d.get("encrypted") is True, d
+assert d.get("key_id") == sys.argv[1], d
+assert "dek" not in d and "key" not in d, d
+' "$LINEAGE" || fail "encrypted rvol info leaks or misreports key state"
+raw_plaintext_absent "$MARKER" || fail "plaintext marker found in an unencrypted shard image"
+echo "  encrypted data reads back; raw shard images contain no plaintext marker; nvx_rvol_info has key_id only"
+ESNAP=$(csi snapshot-create --name snap-enc --source "$EVOL")
+[[ "$ESNAP" =~ ^[0-9a-f-]{36}$ ]] || fail "encrypted CreateSnapshot returned '$ESNAP'"
+head -c $((4 << 20)) /dev/zero >"$WORK/zeros-enc.bin"
+host_write "$WORK/init-enc.json" "$WORK/zeros-enc.bin" 0 "$WORK/write-zero.log" || fail "overwrite encrypted prefix"
+if csi create --name vol-enc-bad --size-mib 64 --replicas 3 --snapshot "$ESNAP" --encrypted false >/dev/null 2>&1; then
+  fail "restore accepted conflicting encrypted=false"
+fi
+EREST=$(csi create --name vol-enc-rest --size-mib 64 --replicas 3 --snapshot "$ESNAP")
+[[ "$EREST" =~ ^[0-9a-f-]{36}$ ]] || fail "encrypted restore returned '$EREST'"
+REST_LINEAGE=$(rvol_lineage "$EREST")
+[[ "$REST_LINEAGE" == "$LINEAGE" ]] || fail "restored lineage $REST_LINEAGE != $LINEAGE"
+csi publish --volume "$EREST" --node k8s-node-2 >"$WORK/pc-enc-rest"
+trsvcid_er=$(sed -n 's/^trsvcid=//p' "$WORK/pc-enc-rest"); subnqn_er=$(sed -n 's/^subnqn=//p' "$WORK/pc-enc-rest")
+hostnqn_er=$(sed -n 's/^hostnqn=//p' "$WORK/pc-enc-rest")
+NEXUS_ER=$(nexus_letter "$EREST")
+wait_for 15 "encrypted restore export restricted" subsys_restricted "$NEXUS_ER" "$subnqn_er" "$hostnqn_er"
+write_init "$WORK/init-enc-rest.json" "$trsvcid_er" "$subnqn_er" "$hostnqn_er"
+host_read "$WORK/init-enc-rest.json" "$WORK/read-enc-rest.bin" 0 4 "$WORK/read-enc-rest.log" || { tail -20 "$WORK/read-enc-rest.log"; fail "read encrypted restore"; }
+cmp "$WORK/read-enc-rest.bin" "$WORK/enc-plain.bin" || fail "encrypted restore data differs"
+raw_plaintext_absent "$MARKER" || fail "plaintext marker found after encrypted restore"
+csi unpublish --volume "$EVOL" --node k8s-node-1 >/dev/null
+csi unpublish --volume "$EREST" --node k8s-node-2 >/dev/null
+csi snapshot-delete --id "$ESNAP" >/dev/null
+for n in a b c; do wait_for 15 "encrypted snapshot removed on node $n" bash -c "! '$ROOT/scripts/rpc_call.py' -s '$WORK/$n.sock' nvx_vol_list | grep -q 'snap-$ESNAP'"; done
+for v in "$EVOL" "$EREST"; do csi delete --volume "$v" >/dev/null; done
+for n in a b c; do
+  wait_for 20 "encrypted volume shard gone on $n" shard_gone "$n" "$EVOL"
+  wait_for 20 "encrypted restore shard gone on $n" shard_gone "$n" "$EREST"
+done
+for _ in $(seq 40); do
+  out=$("$ROOT/.tools/bin/etcdctl" --endpoints "$EP" get "/korslab/v1/keys/$LINEAGE" --print-value-only 2>/dev/null || true)
+  [[ -z "$out" ]] && break
+  sleep 0.25
+done
+[[ -z "$out" ]] || fail "key record for deleted lineage $LINEAGE still present"
+echo "  encrypted snapshot/restore inherited lineage; deletes removed shards and the key record"
+
+step "PASS: CSI create/publish/snapshot/restore/expand/qos/encryption/unpublish/delete through real data planes"

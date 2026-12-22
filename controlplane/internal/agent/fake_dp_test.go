@@ -28,21 +28,25 @@ type fakeRvol struct {
 	Frozen         bool
 	Fenced         bool
 	Etcd           bool
+	Encrypted      bool
+	KeyID          string
+	DEK            string
 	MaxIOPS        uint64
 	MaxBytesPerSec uint64
 	BurstIOPS      uint64
 }
 
 type fakeDP struct {
-	t      *testing.T
-	path   string
-	ln     net.Listener
-	mu     sync.Mutex
-	vols   map[string]*fakeVol
-	subs   map[string]*fakeSub
-	rvols  map[string]*fakeRvol
-	calls  []string
-	closed bool
+	t              *testing.T
+	path           string
+	ln             net.Listener
+	mu             sync.Mutex
+	vols           map[string]*fakeVol
+	subs           map[string]*fakeSub
+	rvols          map[string]*fakeRvol
+	calls          []string
+	closed         bool
+	deletedWithKey map[string]bool
 }
 
 func startFakeDP(t *testing.T) *fakeDP {
@@ -54,7 +58,7 @@ func startFakeDP(t *testing.T) *fakeDP {
 		t.Fatal(err)
 	}
 	f := &fakeDP{t: t, path: path, ln: ln, vols: map[string]*fakeVol{}, subs: map[string]*fakeSub{},
-		rvols: map[string]*fakeRvol{}}
+		rvols: map[string]*fakeRvol{}, deletedWithKey: map[string]bool{}}
 	go f.serve()
 	t.Cleanup(func() {
 		f.mu.Lock()
@@ -236,6 +240,7 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 	case "nvx_rvol_create":
 		name := str("name")
 		f.rvols[name] = &fakeRvol{Generation: num("generation"), SizeMB: num("size_mb"), Etcd: true,
+			Encrypted: boolv("encrypted"), KeyID: str("key_id"), DEK: str("dek"),
 			MaxIOPS: num("max_iops"), MaxBytesPerSec: num("max_bytes_per_sec"), BurstIOPS: num("burst_iops")}
 		return true, nil
 	case "nvx_rvol_info":
@@ -244,7 +249,8 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 			return enoent()
 		}
 		return map[string]any{"generation": r.Generation, "size_mb": r.SizeMB, "frozen": r.Frozen,
-			"fenced": r.Fenced, "etcd": r.Etcd, "pgs": []any{}}, nil
+			"fenced": r.Fenced, "etcd": r.Etcd, "encrypted": r.Encrypted, "key_id": r.KeyID,
+			"pgs": []any{}}, nil
 	case "nvx_rvol_qos":
 		r, ok := f.rvols[str("name")]
 		if !ok {
@@ -253,7 +259,14 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		r.MaxIOPS, r.MaxBytesPerSec, r.BurstIOPS = num("max_iops"), num("max_bytes_per_sec"), num("burst_iops")
 		return true, nil
 	case "nvx_rvol_delete":
-		delete(f.rvols, str("name"))
+		name := str("name")
+		if r, ok := f.rvols[name]; ok {
+			if r.DEK != "" {
+				f.deletedWithKey[name] = true
+			}
+			r.DEK = ""
+			delete(f.rvols, name)
+		}
 		return true, nil
 	case "nvx_rvol_grow":
 		r, ok := f.rvols[str("name")]
@@ -283,6 +296,12 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 	default:
 		return nil, &fakeRPCErr{-38, fmt.Sprintf("unsupported method %s", method)}
 	}
+}
+
+func (f *fakeDP) wasDeletedWithKey(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deletedWithKey[name]
 }
 
 func (f *fakeDP) callCount(method string) int {

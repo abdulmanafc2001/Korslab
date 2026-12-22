@@ -56,6 +56,23 @@ func TestNormalizeTier(t *testing.T) {
 	}
 }
 
+func TestParseRvolCreateEncrypted(t *testing.T) {
+	opts, err := parseRvolCreate([]string{"--name", "enc", "--size", "2GiB", "--encrypted", "--replicas", "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.Encrypted || opts.Name != "enc" || opts.SizeBytes != 2<<30 || opts.Replicas != 2 {
+		t.Fatalf("parsed opts: %+v", opts)
+	}
+	plain, err := parseRvolCreate([]string{"--name", "plain", "--size", "1GiB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Encrypted {
+		t.Fatal("plain create parsed as encrypted")
+	}
+}
+
 func TestVolumeKindAndOrigin(t *testing.T) {
 	snap := dataplane.Volume{Name: "snap", Snapshot: true, OriginID: 3, Origin: "vol1"}
 	clone := dataplane.Volume{Name: "clone", OriginID: 3, Origin: "vol1"}

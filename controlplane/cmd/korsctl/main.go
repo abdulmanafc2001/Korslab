@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/keys"
 	"korslab/controlplane/internal/placement"
 	"korslab/controlplane/internal/schema"
 )
@@ -31,6 +32,8 @@ global flags:
   --etcd host:port,...   etcd endpoints for node/placement (default $NVX_ETCD or 127.0.0.1:2379)
   --rpc PATH             dataplane JSON-RPC Unix socket (default $NVX_RPC or /var/tmp/spdk.sock)
   --timeout DURATION     dataplane RPC timeout (default 1m)
+  --kek-file PATH        KEK file for encryption/rewrap (default $KORSLAB_KEK_FILE)
+  --old-kek-file PATH    old KEK file for key rewrap (records wrapped with it are re-wrapped)
   --json                 print raw JSON for volume, pool and nexus commands
 
 commands:
@@ -42,7 +45,7 @@ commands:
            [--replicas N] [--volume UUID]
 
   rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE]
-              [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
+              [--encrypted] [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
                                create a replicated volume in etcd: members placed with HRW
                                (one per rack), the agents build shards and start the Nexus
   rvol list                    replicated volumes: state, generation, nexus node, in sync
@@ -54,6 +57,9 @@ commands:
   rvol move NAME|UUID --to NODE
                                fail the Nexus over to NODE: new generation; the old Nexus is
                                fenced (etcd refuses its commits, the shards its I/O)
+
+  key rewrap                   re-wrap every key record under --kek-file; records wrapped
+                               with --old-kek-file are unwrapped first (KEK rotation)
 
   disk list [--node NODE]      every node's disks as its agent found them (korslab-agent --disks):
                                eligible (empty), ineligible (with the reason) or member
@@ -102,6 +108,8 @@ func main() {
 	endpoints := flag.String("etcd", envOr("NVX_ETCD", "127.0.0.1:2379"), "comma-separated etcd endpoints")
 	rpcSock := flag.String("rpc", envOr("NVX_RPC", "/var/tmp/spdk.sock"), "dataplane JSON-RPC Unix socket")
 	rpcTimeout := flag.Duration("timeout", time.Minute, "dataplane RPC timeout")
+	kekFile := flag.String("kek-file", envOr(keys.EnvFile, ""), "KEK file for encrypted volume keys and rewrap")
+	oldKek := flag.String("old-kek-file", "", "old KEK file for key rewrap")
 	jsonOut := flag.Bool("json", false, "print raw JSON for volume, pool and nexus commands")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
@@ -133,6 +141,14 @@ func main() {
 		fail(err)
 	}
 	defer c.Close()
+	if *kekFile != "" && !(args[0] == "key" && args[1] == "rewrap") {
+		kp, err := keys.NewFileProvider(*kekFile)
+		if err != nil {
+			fail(fmt.Errorf("KEK: %w", err))
+		}
+		defer kp.Close()
+		c.SetKeyProvider(kp)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -170,6 +186,8 @@ func main() {
 		err = rvolDelete(ctx, c, args[2:])
 	case "rvol move":
 		err = rvolMove(ctx, c, args[2:])
+	case "key rewrap":
+		err = keyRewrap(ctx, c, *jsonOut, *kekFile, *oldKek, args[2:])
 	case "disk list":
 		err = diskList(ctx, c, *jsonOut, args[2:])
 	case "disk add":

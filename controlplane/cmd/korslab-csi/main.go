@@ -23,6 +23,7 @@ import (
 	"korslab/controlplane/internal/agent"
 	"korslab/controlplane/internal/cluster"
 	csidriver "korslab/controlplane/internal/csi"
+	"korslab/controlplane/internal/keys"
 )
 
 var version = "dev"
@@ -36,6 +37,7 @@ func main() {
 		nodeID   = flag.String("node-id", host, "Kubernetes node name (node mode)")
 		nqn      = flag.String("nqn", agent.DefaultNQN, "exported subsystem NQN prefix")
 		stateDir = flag.String("state-dir", "/var/lib/korslab/csi", "staged volume state directory (node mode)")
+		kekFile  = flag.String("kek-file", os.Getenv(keys.EnvFile), "KEK file for encrypted volume keys (controller mode; default $KORSLAB_KEK_FILE)")
 		timeout  = flag.Duration("timeout", 2*time.Minute, "wait for agents to finish create/expand/snapshot")
 		poll     = flag.Duration("poll", 200*time.Millisecond, "polling interval")
 		sysfs    = flag.String("sysfs-root", "", "testing: sysfs root (default /sys)")
@@ -70,6 +72,14 @@ func main() {
 			os.Exit(1)
 		}
 		defer c.Close()
+		if *kekFile != "" {
+			kp, err := keys.NewFileProvider(*kekFile)
+			if err != nil {
+				log.Error("KEK", "err", err)
+				os.Exit(1)
+			}
+			c.SetKeyProvider(kp)
+		}
 		ctrl := &csidriver.Controller{C: c, NQN: *nqn, Log: log, Timeout: *timeout, Poll: *poll}
 		csi.RegisterControllerServer(server, ctrl)
 		log.Info("CSI controller serving", "endpoint", *endpoint, "nqn", *nqn)

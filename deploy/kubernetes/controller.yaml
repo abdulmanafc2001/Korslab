@@ -28,6 +28,7 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --etcd=$(ETCD_ENDPOINTS)
             - --nqn=nqn.2026-12.io.korslab
+            - --kek-file=/etc/korslab/kek/kek
             - --timeout=2m
           env:
             - name: ETCD_ENDPOINTS
@@ -35,6 +36,9 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+            - name: kek
+              mountPath: /etc/korslab/kek
+              readOnly: true
         - name: csi-provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner:v5.1.0
           args:
@@ -74,3 +78,11 @@ spec:
       volumes:
         - name: socket-dir
           emptyDir: {}
+        # Create before applying, e.g.:
+        #   kubectl -n korslab-system create secret generic korslab-kek \
+        #     --from-file=kek=/path/to/32-byte-kek
+        # The file holds 32 raw bytes or 64 hex characters; share it with korslab-agent
+        # and korsctl on the hosts so encrypted volumes can be created and rewrapped.
+        - name: kek
+          secret:
+            secretName: korslab-kek

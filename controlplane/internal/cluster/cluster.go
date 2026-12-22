@@ -10,13 +10,21 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"korslab/controlplane/internal/keys"
 	"korslab/controlplane/internal/schema"
 )
 
 // Client wraps an etcd client.
 type Client struct {
 	etcd *clientv3.Client
+	keys keys.Provider
 }
+
+// SetKeyProvider installs the KEK provider used to create and rotate key records.
+func (c *Client) SetKeyProvider(p keys.Provider) { c.keys = p }
+
+// KeyProvider returns the installed KEK provider, or nil.
+func (c *Client) KeyProvider() keys.Provider { return c.keys }
 
 // Dial connects to etcd.
 func Dial(endpoints []string, timeout time.Duration) (*Client, error) {

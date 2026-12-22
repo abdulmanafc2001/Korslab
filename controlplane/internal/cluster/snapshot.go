@@ -45,6 +45,9 @@ func (c *Client) CreateSnapshot(ctx context.Context, o CreateSnapshotOpts) (sche
 	if s.State != schema.VolReady || !s.Initialized {
 		return schema.Snapshot{}, fmt.Errorf("volume %s is not ready", s.Name)
 	}
+	if s.Encrypted && s.LineageID == "" {
+		return schema.Snapshot{}, fmt.Errorf("volume %s is encrypted without a lineage id", s.Name)
+	}
 	if o.ApplicationConsistent && s.AttachedNode == "" {
 		return schema.Snapshot{}, fmt.Errorf("volume %s is not attached; fsfreeze snapshot needs a mounted filesystem", s.Name)
 	}
@@ -83,6 +86,7 @@ func (c *Client) CreateSnapshot(ctx context.Context, o CreateSnapshotOpts) (sche
 		Members: members, OwnerNode: s.NexusNode, Generation: s.Generation,
 		State: schema.SnapshotCreating, Created: time.Now().UTC().Truncate(time.Second),
 		ApplicationConsistent: o.ApplicationConsistent, HostNode: s.AttachedNode,
+		Encrypted: s.Encrypted, LineageID: s.LineageID,
 	}
 	if o.ApplicationConsistent {
 		snap.Phase = schema.SnapshotPhaseFreezing
@@ -311,7 +315,7 @@ func (c *Client) finishSnapshotDelete(ctx context.Context, uuid string) error {
 	if err != nil || len(get.Kvs) == 0 {
 		return err
 	}
-	_, err = c.etcd.Txn(ctx).If(
+	txn, err := c.etcd.Txn(ctx).If(
 		clientv3.Compare(clientv3.ModRevision(schema.SnapshotKey(uuid)), "=", get.Kvs[0].ModRevision),
 	).Then(
 		clientv3.OpDelete(schema.SnapshotKey(uuid)),
@@ -319,7 +323,13 @@ func (c *Client) finishSnapshotDelete(ctx context.Context, uuid string) error {
 		clientv3.OpDelete(schema.SnapshotNodesPrefix(uuid), clientv3.WithPrefix()),
 		clientv3.OpDelete(schema.SnapshotFreezesPrefix(uuid), clientv3.WithPrefix()),
 	).Commit()
-	return err
+	if err != nil || !txn.Succeeded {
+		return err
+	}
+	if st.Encrypted {
+		return c.maybeDeleteKey(ctx, st.LineageID)
+	}
+	return nil
 }
 
 // FinishSnapshotDelete is called by a member agent after it records Deleted for its

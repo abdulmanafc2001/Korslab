@@ -94,6 +94,11 @@ type Volume struct {
 	MaxIOPS        uint64 `json:"max_iops,omitempty"`
 	MaxBytesPerSec uint64 `json:"max_bytes_per_sec,omitempty"`
 	BurstIOPS      uint64 `json:"burst_iops,omitempty"`
+
+	// Encryption at rest (Phase 2 M10). Encrypted volumes share a lineage DEK with
+	// every snapshot taken from them and every volume restored from those snapshots.
+	Encrypted bool   `json:"encrypted,omitempty"`
+	LineageID string `json:"lineage_id,omitempty"`
 }
 
 // QoS is the rate-limit configuration of a volume.
@@ -242,6 +247,11 @@ type Snapshot struct {
 	// HostNode is the CSI-attached node whose node plugin freezes the staging mount.
 	ApplicationConsistent bool   `json:"application_consistent,omitempty"`
 	HostNode              string `json:"host_node,omitempty"`
+
+	// Encryption at rest (Phase 2 M10): copied from the source volume; a snapshot and
+	// every volume restored from it share the source lineage's DEK.
+	Encrypted bool   `json:"encrypted,omitempty"`
+	LineageID string `json:"lineage_id,omitempty"`
 }
 
 // SnapshotNode is /korslab/v1/snapshotnodes/<uuid>/<node>: one member's result.
@@ -271,6 +281,19 @@ func SnapshotFreezeKey(uuid, node string) string {
 	return SnapshotFreezesPrefix(uuid) + node
 }
 func SnapshotVolumeName(uuid string) string { return "snap-" + uuid }
+
+// KeyRecord is /korslab/v1/keys/<lineage_id>: the lineage DEK wrapped under a KEK.
+// The plaintext DEK is never stored here or logged. KEKID identifies the KEK that can
+// unwrap WrappedDEK (lineage ID is the GCM AAD).
+type KeyRecord struct {
+	LineageID  string    `json:"lineage_id"`
+	KEKID      string    `json:"kek_id"`
+	WrappedDEK []byte    `json:"wrapped_dek"`
+	Created    time.Time `json:"created"`
+}
+
+func KeysPrefix() string                   { return Prefix + "/keys/" }
+func KeyRecordKey(lineageID string) string { return KeysPrefix() + lineageID }
 
 // IDFromKey returns the last path element of a key.
 func IDFromKey(key string) string {

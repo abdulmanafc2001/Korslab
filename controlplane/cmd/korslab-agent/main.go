@@ -22,6 +22,7 @@ import (
 	"korslab/controlplane/internal/agent"
 	"korslab/controlplane/internal/cluster"
 	"korslab/controlplane/internal/disks"
+	"korslab/controlplane/internal/keys"
 	"korslab/controlplane/internal/schema"
 )
 
@@ -39,6 +40,7 @@ func main() {
 		rpc       = flag.String("rpc", "", "data-plane JSON-RPC socket: run this node's part of replicated volumes")
 		commit    = flag.String("commit-socket", "/var/tmp/korslab-agent.sock", "socket the Nexus sends in-sync commits to")
 		prDir     = flag.String("pr-dir", "/var/lib/korslab/pr", "directory where the data plane keeps shard reservations across restarts")
+		kekFile   = flag.String("kek-file", os.Getenv(keys.EnvFile), "KEK file for encrypted volume keys (default $KORSLAB_KEK_FILE)")
 		nqn       = flag.String("nqn", agent.DefaultNQN, "NQN prefix of exported subsystems")
 
 		diskOn    = flag.Bool("disks", false, "discover this node's disks and publish the inventory to etcd (read-only)")
@@ -102,7 +104,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), *noAutoMove)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), *noAutoMove)
 		if ctx.Err() != nil {
 			break
 		}
@@ -117,13 +119,22 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
-	rpc, commitSock, nqn, prDir string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
+	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
 	rebuildQoS uint32, noAutoMove bool) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	var keyProvider keys.Provider
+	if kekFile != "" {
+		kp, err := keys.NewFileProvider(kekFile)
+		if err != nil {
+			return fmt.Errorf("KEK: %w", err)
+		}
+		defer kp.Close()
+		keyProvider = kp
+	}
 
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	reg, err := c.RegisterNode(rctx, n)
@@ -150,7 +161,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 			return errors.New("--rpc needs --addr (the NVMe/TCP listen address host:port)")
 		}
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
-			DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
+			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
 			RebuildQoSMbps: rebuildQoS, NoAutoFailover: noAutoMove}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()

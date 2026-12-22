@@ -127,6 +127,18 @@ func qosParams(params map[string]string) (schema.QoS, error) {
 	return q, nil
 }
 
+func encryptionParam(params map[string]string) (set, encrypted bool, err error) {
+	v, ok := params["encrypted"]
+	if !ok || v == "" {
+		return false, false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, false, status.Errorf(codes.InvalidArgument, "encrypted %q must be true or false", v)
+	}
+	return true, b, nil
+}
+
 func snapshotFsfreeze(params map[string]string) (bool, error) {
 	v, ok := params["fsfreeze"]
 	if !ok || v == "" {
@@ -171,8 +183,13 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if err != nil {
 		return nil, err
 	}
+	encSet, encReq, err := encryptionParam(req.GetParameters())
+	if err != nil {
+		return nil, err
+	}
 
 	srcSnapUUID := ""
+	wantEncrypted := encSet && encReq
 	if cs := req.GetVolumeContentSource(); cs != nil {
 		switch t := cs.Type.(type) {
 		case *csi.VolumeContentSource_Snapshot:
@@ -195,6 +212,11 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			if size < st.SizeBytes {
 				return nil, status.Errorf(codes.InvalidArgument, "volume size %d is smaller than snapshot %s (%d)", size, st.Name, st.SizeBytes)
 			}
+			if encSet && encReq != st.Encrypted {
+				return nil, status.Errorf(codes.InvalidArgument,
+					"encrypted=%t conflicts with snapshot %s (encrypted=%t)", encReq, st.Name, st.Encrypted)
+			}
+			wantEncrypted = st.Encrypted
 			srcSnapUUID = st.UUID
 		case *csi.VolumeContentSource_Volume:
 			return nil, status.Error(codes.InvalidArgument, "volume cloning is not supported")
@@ -203,13 +225,14 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		}
 	}
 	if existing, err := c.C.GetVolume(ctx, req.GetName()); err == nil {
-		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, req.GetVolumeContentSource())
+		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, req.GetVolumeContentSource())
 	} else if !errors.Is(err, cluster.ErrNotFound) {
 		return nil, mapErr(err, "get volume")
 	}
 
 	v, err := c.C.CreateVolume(ctx, cluster.CreateVolumeOpts{
 		Name: req.GetName(), SizeBytes: size, Replicas: replicas, SourceSnapshot: srcSnapUUID, QoS: qos,
+		Encrypted: wantEncrypted,
 	})
 	if err != nil {
 		if errors.Is(err, cluster.ErrExists) {
@@ -217,7 +240,7 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			if gerr != nil {
 				return nil, mapErr(gerr, "get volume")
 			}
-			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, req.GetVolumeContentSource())
+			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, req.GetVolumeContentSource())
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
@@ -229,12 +252,12 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		return nil, err
 	}
 	c.log().Info("CSI volume created", "volume", v.Name, "uuid", v.UUID, "size_bytes", v.SizeBytes,
-		"replicas", v.Replicas, "snapshot", srcSnapUUID)
+		"replicas", v.Replicas, "snapshot", srcSnapUUID, "encrypted", v.Encrypted)
 	return &csi.CreateVolumeResponse{Volume: csiVolume(v, req.GetVolumeContentSource())}, nil
 }
 
 func (c *Controller) existingCreateVolume(ctx context.Context, st cluster.VolumeState, size uint64, srcSnapUUID string,
-	qos schema.QoS, source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
+	qos schema.QoS, encrypted bool, source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
 	if st.SizeBytes != size {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with size %d (requested %d)", st.Name, st.SizeBytes, size)
 	}
@@ -243,6 +266,9 @@ func (c *Controller) existingCreateVolume(ctx context.Context, st cluster.Volume
 	}
 	if st.QoS() != qos {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with different QoS settings", st.Name)
+	}
+	if st.Encrypted != encrypted {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with different encryption settings", st.Name)
 	}
 	if st.State == schema.VolDeleting {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is being deleted", st.Name)

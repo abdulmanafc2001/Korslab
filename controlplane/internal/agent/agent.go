@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ import (
 
 	"korslab/controlplane/internal/cluster"
 	"korslab/controlplane/internal/dataplane"
+	"korslab/controlplane/internal/keys"
 	"korslab/controlplane/internal/schema"
 )
 
@@ -53,6 +55,7 @@ type Agent struct {
 	Log        *slog.Logger
 	Resync     time.Duration // reconcile at least this often (default 5 s)
 	PRDir      string        // where the data plane persists reservations (spec 10.1); "" = not durable
+	Keys       keys.Provider // KEK provider for encrypted volumes; nil = encryption unavailable
 
 	DownOutInterval time.Duration // M6 grace before replacing a DOWN node (default 10 min)
 	RebuildInbound  int           // per-node inbound PG rebuild limit (default 4)
@@ -854,6 +857,8 @@ type rvolInfo struct {
 	Frozen     bool               `json:"frozen"`
 	Generation uint64             `json:"generation"`
 	Etcd       bool               `json:"etcd"`
+	Encrypted  bool               `json:"encrypted"`
+	KeyID      string             `json:"key_id"`
 	PGs        [][]rvolMemberInfo `json:"pgs"`
 }
 
@@ -900,7 +905,8 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		return err
 	}
 	if ri != nil {
-		if !ri.Fenced && ri.Etcd && ri.Generation == v.Generation {
+		keyMatches := !v.Encrypted || (ri.Encrypted && ri.KeyID == v.LineageID)
+		if !ri.Fenced && ri.Etcd && ri.Generation == v.Generation && ri.Encrypted == v.Encrypted && keyMatches {
 			// Started, but the first-start mark may have failed: record it before clients
 			// can write, or a restart would write fresh metadata over the volume.
 			if !v.Initialized {
@@ -920,10 +926,10 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			}
 			return a.reconcileExpansion(ctx, l, v, &s)
 		}
-		// Fenced (etcd refused or unreachable), or an instance of another generation:
-		// the next claim fences that one for good; start again.
+		// Fenced (etcd refused or unreachable), an instance of another generation, or one
+		// with the wrong encryption state: the next claim fences that one for good; start again.
 		a.Log.Warn("nexus restart", "volume", v.Name, "fenced", ri.Fenced, "running_generation", ri.Generation,
-			"etcd_generation", v.Generation)
+			"etcd_generation", v.Generation, "encrypted", ri.Encrypted, "want_encrypted", v.Encrypted)
 		if err := a.stopNexus(l, v); err != nil {
 			return err
 		}
@@ -978,6 +984,31 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 	if err != nil {
 		return fmt.Errorf("claim: %w", err)
 	}
+	var nexusDEK []byte
+	if cv.Encrypted {
+		if cv.NexusNode != a.Node.ID {
+			return fmt.Errorf("volume %s: nexus node is %q, not %q", cv.Name, cv.NexusNode, a.Node.ID)
+		}
+		if cv.LineageID == "" {
+			return fmt.Errorf("volume %s is encrypted without a lineage id", cv.Name)
+		}
+		if a.Keys == nil {
+			return fmt.Errorf("volume %s is encrypted but no KEK provider is configured", cv.Name)
+		}
+		rec, err := a.C.GetKeyRecord(ctx, cv.LineageID)
+		if err != nil {
+			return fmt.Errorf("encryption key: %w", err)
+		}
+		nexusDEK, err = a.Keys.Unwrap(rec.WrappedDEK, rec.KEKID, rec.LineageID)
+		if err != nil {
+			return fmt.Errorf("unwrap volume %s key: %w", cv.Name, err)
+		}
+		if len(nexusDEK) != keys.DEKSize {
+			keys.ZeroBytes(nexusDEK)
+			return fmt.Errorf("volume %s key is %d bytes, want %d", cv.Name, len(nexusDEK), keys.DEKSize)
+		}
+		defer keys.ZeroBytes(nexusDEK)
+	}
 	qos := cv.QoS()
 	if qos != (schema.QoS{}) {
 		ttl, renew := a.qosLeaseParams()
@@ -989,6 +1020,11 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		"commit_socket": a.CommitSock, "generation": cv.Generation,
 		"rebuild_qos_mbps": a.RebuildQoSMbps,
 		"max_iops":         qos.MaxIOPS, "max_bytes_per_sec": qos.MaxBytesPerSec, "burst_iops": qos.BurstIOPS}
+	if cv.Encrypted {
+		params["encrypted"] = true
+		params["dek"] = hex.EncodeToString(nexusDEK)
+		params["key_id"] = cv.LineageID
+	}
 	pgMembers := make([][]uint32, len(s.PGs))
 	for pg := range s.PGs {
 		pgMembers[pg] = slices.Clone(s.PGMembers(&s.PGs[pg]))

@@ -16,6 +16,7 @@
  *                 slot of a small volume inside the first 4 MiB extent of a thin shard.
  */
 #include "korslab/nexus.h"
+#include "korslab/crypto.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -106,6 +107,8 @@ struct nvx_nexus {
 	uint32_t pg_count;
 	bool read_only;
 	bool fenced;
+	bool encrypted;           /* xts is initialized and keys every 4 KiB data unit */
+	struct nvx_xts xts;
 	uint64_t pr_key;          /* reservation key (the volume generation); 0: no reservations */
 	const void *pr_held[64];  /* targets (ctx) this Nexus holds the reservation of */
 	uint32_t pr_nheld;
@@ -149,6 +152,16 @@ struct nvx_nexus {
 	uint32_t nrng, rngcap;
 	struct nx_pg pgs[NVX_NEXUS_MAX_PGS];
 };
+
+/* Fencing fails every later I/O; it also wipes the encryption key held in memory. */
+static void
+nx_fence(struct nvx_nexus *n)
+{
+	n->fenced = true;
+	if (n->encrypted) {
+		nvx_xts_wipe(&n->xts);
+	}
+}
 
 /* ---------------------------------------------------------------- callers
  * With opts.yield, several callers (ULTs on one OS thread) may be inside the Nexus at
@@ -803,7 +816,7 @@ tgt_rc(struct nvx_nexus *n, const struct nvx_nexus_target *t, int rc)
 		if (!pr_holds(n, t)) {
 			return -EIO;
 		}
-		n->fenced = true;
+		nx_fence(n);
 	}
 	return rc;
 }
@@ -1136,7 +1149,7 @@ pr_take(struct nvx_nexus *n, const struct nvx_nexus_target *t)
 		pr_mark_held(n, t);
 	} else if (rc == -ESTALE) {	/* a newer key holds it: a newer generation owns the volume */
 		n->st.pr_conflicts++;
-		n->fenced = true;
+		nx_fence(n);
 	}
 	return rc;
 }
@@ -1226,7 +1239,7 @@ commit_pg(struct nvx_nexus *n, uint32_t pg, uint32_t drop, uint32_t add)
 	n->st.commits++;
 	if (n->commit && n->commit(n->commit_ctx, pg, ids, cnt) != 0) {
 		n->st.commit_failures++;
-		n->fenced = true;
+		nx_fence(n);
 		return -ESTALE;
 	}
 	for (uint32_t k = 0; k < p->count; k++) {
@@ -1535,6 +1548,15 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	n->size_blocks = opts->size_blocks;
 	n->pg_count = pg_count;
 	n->read_only = opts->read_only;
+	if (opts->xts_key) {
+		int rc = nvx_xts_init(&n->xts, opts->xts_key);
+
+		if (rc) {
+			nvx_nexus_destroy(n);
+			return rc;
+		}
+		n->encrypted = true;
+	}
 	n->commit = opts->commit_in_sync;
 	n->commit_ctx = opts->commit_ctx;
 	n->persist = opts->persist;
@@ -1592,6 +1614,7 @@ nvx_nexus_destroy(struct nvx_nexus *n)
 	free(n->ihold);
 	free(n->rng);
 	free(n->mbuf);
+	nvx_xts_wipe(&n->xts);
 	free(n);
 }
 
@@ -1947,7 +1970,15 @@ nvx_nexus_read(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 		if (n->pgs[pg].count == 0) {
 			return -ENODEV;
 		}
-		rc = read_chunk(n, pg, pos, cnt, out + (size_t)done * NVX_BLOCK_SIZE);
+		uint8_t *chunk = out + (size_t)done * NVX_BLOCK_SIZE;
+
+		rc = read_chunk(n, pg, pos, cnt, chunk);
+		if (!rc && n->encrypted) {
+			if (!n->xts.ready) {
+				return n->fenced ? -ESTALE : -EIO;
+			}
+			rc = nvx_xts_decrypt(&n->xts, pos, cnt, chunk, chunk);
+		}
 		if (!rc && n->bad) {
 			ctl_lock(n);
 			rc = settle(n);
@@ -2114,6 +2145,7 @@ struct wchunk {
 	uint64_t lba;
 	uint32_t cnt;
 	uint32_t f0, nf;       /* its fan entries */
+	uint8_t *scratch;      /* encrypted ciphertext for this chunk, or NULL */
 };
 
 /* One wave: requests idx[0..m) of w, pairwise disjoint, all valid. */
@@ -2175,9 +2207,45 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 		}
 		goto out;
 	}
+	if (n->encrypted) {
+		uint32_t fail = 0;
+
+		for (uint32_t j = 0; j < nch; j++) {
+			struct wchunk *c = &ch[j];
+			const struct nvx_nexus_wreq *q = &w[c->r];
+			const uint8_t *plain;
+
+			if (q->rc || n->pgs[c->pg].count == 0) {
+				continue;
+			}
+			if (!n->xts.ready) {
+				fail = fail ? fail : (n->fenced ? (uint32_t)-ESTALE : (uint32_t)-EIO);
+				break;
+			}
+			plain = (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * NVX_BLOCK_SIZE;
+			c->scratch = malloc((size_t)c->cnt * NVX_BLOCK_SIZE);
+			if (!c->scratch) {
+				fail = (uint32_t)-ENOMEM;
+				break;
+			}
+			int erc = nvx_xts_encrypt(&n->xts, c->lba, c->cnt, plain, c->scratch);
+
+			if (erc) {
+				fail = (uint32_t)erc;
+				break;
+			}
+		}
+		if (fail) {
+			for (uint32_t i = 0; i < m; i++) {
+				w[idx[i]].rc = w[idx[i]].rc ? w[idx[i]].rc : (int)fail;
+			}
+			goto out;
+		}
+	}
 	for (uint32_t j = 0; j < nch; j++) {
 		struct wchunk *c = &ch[j];
 		const struct nvx_nexus_wreq *q = &w[c->r];
+		const uint8_t *data;
 
 		c->f0 = nfan;
 		c->nf = 0;
@@ -2188,9 +2256,11 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 			w[c->r].rc = -ENODEV;
 			continue;
 		}
-		c->nf = chunk_fan(n, c->pg, c->lba, c->cnt,
-				  (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * NVX_BLOCK_SIZE, q->flags, f + nfan,
-				  kk + nfan);
+		data = (const uint8_t *)q->buf + (size_t)(c->lba - q->lba) * NVX_BLOCK_SIZE;
+		if (c->scratch) {
+			data = c->scratch;
+		}
+		c->nf = chunk_fan(n, c->pg, c->lba, c->cnt, data, q->flags, f + nfan, kk + nfan);
 		nfan += c->nf;
 	}
 	/* Every write to every member is in flight before any is waited for. */
@@ -2222,6 +2292,7 @@ write_wave(struct nvx_nexus *n, struct nvx_nexus_wreq *w, const uint32_t *idx, u
 out:
 	for (uint32_t j = 0; ch && j < nch; j++) {
 		intent_hold(n, ch[j].lba, ch[j].cnt, -1);
+		free(ch[j].scratch);
 	}
 	free(ch);
 	free(f);
@@ -2392,7 +2463,28 @@ nvx_nexus_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, const void 
 			rc = -ENODEV;
 			break;
 		}
-		rc = write_chunk(n, pg, pos, cnt, in + (size_t)done * NVX_BLOCK_SIZE, flags);
+		const uint8_t *data = in + (size_t)done * NVX_BLOCK_SIZE;
+		uint8_t *scratch = NULL;
+
+		if (n->encrypted) {
+			if (!n->xts.ready) {
+				rc = n->fenced ? -ESTALE : -EIO;
+				break;
+			}
+			scratch = malloc((size_t)cnt * NVX_BLOCK_SIZE);
+			if (!scratch) {
+				rc = -ENOMEM;
+				break;
+			}
+			rc = nvx_xts_encrypt(&n->xts, pos, cnt, data, scratch);
+			if (rc) {
+				free(scratch);
+				break;
+			}
+			data = scratch;
+		}
+		rc = write_chunk(n, pg, pos, cnt, data, flags);
+		free(scratch);
 		if (rc) {
 			break;
 		}
@@ -2439,6 +2531,9 @@ nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 	}
 	if (n->read_only) {
 		return -EROFS;
+	}
+	if (n->encrypted) {
+		return -ENOTSUP;
 	}
 	if ((rc = write_lock(n, &r, 1))) {
 		return rc;
@@ -3418,6 +3513,12 @@ uint64_t
 nvx_nexus_get_size_blocks(const struct nvx_nexus *n)
 {
 	return n->size_blocks;
+}
+
+bool
+nvx_nexus_is_encrypted(const struct nvx_nexus *n)
+{
+	return n && n->encrypted;
 }
 
 bool

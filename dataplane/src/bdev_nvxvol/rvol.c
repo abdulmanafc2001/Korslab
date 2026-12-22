@@ -28,7 +28,10 @@
  * JSON-RPC (all runtime):
  *   nvx_rvol_create {name, size_mb, uuid?, members: [{id, shard? | trid?, pr_trid?}],
  *                    in_sync?: [[id...] per PG], io_timeout_ms?, no_digest?, intent_chunk_kib?,
- *                    commit_socket?, generation?}
+ *                    commit_socket?, generation?, encrypted?, dek?, key_id?}
+ *       encrypted+dek (128 hex chars, a 64-byte AES-256-XTS key)+key_id: encrypt client
+ *       data at rest. The DEK is copied into the Nexus and wiped here immediately; it is
+ *       never stored in the volume record or returned by nvx_rvol_info.
  *       generation > 0 turns fencing on (spec 10.1): the Nexus takes an Exclusive Access
  *       reservation keyed by the generation on every shard before it uses it, preempting
  *       older generations; a newer one fences it. A local shard's reservation is taken
@@ -51,6 +54,7 @@
 #include "korslab/nexus.h"
 #include "korslab/nexus_remote.h"
 #include "korslab/pool.h"
+#include "korslab/crypto.h"
 #include "korslab/qos.h"
 
 #include "spdk/bdev_module.h"
@@ -133,6 +137,9 @@ struct rv_vol {
 	uint32_t pg_members_n;
 	uint32_t rebuild_qos_mbps;               /* rebuild bandwidth cap, 0 = unlimited */
 	struct nvx_qos qos;                     /* client I/O token buckets (M9) */
+	bool encrypted;                       /* Nexus encrypts every 4 KiB data unit */
+	uint8_t dek[NVX_XTS_KEY_SIZE];         /* consumed by rv_create_run, then wiped */
+	char *key_id;                         /* lineage id, for nvx_rvol_info only */
 	uint32_t io_timeout_ms;
 	bool no_digest;
 	uint32_t intent_chunk_grains;
@@ -1041,6 +1048,16 @@ rv_ch_destroy(void *io_device, void *ctx)
 
 /* ---------------------------------------------------------------- lifecycle */
 static void
+rv_secure_zero(void *p, size_t n)
+{
+	volatile uint8_t *v = p;
+
+	while (n--) {
+		*v++ = 0;
+	}
+}
+
+static void
 rv_free(struct rv_vol *v)
 {
 	for (uint32_t i = 0; i < v->nmem; i++) {
@@ -1055,6 +1072,8 @@ rv_free(struct rv_vol *v)
 	free(v->in_sync);
 	free(v->pg_members);
 	free(v->commit_sock);
+	free(v->key_id);
+	rv_secure_zero(v->dek, sizeof(v->dek));
 	free(v->name);
 	free(v);
 }
@@ -1237,6 +1256,7 @@ rv_create_run(struct rv_req *r)
 		.yield = rv_sched_yield,
 		.self = rv_sched_self,
 		.pr_key = v->pr_key,
+		.xts_key = v->encrypted ? v->dek : NULL,
 	};
 	struct nvx_nexus_member m[NVX_NEXUS_MAX_MEMBERS];
 	const uint64_t need = NVX_NEXUS_META_BLOCKS + v->size_blocks;
@@ -1305,7 +1325,9 @@ rv_create_run(struct rv_req *r)
 		}
 		m[i] = (struct nvx_nexus_member){ .id = mm->id, .local = mm->shard != NULL, .target = mm->t };
 	}
-	if ((rc = nvx_nexus_create(&v->nexus, &o))) {
+	rc = nvx_nexus_create(&v->nexus, &o);
+	rv_secure_zero(v->dek, sizeof(v->dek));
+	if (rc) {
 		r->rc = rc;
 		goto fail;
 	}
@@ -1534,6 +1556,9 @@ decode_pgset(const struct spdk_json_val *val, void *out)
 struct rpc_create {
 	char *name;
 	uint64_t size_mb;
+	bool encrypted;
+	char *dek;
+	char *key_id;
 	char *uuid;
 	size_t nmem;
 	struct rpc_member mem[RV_MAX_MEMBERS];
@@ -1599,7 +1624,30 @@ static const struct spdk_json_object_decoder rpc_create_dec[] = {
 	{"burst_iops", offsetof(struct rpc_create, burst_iops), spdk_json_decode_uint64, true},
 	{"commit_socket", offsetof(struct rpc_create, commit_socket), spdk_json_decode_string, true},
 	{"generation", offsetof(struct rpc_create, generation), spdk_json_decode_uint64, true},
+	{"encrypted", offsetof(struct rpc_create, encrypted), spdk_json_decode_bool, true},
+	{"dek", offsetof(struct rpc_create, dek), spdk_json_decode_string, true},
+	{"key_id", offsetof(struct rpc_create, key_id), spdk_json_decode_string, true},
 };
+
+static int
+decode_dek(const char *hex, uint8_t out[NVX_XTS_KEY_SIZE])
+{
+	if (!hex || strlen(hex) != NVX_XTS_KEY_SIZE * 2) {
+		return -EINVAL;
+	}
+	for (uint32_t i = 0; i < NVX_XTS_KEY_SIZE; i++) {
+		int hi, lo, a = (unsigned char)hex[2 * i], b = (unsigned char)hex[2 * i + 1];
+
+		hi = a >= '0' && a <= '9' ? a - '0' : a >= 'a' && a <= 'f' ? a - 'a' + 10 : a >= 'A' && a <= 'F' ? a - 'A' + 10 : -1;
+		lo = b >= '0' && b <= '9' ? b - '0' : b >= 'a' && b <= 'f' ? b - 'a' + 10 : b >= 'A' && b <= 'F' ? b - 'A' + 10 : -1;
+		if (hi < 0 || lo < 0) {
+			rv_secure_zero(out, NVX_XTS_KEY_SIZE);
+			return -EINVAL;
+		}
+		out[i] = (uint8_t)(hi << 4 | lo);
+	}
+	return 0;
+}
 
 static void
 rpc_create_free(struct rpc_create *c)
@@ -1607,6 +1655,11 @@ rpc_create_free(struct rpc_create *c)
 	free(c->name);
 	free(c->uuid);
 	free(c->commit_socket);
+	free(c->key_id);
+	if (c->dek) {
+		rv_secure_zero(c->dek, strlen(c->dek));
+		free(c->dek);
+	}
 	for (size_t i = 0; i < c->nmem; i++) {
 		free(c->mem[i].shard);
 		free(c->mem[i].trid);
@@ -1715,6 +1768,20 @@ rpc_nvx_rvol_create(struct spdk_jsonrpc_request *req, const struct spdk_json_val
 			goto err;
 		}
 		v->intent_chunk_grains = kib / grain_kib;
+	}
+	if (c->encrypted) {
+		if (decode_dek(c->dek, v->dek) || !c->key_id || !c->key_id[0]) {
+			rc = -EINVAL;
+			goto err;
+		}
+		if (!(v->key_id = strdup(c->key_id))) {
+			rc = -ENOMEM;
+			goto err;
+		}
+		v->encrypted = true;
+	} else if (c->dek || c->key_id) {
+		rc = -EINVAL;
+		goto err;
 	}
 	v->req = req;
 	for (size_t i = 0; i < c->nmem; i++) {
@@ -1863,6 +1930,8 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "generation", v->generation);
 	spdk_json_write_named_bool(w, "etcd", v->commit_sock != NULL);
 	spdk_json_write_named_uint64(w, "pr_key", v->pr_key);
+	spdk_json_write_named_bool(w, "encrypted", v->encrypted);
+	spdk_json_write_named_string(w, "key_id", v->key_id ? v->key_id : "");
 	spdk_json_write_named_array_begin(w, "members");
 	for (uint32_t i = 0; i < v->nmem; i++) {
 		struct rv_member *m = &v->mem[i];

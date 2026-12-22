@@ -19,6 +19,10 @@ spdk = [
 ]
 spdk_libdir = run_command('pkg-config', '--variable=libdir', 'spdk_event', check : true).stdout().strip()
 dpdk_libdir = run_command('pkg-config', '--variable=libdir', 'libdpdk', check : false).stdout().strip()
+isa_inc = include_directories('../third_party/spdk/isa-l-crypto/include')
+isa_libdir = meson.project_source_root() / '../third_party/spdk/isa-l-crypto/.libs'
+isa_base_libdir = meson.project_source_root() / '../third_party/spdk/isa-l/.libs'
+runtime_rpath = ':'.join([spdk_libdir, dpdk_libdir, isa_libdir, isa_base_libdir])
 
 executable('korslab-smoke', 'app/korslab-smoke.c',
   include_directories : include_directories('include'),
@@ -51,11 +55,20 @@ pool_lib = static_library('nvx_pool',
   dependencies : [format_dep])
 pool_dep = declare_dependency(link_with : pool_lib, dependencies : format_dep)
 
+# AES-256-XTS data-unit encryption (ISA-L crypto from the same SPDK build).
+crypto_lib = static_library('nvx_crypto', 'src/crypto/xts.c',
+  include_directories : [nvx_inc, isa_inc],
+  dependencies : [dependency('spdk_syslibs')])
+crypto_dep = declare_dependency(link_with : crypto_lib, include_directories : nvx_inc,
+  dependencies : [dependency('spdk_syslibs')])
+
 # Nexus: per-volume segment -> PG -> target routing (Phase 1: one local shard).
 nexus_lib = static_library('nvx_nexus',
   'src/nexus/nexus.c',
-  include_directories : nvx_inc)
-nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : nvx_inc)
+  include_directories : nvx_inc,
+  dependencies : [crypto_dep])
+nexus_dep = declare_dependency(link_with : nexus_lib, include_directories : nvx_inc,
+  dependencies : [crypto_dep])
 
 qos_lib = static_library('nvx_qos', 'src/qos/qos.c', include_directories : nvx_inc)
 qos_dep = declare_dependency(link_with : qos_lib, include_directories : nvx_inc)
@@ -82,13 +95,18 @@ abt = dependency('argobots', static : true)
 
 test_nexus = executable('test_nexus', '../tests/unit/test_nexus.c',
   dependencies : [nexus_dep, cunit, abt],
-  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+  build_rpath : runtime_rpath)
 test('nexus', test_nexus, timeout : 600)
 
 test_qos = executable('test_qos', '../tests/unit/test_qos.c',
   dependencies : [qos_dep, cunit],
   build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
 test('qos', test_qos, timeout : 60)
+
+test_crypto = executable('test_crypto', '../tests/unit/test_crypto.c',
+  dependencies : [crypto_dep, cunit],
+  build_rpath : runtime_rpath)
+test('crypto', test_crypto, timeout : 60)
 
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
@@ -136,7 +154,7 @@ spdk_nvmf_deps = [dependency('spdk_event_nvmf'), dependency('spdk_nvmf'), depend
   dependency('spdk_event_sock'), dependency('spdk_sock')]
 executable('korslab-dataplane', 'app/korslab-dataplane.c',
   dependencies : [bdev_crashsim_dep, bdev_nvxvol_dep, spdk_nvmf_deps],
-  build_rpath : ':'.join([spdk_libdir, dpdk_libdir]))
+  build_rpath : runtime_rpath)
 
 executable('korslab-disk', 'app/korslab-disk.c',
   dependencies : pool_dep,

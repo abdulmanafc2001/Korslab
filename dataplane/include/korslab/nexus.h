@@ -172,6 +172,12 @@ struct nvx_nexus_opts {
 	 * member result of -ESTALE (another Nexus holds the member) fences this Nexus.
 	 */
 	uint64_t pr_key;
+	/*
+	 * Encryption at rest (M10): optional 64-byte AES-256-XTS key (data key in bytes
+	 * 0..31, tweak key in 32..63). NULL: unencrypted. The Nexus copies the key and wipes
+	 * its copy on fence or destroy.
+	 */
+	const uint8_t *xts_key;
 };
 
 /* A PG's committed in-sync set, as the control plane recorded it. */
@@ -326,6 +332,7 @@ int nvx_nexus_unmap(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks);
 
 uint32_t nvx_nexus_get_pg_count(const struct nvx_nexus *n);
 uint64_t nvx_nexus_get_size_blocks(const struct nvx_nexus *n);
+bool nvx_nexus_is_encrypted(const struct nvx_nexus *n);
 /*
  * Online grow (spec 4.4): new size in blocks, never smaller (-EINVAL). pg_count grows
  * to what spec 5.1 gives for the new size; new PGs get PG 0's target.

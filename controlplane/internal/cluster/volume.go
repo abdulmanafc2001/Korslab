@@ -12,6 +12,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"korslab/controlplane/internal/keys"
 	"korslab/controlplane/internal/placement"
 	"korslab/controlplane/internal/schema"
 )
@@ -39,6 +40,7 @@ type CreateVolumeOpts struct {
 	NexusNode      string // empty: the first placed member (its copy is local to the Nexus)
 	SourceSnapshot string // empty: a new empty volume; else clone the snapshot's shard copies
 	QoS            schema.QoS
+	Encrypted      bool // encrypt at rest; a restored snapshot inherits its source lineage
 }
 
 // NewUUID returns a random RFC 4122 version 4 UUID.
@@ -85,6 +87,43 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 		}
 		snap = &st.Snapshot
 	}
+
+	encrypted, lineageID := false, ""
+	var newKey *schema.KeyRecord
+	if snap != nil {
+		if o.Encrypted && !snap.Encrypted {
+			return schema.Volume{}, fmt.Errorf("snapshot %s is not encrypted", snap.Name)
+		}
+		encrypted, lineageID = snap.Encrypted, snap.LineageID
+		if encrypted {
+			if lineageID == "" {
+				return schema.Volume{}, fmt.Errorf("snapshot %s is encrypted without a lineage id", snap.Name)
+			}
+			if _, err := c.GetKeyRecord(ctx, lineageID); err != nil {
+				return schema.Volume{}, fmt.Errorf("snapshot key: %w", err)
+			}
+		}
+	} else if o.Encrypted {
+		if c.keys == nil {
+			return schema.Volume{}, ErrKeyProvider
+		}
+		encrypted, lineageID = true, o.UUID
+		dek, err := keys.GenerateDEK()
+		if err != nil {
+			return schema.Volume{}, fmt.Errorf("generate DEK: %w", err)
+		}
+		wrapped, kekID, err := c.keys.Wrap(dek, lineageID)
+		keys.ZeroBytes(dek)
+		if err != nil {
+			return schema.Volume{}, fmt.Errorf("wrap DEK: %w", err)
+		}
+		if len(wrapped) == 0 || kekID == "" {
+			return schema.Volume{}, fmt.Errorf("key provider returned an empty wrapped DEK")
+		}
+		newKey = &schema.KeyRecord{LineageID: lineageID, KEKID: kekID, WrappedDEK: wrapped,
+			Created: time.Now().UTC().Truncate(time.Second)}
+	}
+
 	nodes, err := c.ListNodes(ctx)
 	if err != nil {
 		return schema.Volume{}, err
@@ -150,6 +189,7 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 		UUID: o.UUID, Name: o.Name, SizeBytes: o.SizeBytes, Replicas: replicas,
 		PGCount: pgCount, Members: members, NexusNode: o.NexusNode, State: schema.VolCreating,
 		Created: time.Now().UTC().Truncate(time.Second), AppliedSizeBytes: o.SizeBytes,
+		Encrypted: encrypted, LineageID: lineageID,
 	}
 	if snap != nil {
 		v.SourceSnapshot = snap.UUID
@@ -166,10 +206,17 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	for pg := uint32(0); pg < v.PGCount; pg++ {
 		ops = append(ops, clientv3.OpPut(schema.PGKey(v.UUID, pg), mustJSON(schema.PG{Members: slices.Clone(ids), InSync: slices.Clone(ids)})))
 	}
-	txn, err := c.etcd.Txn(ctx).If(
+	cmps := []clientv3.Cmp{
 		clientv3.Compare(clientv3.CreateRevision(schema.NameKey(v.Name)), "=", 0),
 		clientv3.Compare(clientv3.CreateRevision(schema.VolumeKey(v.UUID)), "=", 0),
-	).Then(ops...).Commit()
+	}
+	if newKey != nil {
+		ops = append(ops, clientv3.OpPut(schema.KeyRecordKey(lineageID), mustJSON(*newKey)))
+		cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(schema.KeyRecordKey(lineageID)), "=", 0))
+	} else if encrypted {
+		cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(schema.KeyRecordKey(lineageID)), ">", 0))
+	}
+	txn, err := c.etcd.Txn(ctx).If(cmps...).Then(ops...).Commit()
 	if err != nil {
 		return schema.Volume{}, err
 	}
@@ -601,6 +648,9 @@ func (c *Client) finishDelete(ctx context.Context, uuid string) error {
 			_, _ = c.etcd.Revoke(rctx, clientv3.LeaseID(l.LeaseID))
 			cancel()
 		}
+	}
+	if v.Encrypted {
+		return c.maybeDeleteKey(ctx, v.LineageID)
 	}
 	return nil
 }

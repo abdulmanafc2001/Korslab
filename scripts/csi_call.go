@@ -42,10 +42,15 @@ func main() {
 		mib := fs.Int64("size-mib", 0, "size in MiB")
 		replicas := fs.Int("replicas", 3, "replica count")
 		snap := fs.String("snapshot", "", "source snapshot id")
+		encrypted := fs.String("encrypted", "", "encrypted parameter (true/false; empty: absent)")
 		_ = fs.Parse(args)
+		params := map[string]string{"replicas": strconv.Itoa(*replicas)}
+		if *encrypted != "" {
+			params["encrypted"] = *encrypted
+		}
 		req := &csi.CreateVolumeRequest{Name: *name,
 			CapacityRange: &csi.CapacityRange{RequiredBytes: *mib << 20},
-			Parameters:    map[string]string{"replicas": strconv.Itoa(*replicas)}}
+			Parameters:    params}
 		if *snap != "" {
 			req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
 				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: *snap}}}
