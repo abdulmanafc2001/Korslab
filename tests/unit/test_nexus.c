@@ -529,6 +529,8 @@ struct rep {
 	uint64_t blocks;
 	uint8_t **grain;
 	bool broken;          /* every I/O fails with -EIO */
+	bool corrupt;         /* one block fails its CRC check on read */
+	uint64_t corrupt_lba; /* member block of the corrupt block */
 	bool torn;            /* a failing write first applies its first half */
 	bool fail_meta;       /* writes to the hidden metadata range fail */
 	int fail_flush;
@@ -800,6 +802,9 @@ rep_read(void *ctx, uint64_t lba, uint32_t n, void *buf)
 	if (lba + n > r->blocks) {
 		return -EINVAL;
 	}
+	if (r->corrupt && r->corrupt_lba >= lba && r->corrupt_lba < lba + n) {
+		return -EIO;
+	}
 	rep_get(r, lba, n, buf);
 	return 0;
 }
@@ -837,6 +842,9 @@ rep_write(void *ctx, uint64_t lba, uint32_t n, const void *buf, unsigned flags)
 		return -EIO;
 	}
 	rep_put(r, lba, n, buf);
+	if (r->corrupt && r->corrupt_lba >= lba && r->corrupt_lba < lba + n) {
+		r->corrupt = false;
+	}
 	if (flags & NVX_NEXUS_FUA) {
 		for (uint64_t g = lba / GB; g <= (lba + n - 1) / GB; g++) {
 			rep_persist_grain(r, g);
@@ -1491,6 +1499,9 @@ test_repl_read_failover(void)
 	CU_ASSERT_EQUAL(mi[0].degraded_grains, 1);
 	nvx_nexus_get_stats(n, &st);
 	CU_ASSERT_EQUAL(st.read_failovers, 1);
+	CU_ASSERT_EQUAL(st.read_repairs, 0);
+	CU_ASSERT_EQUAL(st.read_repair_failures, 1);
+	CU_ASSERT_EQUAL(st.read_repair_bytes, 0);
 	/* The last in-sync member's errors are returned, never ejected. */
 	r[1].broken = true;
 	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), -EIO);
@@ -1500,6 +1511,114 @@ test_repl_read_failover(void)
 	CU_ASSERT_EQUAL(nvx_nexus_rebuild(n, 0, 1, 10, &left), 0);
 	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_IN_SYNC);
 	CU_ASSERT_EQUAL(R.bad_reads, 0);
+	nvx_nexus_destroy(n);
+	rep_fini(&r[0]);
+	rep_fini(&r[1]);
+}
+
+/*
+ * CRC/data errors on a read are repaired in place from another in-sync copy: the bad
+ * members stay IN_SYNC, no degraded grain is marked, and a later read is local again.
+ */
+static void
+test_repl_read_repair(void)
+{
+	const uint64_t blocks = 1024;
+	struct rep r[3];
+	struct nvx_nexus *n;
+	struct nvx_nexus_stats st;
+	struct nvx_nexus_member_info mi[3];
+	uint8_t buf[2 * BS], out[2 * BS];
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&r[i], 10 + i, blocks);
+	}
+	n = repl_nexus(blocks, 1, r, 3);
+	fill_block(buf, 40, 1);
+	fill_block(buf + BS, 41, 1);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 40, 2, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
+
+	/* Corrupt the local copy and one remote copy; the third copy serves and repairs both. */
+	r[0].corrupt = true;
+	r[0].corrupt_lba = 40;
+	r[1].corrupt = true;
+	r[1].corrupt_lba = 41;
+	memset(out, 0, sizeof(out));
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
+	CU_ASSERT_FALSE(r[0].corrupt);
+	CU_ASSERT_FALSE(r[1].corrupt);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[1], 40, 2));
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 40, 2));
+	CU_ASSERT_EQUAL(state_of(n, 0, 10), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(state_of(n, 0, 11), NVX_NEXUS_IN_SYNC);
+	CU_ASSERT_EQUAL(nvx_nexus_get_members(n, 0, mi, 3), 3);
+	for (uint32_t i = 0; i < 3; i++) {
+		CU_ASSERT_EQUAL(mi[i].state, NVX_NEXUS_IN_SYNC);
+		CU_ASSERT_EQUAL(mi[i].degraded_grains, 0);
+	}
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.ejections, 0);
+	CU_ASSERT_EQUAL(st.read_failovers, 1);
+	CU_ASSERT_EQUAL(st.read_repairs, 2);
+	CU_ASSERT_EQUAL(st.read_repair_failures, 0);
+	CU_ASSERT_EQUAL(st.read_repair_bytes, 4 * BS);
+
+	/* The next read is served locally again and needs no repair. */
+	memset(out, 0, sizeof(out));
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 40, 2, out), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.read_repairs, 2);
+	CU_ASSERT_EQUAL(st.read_repair_failures, 0);
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
+/* Read repair on an encrypted volume copies ciphertext and the caller still gets plaintext. */
+static void
+test_repl_read_repair_encrypted(void)
+{
+	const uint64_t blocks = 1024;
+	uint8_t key[64], buf[2 * BS], out[2 * BS], raw[2 * BS], peer[2 * BS];
+	struct nvx_nexus_stats st;
+	struct rep r[2];
+	struct nvx_nexus *n;
+
+	for (uint64_t i = 0; i < sizeof(key); i++) {
+		key[i] = (uint8_t)(0x21 + i * 17);
+	}
+	rep_init(&r[0], 1, blocks);
+	rep_init(&r[1], 2, blocks);
+	n = repl_nexus_key(blocks, 1, r, 2, key);
+	fill_block(buf, 120, 4);
+	fill_block(buf + BS, 121, 4);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 120, 2, buf, 0), 0);
+	rep_get(&r[0], 120, 2, raw);
+	CU_ASSERT_TRUE(memcmp(raw, buf, sizeof(buf)) != 0);
+	r[0].corrupt = true;
+	r[0].corrupt_lba = 120;
+	memset(out, 0, sizeof(out));
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 120, 2, out), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
+	CU_ASSERT_FALSE(r[0].corrupt);
+	rep_get(&r[0], 120, 2, raw);
+	rep_get(&r[1], 120, 2, peer);
+	CU_ASSERT_EQUAL(memcmp(raw, peer, sizeof(peer)), 0);
+	CU_ASSERT_TRUE(memcmp(raw, out, sizeof(out)) != 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, 1), NVX_NEXUS_IN_SYNC);
+	nvx_nexus_get_stats(n, &st);
+	CU_ASSERT_EQUAL(st.ejections, 0);
+	CU_ASSERT_EQUAL(st.read_repairs, 1);
+	CU_ASSERT_EQUAL(st.read_repair_failures, 0);
+	CU_ASSERT_EQUAL(st.read_repair_bytes, 2 * BS);
+	memset(out, 0, sizeof(out));
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 120, 2, out), 0);
+	CU_ASSERT_EQUAL(memcmp(buf, out, sizeof(buf)), 0);
 	nvx_nexus_destroy(n);
 	rep_fini(&r[0]);
 	rep_fini(&r[1]);
@@ -3300,6 +3419,8 @@ main(void)
 	CU_add_test(s, "replication: full rejoin rebuilds even an in-sync member", test_repl_rejoin_full);
 	CU_add_test(s, "replication: all members fail, refused commit fences", test_repl_all_fail_and_fence);
 	CU_add_test(s, "replication: read failover from the local member", test_repl_read_failover);
+	CU_add_test(s, "replication: read repair from an in-sync peer", test_repl_read_repair);
+	CU_add_test(s, "encryption: read repair copies ciphertext", test_repl_read_repair_encrypted);
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
 	CU_add_test(s, "replication: remote members get writes in parallel", test_repl_async_fanout);

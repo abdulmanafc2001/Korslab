@@ -158,7 +158,7 @@ Every command and RPC is described in the [user guide](docs/user-guide.md).
 |---|---|---|
 | 0 | Foundations: tooling, crash simulator, test harness | ✅ Done |
 | 1 | Single-node block storage: journal, volumes, tiers, snapshots and clones, online grow, TRIM | ✅ Done |
-| 2 | Replicated block storage and CSI: replication, etcd control plane, disk lifecycle, fencing, failover, CSI, QoS and encryption (done); end-to-end CRC (next) | 🟡 ~90% |
+| 2 | Replicated block storage and CSI: replication, etcd control plane, disk lifecycle, fencing, failover, CSI, QoS, encryption and end-to-end CRC with read repair | ✅ Done |
 | 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | Planned |
 | 4 | Tiering, erasure coding, HDD garbage collection | Planned |
 | 5 | Direct client (vhost/ublk), live migration, ANA standby | Planned |

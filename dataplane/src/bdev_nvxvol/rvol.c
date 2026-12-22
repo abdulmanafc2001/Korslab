@@ -1990,6 +1990,9 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "rebuild_grains", st.rebuild_grains);
 	spdk_json_write_named_uint64(w, "rebuild_failures", st.rebuild_failures);
 	spdk_json_write_named_uint64(w, "read_failovers", st.read_failovers);
+	spdk_json_write_named_uint64(w, "read_repairs", st.read_repairs);
+	spdk_json_write_named_uint64(w, "read_repair_failures", st.read_repair_failures);
+	spdk_json_write_named_uint64(w, "read_repair_bytes", st.read_repair_bytes);
 	spdk_json_write_named_uint64(w, "intent_persists", st.intent_persists);
 	spdk_json_write_named_uint64(w, "intent_clears", st.intent_clears);
 	spdk_json_write_named_uint64(w, "meta_failures", st.meta_failures);

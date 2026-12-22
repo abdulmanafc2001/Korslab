@@ -205,6 +205,9 @@ struct nvx_nexus_stats {
 	uint64_t ejections;           /* in-sync members removed after a failure */
 	uint64_t rebuild_failures;    /* rebuilding members that failed and went OUT */
 	uint64_t read_failovers;      /* reads retried on another in-sync member */
+	uint64_t read_repairs;        /* failed members repaired in place from a peer copy */
+	uint64_t read_repair_failures; /* repair writes that failed and ejected the member */
+	uint64_t read_repair_bytes;   /* bytes rewritten by successful read repairs */
 	uint64_t commits, commit_failures;
 	uint64_t degraded_marks;      /* grains newly marked in some degraded bitmap */
 	uint64_t rebuild_grains;      /* grains copied by nvx_nexus_rebuild */

@@ -20,8 +20,7 @@ Each milestone ends with unit or crash tests that fail when its rule is broken, 
 | M8 ✅ | **CSI driver (RWO)**: CSI v1.9 controller and node plugin in `controlplane/cmd/korslab-csi`; etcd-backed create/delete RWO attach with host-NQN allow-list, crash-consistent snapshots with a Nexus write barrier, opt-in `fsfreeze` application-consistent snapshots through the node plugin, snapshot restore by shard clone, online expansion including cross-64 GiB PG growth, NVMe/TCP connect/format/mount/rescan via the node plugin, and Kubernetes controller/node/sidecar manifests in `deploy/kubernetes`. Includes multi-node integration script `scripts/test-csi.sh` driving real data planes | 5.5-5.8 and Kubernetes CSI volume lifecycle | Go tests for cluster attach/snapshot/restore/expand, agent reconciliation against etcd with a fake data-plane RPC server, application-consistent snapshot freeze/thaw hooks, CSI controller and node services; `scripts/test-csi.sh` (`make e2e-csi`) creates, publishes with host allow-list, snapshots under writes, restores, expands online, unpublishes and deletes |
 | M9 ✅ | **Per-volume QoS and rate leases**: per-volume `max_iops`, `max_bytes_per_sec`, `burst_iops` stored in the volume record; an etcd-TTL QoS lease held by the active Nexus node (default 5 min TTL, renewed every 30 s) with generation fencing, takeover by a newer generation, and release/delete cleanup; the agent acquires the lease before starting a Nexus and applies limits via `nvx_rvol_qos`; token buckets in the Nexus thread (reads and batched writes, yielding ULTs while throttled), with counters in `nvx_rvol_info`; `korsctl rvol qos` / `rvol lease` and CSI `max_iops`, `max_burst_iops`, `max_bw_mbps` parameters. Volume `SizeBytes` remains the capacity hard limit; tenant-wide demand-weighted splitting (8.2) is deferred until Phase 3 tenants/placement groups | 8.1/8.2: rate limits cluster-wide per volume with expiring leases | C unit tests for token buckets; Go tests for lease acquire/renew/expiry/takeover/release, agent apply/update/clear, and CSI parameter validation/idempotency; `scripts/test-csi.sh` checks a bandwidth-limited read and lease cleanup through real data planes |
 | M10 ✅ | **Encryption at rest**: per-lineage AES-256-XTS in the Nexus; encrypted volumes create/use a wrapped DEK, snapshots and clones inherit the lineage key, replicas store and replicate ciphertext, and the active Nexus node receives the key only at the current generation; key material is never stored in etcd or logs and is wiped on stop/fence, with a file-backed KEK provider (Vault/KMIP can implement the same provider boundary) | 10.4/13.7: data is encrypted before leaving the Nexus; keys follow volume ownership | C unit tests with NIST XTS vectors and encrypted Nexus fan-out/read/rebuild; Go tests for key wrap/unwrap, lineage inheritance, key GC, wrong-KEK refusal and missing-key fail-closed; `scripts/test-csi.sh` encrypted create/snapshot/restore, KEK mount and shard-image plaintext check |
-
-Later Phase 2 item after M10: end-to-end CRC (10.2) with read repair from a peer.
+| M11 ✅ | **End-to-end CRC with read repair**: per-4 KiB CRC32C over ciphertext stored in each shard's BIR and verified on every read; when a replica fails verification, the Nexus re-reads an in-sync peer under the range write lock and repairs the bad copy in place with FUA, keeping it in sync on success and falling back to ejection on failure | 5.7/10.2: corruption is detected and healed from a peer copy | C unit tests for BIR CRC mismatch and repair rewrite, Nexus read repair of local/remote members, encrypted ciphertext repair, stats and fallback ejection; randomized replication model |
 
 ## M8 detail: CSI driver (RWO)
 
@@ -183,8 +182,9 @@ Phase 3 feature.
   `encrypted` and `key_id` but never key bytes. The Nexus owns a locked key buffer and
   wipes it on destroy or fence. The top-level Nexus read/write hooks are a transform
   pipeline: encrypt client bytes into scratch ciphertext before fan-out (without
-  modifying the caller's buffer), then (M11) CRC the ciphertext; on read, CRC-verify then
-  decrypt after a successful member read, including read failover. Rebuild, resync and
+  modifying the caller's buffer); each replica computes and stores the ciphertext BIR CRC
+  per block on arrival, verifies it on read, and read repair restores a bad copy from a
+  peer before the Nexus decrypts. Rebuild, resync and
   member repair use the member-level raw paths and copy ciphertext unchanged; metadata
   bitmaps stay unencrypted. This keeps snapshots and raw replica repair key-free beyond
   the Nexus.
@@ -204,3 +204,40 @@ Phase 3 feature.
   creates an encrypted volume, writes and reads data, snapshots and restores it, and
   checks the local shard image does not contain the known plaintext pattern; a wrong KEK
   must fail to start the Nexus.
+
+## M11 detail: end-to-end CRC and read repair from a peer
+
+Phase 2 already stores a CRC32C per 4 KiB data block in each shard's BIR: the pool
+computes it over the exact bytes a replica receives (ciphertext for encrypted volumes)
+and verifies every read against it, returning `-EIO` on a mismatch. NVMe/TCP transport
+digests cover the wire. M11 completes the end-to-end read path in the Nexus: a replica
+that fails verification is repaired in place from another in-sync copy instead of being
+ejected for every read error. A background scrubber for cold extents is left for Phase 3.
+
+- **Integrity boundary**: the Nexus encrypts first, then fans out ciphertext. Each
+  replica's pool computes the BIR CRC32C over the received ciphertext (the arrival check)
+  and verifies it on every read. The Nexus never stores or reads plaintext from a shard.
+  Metadata bitmaps keep their own CRCs.
+- **Read path**: reads stay local-first and only use in-sync members. If a member reports
+  a CRC or other member fault and another in-sync member serves the read, the Nexus takes
+  the range write lock, re-reads one good ciphertext copy under that lock (so a concurrent
+  write cannot race the repair), and writes it with `FUA` back to each failed in-sync
+  member. A successful in-place repair keeps the member in `IN_SYNC` with no degraded
+  grain. A repair write that fails falls back to the existing ejection commit and
+  degraded-bitmap mark. If every in-sync member fails, the read fails and the in-sync set
+  is left unchanged, as before.
+- **Recovery and rebuild**: `nvx_nexus_start` intent resync, rebuild and similar
+  exclusive operations keep the existing failover behavior (`repair=false`) because they
+  run with writes drained and hold the control lock; they rebuild the bad member from a
+  peer rather than repairing it in place.
+- **Stats and observability**: `nvx_nexus_stats` gains `read_repairs` (successful in-place
+  repairs), `read_repair_failures` (failed repair writes followed by ejection) and
+  `read_repair_bytes`; `nvx_rvol_info` exposes them. `read_failovers` continues to count
+  reads served by another in-sync member; `ejections` counts fallback ejections.
+- **Verification**: CUnit `test_pool` already proves silent data corruption fails BIR CRC
+  verification. `test_nexus` adds a simulated corrupt-block flag: a local and a remote
+  corrupted member are repaired in place (bytes restored, member stays in sync, stats
+  updated), an encrypted volume repairs ciphertext and still decrypts correctly, and a
+  member whose repair write fails is ejected as before. The randomized replication model
+  continues to enforce that every read is served by an in-sync member and every in-sync
+  copy converges after repairs.

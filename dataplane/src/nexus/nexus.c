@@ -1871,30 +1871,131 @@ io_check(const struct nvx_nexus *n)
 }
 
 /* ---------------------------------------------------------------- I/O */
+/* Pick the preferred in-sync member for a read (local first), skipping `skip`. */
+static int
+pick_read_member(const struct nx_pg *p, uint32_t skip, uint32_t failed, bool skip_failed)
+{
+	int k = -1;
+
+	for (uint32_t j = 0; j < p->count; j++) {
+		if (p->mem[j].state != NVX_NEXUS_IN_SYNC || (skip & (1u << j)) ||
+		    (skip_failed && (failed & (1u << j)))) {
+			continue;
+		}
+		if (k < 0 || (p->mem[j].m.local && !p->mem[k].m.local)) {
+			k = (int)j;
+		}
+	}
+	return k;
+}
+
 /*
- * Read one segment-bounded chunk from an in-sync member (local first), trying the others
- * on member faults. Members that failed are ejected only once another one served the
- * read: when all fail, the fault is more likely ours (path, Nexus) than theirs, and the
- * in-sync set is left alone. An ejected member's copy of the range is rebuilt.
+ * A member failed while another in-sync member served the read. Re-read a good copy under
+ * the range write lock (so a concurrent write cannot be overwritten by stale data), then
+ * write it back to every failed in-sync member in place. Successful repairs keep the
+ * member in sync; a failed repair write falls back to the normal ejection commit.
  */
 static int
-read_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *buf)
+repair_read(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *buf, uint32_t failed)
+{
+	struct nx_pg *p = &n->pgs[pg];
+	struct nx_range r = { .lba = lba, .end = lba + cnt };
+	uint32_t bad = 0;
+	bool got = false;
+	int rc, gerr = 0;
+
+	if ((rc = write_lock(n, &r, 1))) {
+		return rc;
+	}
+	/* Prefer members that did not fail, then retry the failed ones in case it was transient. */
+	for (int pass = 0; pass < 2 && !got; pass++) {
+		uint32_t seen = 0;
+
+		for (;;) {
+			int k = pick_read_member(p, seen, failed, pass == 0);
+
+			if (k < 0) {
+				break;
+			}
+			seen |= 1u << k;
+			rc = m_read(n, &p->mem[k], lba, cnt, buf);
+			if (!rc) {
+				failed &= ~(1u << k);
+				got = true;
+				break;
+			}
+			if (!member_fault(rc)) {
+				write_unlock(n, &r, 1);
+				return rc;
+			}
+			failed |= 1u << k;
+			gerr = gerr ? gerr : rc;
+		}
+	}
+	if (!got) {
+		write_unlock(n, &r, 1);
+		return gerr ? gerr : -ENODEV;
+	}
+	for (uint32_t j = 0; j < p->count; j++) {
+		if (!(failed & (1u << j)) || p->mem[j].state != NVX_NEXUS_IN_SYNC) {
+			continue;
+		}
+		rc = m_write(n, &p->mem[j], lba, cnt, buf, NVX_NEXUS_FUA);
+		if (!rc) {
+			n->st.read_repairs++;
+			n->st.read_repair_bytes += (uint64_t)cnt * NVX_BLOCK_SIZE;
+		} else if (!member_fault(rc)) {
+			write_unlock(n, &r, 1);
+			return rc;
+		} else {
+			bad |= 1u << j;
+			n->st.read_repair_failures++;
+		}
+	}
+	if (bad) {
+		ctl_lock(n);
+		/* Another caller may have ejected some of them meanwhile. */
+		for (uint32_t j = 0; j < p->count; j++) {
+			if ((bad & (1u << j)) && p->mem[j].state != NVX_NEXUS_IN_SYNC) {
+				bad &= ~(1u << j);
+			}
+		}
+		rc = bad ? commit_pg(n, pg, bad, 0) : 0;
+		for (uint32_t j = 0; j < p->count && !rc; j++) {
+			if (bad & (1u << j)) {
+				mark_degraded(n, &p->mem[j], lba, cnt);
+			}
+		}
+		ctl_unlock(n);
+		if (rc) {
+			write_unlock(n, &r, 1);
+			return rc;
+		}
+	}
+	write_unlock(n, &r, 1);
+	n->st.read_failovers++;
+	return 0;
+}
+
+/*
+ * Read one segment-bounded chunk from an in-sync member (local first), trying the others
+ * on member faults. When another member serves the read, the failed members are ejected
+ * (normal path) or repaired in place from the good copy (top-level reads). When all fail,
+ * the fault is more likely ours (path, Nexus) than theirs, and the in-sync set is left
+ * alone. An ejected member's copy of the range is rebuilt.
+ */
+static int
+read_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *buf, bool repair)
 {
 	struct nx_pg *p = &n->pgs[pg];
 	uint32_t tried = 0;
 	int err = 0;
 
 	for (;;) {
-		int k = -1;
 		struct nx_member *mem;
+		int k = pick_read_member(p, tried, 0, false);
 		int rc;
 
-		for (uint32_t j = 0; j < p->count; j++) {
-			if (p->mem[j].state == NVX_NEXUS_IN_SYNC && !(tried & (1u << j)) &&
-			    (k < 0 || (p->mem[j].m.local && !p->mem[k].m.local))) {
-				k = (int)j;
-			}
-		}
 		if (k < 0) {
 			return tried ? err : -ENODEV;
 		}
@@ -1908,26 +2009,30 @@ read_chunk(struct nvx_nexus *n, uint32_t pg, uint64_t lba, uint32_t cnt, void *b
 			err = err ? err : rc;
 			continue;
 		}
-		if (tried) {
-			ctl_lock(n);
-			/* Another caller may have ejected some of them meanwhile. */
-			for (uint32_t j = 0; j < p->count; j++) {
-				if ((tried & (1u << j)) && p->mem[j].state != NVX_NEXUS_IN_SYNC) {
-					tried &= ~(1u << j);
-				}
-			}
-			rc = tried ? commit_pg(n, pg, tried, 0) : 0;
-			for (uint32_t j = 0; j < p->count && !rc; j++) {
-				if (tried & (1u << j)) {
-					mark_degraded(n, &p->mem[j], lba, cnt);
-				}
-			}
-			ctl_unlock(n);
-			if (rc) {
-				return rc;
-			}
-			n->st.read_failovers++;
+		if (!tried) {
+			return 0;
 		}
+		if (repair) {
+			return repair_read(n, pg, lba, cnt, buf, tried);
+		}
+		ctl_lock(n);
+		/* Another caller may have ejected some of them meanwhile. */
+		for (uint32_t j = 0; j < p->count; j++) {
+			if ((tried & (1u << j)) && p->mem[j].state != NVX_NEXUS_IN_SYNC) {
+				tried &= ~(1u << j);
+			}
+		}
+		rc = tried ? commit_pg(n, pg, tried, 0) : 0;
+		for (uint32_t j = 0; j < p->count && !rc; j++) {
+			if (tried & (1u << j)) {
+				mark_degraded(n, &p->mem[j], lba, cnt);
+			}
+		}
+		ctl_unlock(n);
+		if (rc) {
+			return rc;
+		}
+		n->st.read_failovers++;
 		return 0;
 	}
 }
@@ -1972,7 +2077,7 @@ nvx_nexus_read(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks, void *buf)
 		}
 		uint8_t *chunk = out + (size_t)done * NVX_BLOCK_SIZE;
 
-		rc = read_chunk(n, pg, pos, cnt, chunk);
+		rc = read_chunk(n, pg, pos, cnt, chunk, true);
 		if (!rc && n->encrypted) {
 			if (!n->xts.ready) {
 				return n->fenced ? -ESTALE : -EIO;
@@ -2841,7 +2946,7 @@ nvx_nexus_rebuild_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t m
 				if (n->size_blocks - lba < cnt) {
 					cnt = (uint32_t)(n->size_blocks - lba);
 				}
-				if ((rc = read_chunk(n, pg, lba, cnt, buf))) {
+				if ((rc = read_chunk(n, pg, lba, cnt, buf, false))) {
 					goto out;
 				}
 				if (mem->fresh && all_zero(buf, (size_t)cnt * NVX_BLOCK_SIZE)) {
@@ -3278,7 +3383,7 @@ nvx_nexus_start_impl(struct nvx_nexus *n, const struct nvx_nexus_pg_in_sync *in_
 		if (in_sync_count(p) < 2) {
 			continue;
 		}
-		if ((rc = read_chunk(n, pg, lba, cnt, buf))) {
+		if ((rc = read_chunk(n, pg, lba, cnt, buf, false))) {
 			goto out;
 		}
 		for (uint32_t k = 0; k < p->count; k++) {

@@ -563,6 +563,13 @@ test_pool_enospc_and_crc(void)
 	CU_ASSERT_EQUAL(nvx_vol_read(p, big, 7, 1, rd), -EIO);
 	nvx_pool_get_stats(p, &st);
 	CU_ASSERT_EQUAL(st.crc_errors, 1);
+	/* Rewriting the block (the Nexus read repair path) replaces both data and BIR CRC. */
+	CU_ASSERT_EQUAL(nvx_vol_write(p, big, 7, 1, w, 0), 0);
+	memset(rd, 0, BS);
+	CU_ASSERT_EQUAL(nvx_vol_read(p, big, 7, 1, rd), 0);
+	CU_ASSERT_EQUAL(memcmp(rd, w, BS), 0);
+	nvx_pool_get_stats(p, &st);
+	CU_ASSERT_EQUAL(st.crc_errors, 1);
 	nvx_pool_abandon(p);
 	free(w);
 	free(rd);

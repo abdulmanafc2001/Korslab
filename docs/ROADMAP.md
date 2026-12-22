@@ -5,7 +5,7 @@ The phases and their scope come from the design specification
 (`docs/Low-Level Architecture_ Korslab Distributed Storage System v4.3.pdf`, section "Phases").
 Phase 2 is planned step by step in [phase2-plan.md](phase2-plan.md).
 
-Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M10 done; M11 next).
+Last updated: 2026-12-22 (Phase 1 complete; Phase 2 M1-M11 complete).
 
 Legend: ✅ done · 🟡 in progress · ⬜ not started
 
@@ -15,15 +15,15 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 |---|---|---|---|---|
 | 0 | Foundations: build, crash simulator, test harness, benchmarks | 1–1.5 months | ✅ | 100% |
 | 1 | Single-node block storage | 6–8 months | ✅ | 100% |
-| 2 | Replicated block storage and CSI | 6–8 months | 🟡 | ~90% |
+| 2 | Replicated block storage and CSI | 6–8 months | ✅ | 100% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
 | 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
 | 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
 
 Weighted by the spec's estimates (midpoints, about 46 months of work in total):
 
-- **Whole project: about 29% done** (about 13.5 of 46 months of work).
-- **First product release v1.0 (Phases 0–2): about 90% done** (about 13.5 of 15 months of work).
+- **Whole project: about 33% done** (about 15 of 46 months of work).
+- **First product release v1.0 (Phases 0–2): 100% done.**
 
 These are estimates of work, not dates.
 
@@ -33,7 +33,7 @@ These are estimates of work, not dates.
 |---|---|---|
 | **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export, TRIM, background flattening, degraded open | ✅ done |
 | **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | 🟡 most of it done; dead-disk handling left |
-| **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ⬜ |
+| **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ✅ done |
 | **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics | ⬜ |
 | **v2.5** direct client | Phase 5: libnexus, vhost-user-blk and ublk, live migration, OpenStack / Proxmox integration, ANA standby Nexus | ⬜ |
 | **v3.0** efficiency | Phase 4: automatic tiering, log-backed extents and HDD GC, erasure coding (4+2, 8+3), copysets, optional native clustered file system | ⬜ |
@@ -69,7 +69,7 @@ These are estimates of work, not dates.
 All twelve steps of Phase 1 are done; 1.10 to 1.12 were completed after the replicated
 storage work and verified on dev-22.
 
-### Phase 2: Replicated block storage and CSI 🟡
+### Phase 2: Replicated block storage and CSI ✅
 
 | Step | What | State |
 |---|---|---|
@@ -88,9 +88,9 @@ storage work and verified on dev-22.
 | M8 | CSI driver (RWO): create, delete, attach, snapshot, expand from Kubernetes | ✅ |
 | M9 | Quotas and QoS leases (IOPS and bandwidth limits per volume) | ✅ |
 | M10 | Encryption at rest: AES-256-XTS in the Nexus | ✅ |
-| M11 | End-to-end CRC with read repair from a peer copy | ⬜ |
+| M11 | End-to-end CRC with read repair from a peer copy | ✅ |
 
-M8, M9 and M10 are complete and M11 is detailed next in [phase2-plan.md](phase2-plan.md).
+All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan.md).
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
