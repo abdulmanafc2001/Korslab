@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -92,6 +93,9 @@ func main() {
 		for _, k := range []string{"traddr", "trsvcid", "subnqn", "hostnqn"} {
 			fmt.Printf("%s=%s\n", k, resp.GetPublishContext()[k])
 		}
+		if v := resp.GetPublishContext()["tls"]; v != "" {
+			fmt.Printf("tls=%s\n", v)
+		}
 	case "unpublish":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		id := fs.String("volume", "", "volume id")
@@ -124,23 +128,37 @@ func main() {
 		_, err := c.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: *id})
 		ok("deleted", err)
 	case "node-stage", "node-publish", "node-unpublish", "node-unstage":
-		// Shared volumes only: the node plugin's side with a real mount.
+		// The node plugin's side with a real mount: a shared volume (--nfs-server), or a
+		// block volume (--context FILE, the output of publish).
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		id := fs.String("volume", "", "volume id")
 		staging := fs.String("staging", "", "staging path")
 		target := fs.String("target", "", "target path")
 		server := fs.String("nfs-server", "", "publish context nfs_server")
 		port := fs.String("nfs-port", "", "publish context nfs_port")
+		pcFile := fs.String("context", "", "file with the publish context, key=value lines")
 		_ = fs.Parse(args)
+		vc, pc := rwxCap(""), map[string]string{"nfs_server": *server, "nfs_port": *port, "nfs_path": "/share"}
+		if *pcFile != "" {
+			b, err := os.ReadFile(*pcFile)
+			if err != nil {
+				fail("%v", err)
+			}
+			vc, pc = rwo(), map[string]string{}
+			for _, l := range strings.Fields(string(b)) {
+				k, v, _ := strings.Cut(l, "=")
+				pc[k] = v
+			}
+		}
 		n := csi.NewNodeClient(conn)
 		var err error
 		switch cmd {
 		case "node-stage":
 			_, err = n.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: *id, StagingTargetPath: *staging,
-				VolumeCapability: rwxCap(""), PublishContext: map[string]string{"nfs_server": *server, "nfs_port": *port, "nfs_path": "/share"}})
+				VolumeCapability: vc, PublishContext: pc})
 		case "node-publish":
 			_, err = n.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: *id, StagingTargetPath: *staging,
-				TargetPath: *target, VolumeCapability: rwxCap("")})
+				TargetPath: *target, VolumeCapability: vc})
 		case "node-unpublish":
 			_, err = n.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: *id, TargetPath: *target})
 		case "node-unstage":

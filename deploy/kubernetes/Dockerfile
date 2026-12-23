@@ -7,7 +7,8 @@ RUN go mod download
 COPY controlplane/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/korslab-csi ./cmd/korslab-csi
 
-FROM debian:bookworm-slim
+# trixie: the nvme-cli of bookworm has no --tls
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates e2fsprogs nfs-common nvme-cli util-linux xfsprogs \

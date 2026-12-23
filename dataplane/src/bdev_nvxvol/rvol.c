@@ -461,6 +461,44 @@ reachable(struct rv_member *m)
 	return !m->remote || nvx_remote_connect(m->remote) == 0;
 }
 
+/*
+ * A member in sync whose connection is lost (its node restarted, or switched to TLS). A
+ * write would eject it; on an idle volume nothing would, and it would count as a good copy
+ * out of reach. It cannot just be connected again: it may have lost writes it never
+ * flushed. The ejection marks those, so it catches up by a short rebuild. The last member
+ * in sync stays.
+ */
+static void
+rv_eject_lost(struct rv_vol *v)
+{
+	struct nvx_nexus_member_info mi[NVX_NEXUS_MAX_MEMBERS];
+	bool lost[RV_MAX_MEMBERS] = {}, any = false;
+
+	if (v->frozen) {
+		return;   /* a snapshot barrier: at the next pass */
+	}
+	for (uint32_t j = 0; j < v->nmem; j++) {
+		lost[j] = v->mem[j].remote && !nvx_remote_connected(v->mem[j].remote);
+		any |= lost[j];
+	}
+	for (uint32_t pg = 0; any && pg < v->pg_count; pg++) {
+		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
+
+		for (int k = 0; k < c; k++) {
+			if (mi[k].state != NVX_NEXUS_IN_SYNC) {
+				continue;
+			}
+			for (uint32_t j = 0; j < v->nmem; j++) {
+				if (lost[j] && v->mem[j].id == mi[k].id &&
+				    nvx_nexus_eject_member(v->nexus, pg, mi[k].id) == 0) {
+					SPDK_NOTICELOG("nvx_rvol %s: member %u of PG %u is out of reach\n",
+						       v->name, mi[k].id, pg);
+				}
+			}
+		}
+	}
+}
+
 /* Lost remote members come back: connect again, and rejoin the PGs where they are OUT. */
 static void
 rv_reconnect(struct rv_vol *v)
@@ -471,6 +509,7 @@ rv_reconnect(struct rv_vol *v)
 	if (nvx_nexus_is_fenced(v->nexus)) {
 		return;
 	}
+	rv_eject_lost(v);
 	for (uint32_t pg = 0; pg < v->pg_count; pg++) {
 		int c = nvx_nexus_get_members(v->nexus, pg, mi, NVX_NEXUS_MAX_MEMBERS);
 
@@ -2237,6 +2276,7 @@ rv_info_run(struct rv_req *r)
 			nvx_remote_get_stats(m->remote, &rs);
 			spdk_json_write_named_string(w, "trid", m->trid);
 			spdk_json_write_named_bool(w, "connected", nvx_remote_connected(m->remote));
+			spdk_json_write_named_bool(w, "tls", rs.tls);
 			spdk_json_write_named_uint64(w, "timeouts", rs.timeouts);
 			spdk_json_write_named_uint64(w, "errors", rs.errors);
 			spdk_json_write_named_uint64(w, "connects", rs.connects);

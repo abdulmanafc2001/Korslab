@@ -404,9 +404,10 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		return nil, mapErr(err, "list nodes")
 	}
 	var nexusAddr string
+	var tls bool
 	for _, n := range nodes {
 		if n.ID == v.NexusNode {
-			nexusAddr = n.Addr
+			nexusAddr, tls = n.Addr, n.TLS
 			break
 		}
 	}
@@ -422,6 +423,10 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		"trsvcid": port,
 		"subnqn":  c.nqn() + ":vol-" + v.Name,
 		"hostnqn": hostNQN,
+	}
+	if tls {
+		// Only the fact: Kubernetes stores this context in clear, so the key never goes here.
+		pc[pcTLS] = "true"
 	}
 	c.log().Info("CSI volume published", "volume", v.Name, "volume_id", v.UUID, "node", req.GetNodeId(), "hostnqn", hostNQN)
 	return &csi.ControllerPublishVolumeResponse{PublishContext: pc}, nil

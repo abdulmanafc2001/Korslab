@@ -17,7 +17,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | 1 | Single-node block storage | 6–8 months | ✅ | 100% |
 | 2 | Replicated block storage and CSI | 6–8 months | ✅ | 100% |
 | 3 | Distribution, RWX (NFS), RDMA, async replication | 7–10 months | ⬜ | 0% |
-| 4 | Tiering, erasure coding, HDD GC, native RWX | 13–18+ months | ⬜ | 0% |
+| 4 | Tiering, erasure coding, HDD GC, compression, native RWX | 13–18+ months | ⬜ | 0% |
 | 5 | Direct client and ANA (can run in parallel with Phase 4) | 5–8 months | ⬜ | 0% |
 
 Weighted by the spec's estimates (midpoints, about 46 months of work in total):
@@ -34,9 +34,9 @@ These are estimates of work, not dates.
 | **v0.1** single node | Phases 0 and 1: pool, journal, thin and thick volumes, snapshots, clones, restore, online grow, multiple disks and tiers, NVMe/TCP export, TRIM, background flattening, degraded open | ✅ done |
 | **v0.5** replication preview | v0.1 plus 3-way replication across nodes, persistent bitmaps, etcd control plane, disk lifecycle (add, drain, remove) | ✅ done |
 | **v1.0** production replicated block | Phase 2 complete: fencing and Nexus failover, node-failure rebuild, CSI driver (RWO), quotas and QoS, encryption (AES-256-XTS), end-to-end CRC with read repair, 3-node correctness tests | ✅ done |
-| **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics | ⬜ |
-| **v2.5** direct client | Phase 5: libnexus, vhost-user-blk and ublk, live migration, OpenStack / Proxmox integration, ANA standby Nexus | ⬜ |
-| **v3.0** efficiency | Phase 4: automatic tiering, log-backed extents and HDD GC, erasure coding (4+2, 8+3), copysets, optional native clustered file system | ⬜ |
+| **v2.0** distributed | Phase 3: striped volumes over many placement groups, parallel rebuild, rebalancer, distributed snapshots, HA NFS (RWX), NVMe-oF/RDMA, TLS, iSCSI, async replication, Prometheus metrics, automatic host reconnect (ANA standby Nexus) | ⬜ |
+| **v2.5** direct client | Phase 5: libnexus, vhost-user-blk and ublk, live migration, OpenStack / Proxmox integration | ⬜ |
+| **v3.0** efficiency | Phase 4: automatic tiering, log-backed extents and HDD GC, erasure coding (4+2, 8+3), compression, copysets, optional native clustered file system | ⬜ |
 
 ## 3. Phase by phase
 
@@ -94,7 +94,7 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4, 3.5 and 3.10 are done.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4, 3.5, 3.7 and 3.10 are done.
 
 | Step | What | Status |
 |---|---|---|
@@ -107,12 +107,13 @@ Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4, 3.5 and 
 | 3.4 | Distributed (crash-consistent) snapshots across placement groups; degraded snapshots and cleanup | ✅ |
 | 3.5 | HA NFS-Ganesha gateway over block (RWX) | ✅ |
 | 3.6 | NVMe-oF over RDMA | ⬜ |
-| 3.7 | TLS 1.3 PSK on NVMe/TCP | ⬜ |
+| 3.7 | TLS 1.3 PSK on NVMe/TCP | ✅ |
 | 3.8 | iSCSI target | ⬜ |
 | 3.9 | Async WAL replication to a second site | ⬜ |
 | 3.10 | Prometheus telemetry | ✅ |
+| 3.11 | Automatic host reconnect after a failover: standby Nexus with ANA multipath (moved from 5.6) | ⬜ |
 
-### Phase 4: Tiering, erasure coding, HDD GC, native RWX ⬜
+### Phase 4: Tiering, erasure coding, HDD GC, compression, native RWX ⬜
 
 | Step | What |
 |---|---|
@@ -122,6 +123,32 @@ Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4, 3.5 and 
 | 4.4 | Erasure coding (4+2, 8+3) |
 | 4.5 | Optional copysets (fewer copy combinations, lower loss chance) |
 | 4.6 | Optional native clustered file system (MDS and DLM) |
+| 4.7 | Compression, chosen per volume (needs 4.2) |
+
+**4.7 Compression, outline** (not designed in detail yet):
+
+- **Where:** in the Nexus, before encryption (encrypted data does not shrink). The copies then
+  receive and store less, and replica traffic falls too.
+- **Needs 4.2 first:** space is allocated in fixed 64 KiB grains today, so a grain that shrinks
+  to 30 KiB would free nothing. Log-backed extents can pack pieces of different sizes.
+- **How:** 64 KiB grains, LZ4 by default (zstd as an option for cold data). A grain that does
+  not shrink enough is stored as it is.
+- **Main open question:** a small overwrite of a compressed grain costs a read and a rewrite
+  of the whole grain. The storage nodes cannot recompress later, because they hold only
+  encrypted data; so either small overwrites are stored uncompressed until the Nexus rewrites
+  the grain in the background, or grains are smaller. To be settled by measurement.
+- **Control:** off by default; a StorageClass parameter and `korsctl` option. Turning it on
+  affects new writes only.
+- **Must keep working:** CRC and read repair, snapshots and clones, rebuild, TRIM, online grow,
+  and quotas (counted on the logical size).
+- **Report:** compression ratio and space saved per volume in `korsctl` and Prometheus.
+- **Done when:** the crash simulator and the consistency tests pass with compression on; the
+  saving, CPU cost and latency are measured on compressible and incompressible data; volumes
+  without compression are not slower.
+
+**Deduplication is not planned:** its fingerprint index needs roughly 8 GB of RAM per TB at
+4 KiB blocks, against about 250 MiB of hugepages per node today. Clones already share
+unchanged data between volumes made from one template.
 
 ### Phase 5: Direct client and ANA ⬜
 
@@ -132,7 +159,7 @@ Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4, 3.5 and 
 | 5.3 | Volume lease and generation fencing for direct clients |
 | 5.4 | Live-migration hand-off |
 | 5.5 | OpenStack, Proxmox and CSI integration |
-| 5.6 | ANA standby Nexus (instant takeover) |
+| 5.6 | ANA standby Nexus: moved to Phase 3 as step 3.11 |
 
 ## 4. Open items outside the phases
 

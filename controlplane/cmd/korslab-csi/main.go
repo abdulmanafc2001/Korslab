@@ -39,6 +39,7 @@ func main() {
 		nqn      = flag.String("nqn", agent.DefaultNQN, "exported subsystem NQN prefix")
 		stateDir = flag.String("state-dir", "/var/lib/korslab/csi", "staged volume state directory (node mode)")
 		kekFile  = flag.String("kek-file", os.Getenv(keys.EnvFile), "KEK file for encrypted volume keys (controller mode; default $KORSLAB_KEK_FILE)")
+		tlsKey   = flag.String("tls-key-file", "", "this host's NVMe/TCP TLS key, from korsctl tls host-key (node mode; needed when the storage nodes serve over TLS)")
 		timeout  = flag.Duration("timeout", 2*time.Minute, "wait for agents to finish create/expand/snapshot")
 		poll     = flag.Duration("poll", 200*time.Millisecond, "polling interval")
 		sysfs    = flag.String("sysfs-root", "", "testing: sysfs root (default /sys)")
@@ -102,12 +103,23 @@ func main() {
 		}
 		nd := &csidriver.Node{NodeID: *nodeID, StateDir: *stateDir, Log: log,
 			SysfsRoot: *sysfs, DevRoot: *devRoot, Timeout: *timeout, Poll: *poll}
+		if *tlsKey != "" {
+			b, err := os.ReadFile(*tlsKey)
+			if err == nil {
+				nd.TLSPSK = strings.TrimSpace(string(b))
+				_, err = keys.ParsePSK(nd.TLSPSK)
+			}
+			if err != nil {
+				log.Error("TLS key", "file", *tlsKey, "err", err)
+				os.Exit(1)
+			}
+		}
 		csi.RegisterNodeServer(server, nd)
 		if *etcds != "" {
 			go runSnapshotHooks(ctx, log, splitList(*etcds), nd)
 		}
 		log.Info("CSI node serving", "endpoint", *endpoint, "node_id", *nodeID,
-			"host_nqn", csidriver.HostNQN(*nodeID), "state_dir", *stateDir, "snapshot_hooks", *etcds != "")
+			"host_nqn", csidriver.HostNQN(*nodeID), "state_dir", *stateDir, "snapshot_hooks", *etcds != "", "tls_key", *tlsKey != "")
 	default:
 		log.Error("--mode must be controller or node")
 		os.Exit(2)

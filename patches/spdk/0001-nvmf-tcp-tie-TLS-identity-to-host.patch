@@ -1,0 +1,205 @@
+nvmf/tcp: tie the TLS identity to the host NQN of the Connect command
+
+The target looks the PSK up by the identity in the ClientHello, but the Connect command
+is then checked only against the subsystem's host list. A host with a valid key for one
+subsystem could connect to another one under the NQN of a host allowed there.
+
+Keep the identity with the accepted socket and refuse a Connect whose host or subsystem
+NQN differs (new optional transport op qpair_host_allowed). Also bound the identity by its
+length, and lock the PSK list: handshakes read it on poll group threads while RPCs change it.
+
+diff --git a/include/spdk/nvmf_transport.h b/include/spdk/nvmf_transport.h
+index 3b3514270..219899072 100644
+--- a/include/spdk/nvmf_transport.h
++++ b/include/spdk/nvmf_transport.h
+@@ -498,6 +498,14 @@ struct spdk_nvmf_transport_ops {
+ 	void (*subsystem_dump_host)(struct spdk_nvmf_transport *transport,
+ 				    const struct spdk_nvmf_subsystem *subsystem,
+ 				    const char *hostnqn, struct spdk_json_write_ctx *w);
++
++	/*
++	 * May this connection act as hostnqn on the subsystem? Called for every Connect command.
++	 * Optional; a transport that authenticates the peer (TLS) refuses any other name.
++	 */
++	bool (*qpair_host_allowed)(struct spdk_nvmf_qpair *qpair,
++				   const struct spdk_nvmf_subsystem *subsystem,
++				   const char *hostnqn);
+ };
+ 
+ /**
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 7ddaf23a0..1b3f96425 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -843,6 +843,11 @@ nvmf_qpair_access_allowed(struct spdk_nvmf_qpair *qpair, struct spdk_nvmf_subsys
+ 		return false;
+ 	}
+ 
++	if (qpair->transport->ops->qpair_host_allowed != NULL &&
++	    !qpair->transport->ops->qpair_host_allowed(qpair, subsystem, hostnqn)) {
++		return false;
++	}
++
+ 	if (spdk_nvmf_qpair_get_listen_trid(qpair, &listen_trid)) {
+ 		SPDK_ERRLOG("Subsystem '%s' is unable to enforce access control due to an internal error.\n",
+ 			    subsystem->subnqn);
+diff --git a/lib/nvmf/tcp.c b/lib/nvmf/tcp.c
+index a73ca727d..f79242648 100644
+--- a/lib/nvmf/tcp.c
++++ b/lib/nvmf/tcp.c
+@@ -20,6 +20,7 @@
+ 
+ #include "spdk_internal/assert.h"
+ #include "spdk_internal/nvme_tcp.h"
++#include "spdk_internal/sock_module.h"
+ 
+ #include "nvmf_internal.h"
+ #include "transport.h"
+@@ -393,6 +394,7 @@ struct spdk_nvmf_tcp_transport {
+ 	TAILQ_HEAD(, spdk_nvmf_tcp_poll_group)	poll_groups;
+ 
+ 	TAILQ_HEAD(, tcp_psk_entry)		psks;
++	pthread_mutex_t				psks_lock;
+ };
+ 
+ static const struct spdk_json_object_decoder tcp_transport_opts_decoder[] = {
+@@ -754,6 +756,7 @@ nvmf_tcp_create(struct spdk_nvmf_transport_opts *opts)
+ 	TAILQ_INIT(&ttransport->ports);
+ 	TAILQ_INIT(&ttransport->poll_groups);
+ 	TAILQ_INIT(&ttransport->psks);
++	pthread_mutex_init(&ttransport->psks_lock, NULL);
+ 
+ 	ttransport->transport.ops = &spdk_nvmf_transport_tcp;
+ 
+@@ -960,7 +963,7 @@ nvmf_tcp_find_port(struct spdk_nvmf_tcp_transport *ttransport,
+ }
+ 
+ static int
+-tcp_sock_get_key(uint8_t *out, int out_len, const char **cipher, const char *pskid,
++_tcp_sock_get_key(uint8_t *out, int out_len, const char **cipher, const char *pskid,
+ 		 void *get_key_ctx)
+ {
+ 	struct tcp_psk_entry *entry;
+@@ -1007,6 +1010,48 @@ tcp_sock_get_key(uint8_t *out, int out_len, const char **cipher, const char *psk
+ 	return -EINVAL;
+ }
+ 
++/* Handshakes run on the poll group threads, host changes on the RPC thread. */
++static int
++tcp_sock_get_key(uint8_t *out, int out_len, const char **cipher, const char *pskid,
++		 void *get_key_ctx)
++{
++	struct spdk_nvmf_tcp_transport *ttransport = get_key_ctx;
++	int rc;
++
++	pthread_mutex_lock(&ttransport->psks_lock);
++	rc = _tcp_sock_get_key(out, out_len, cipher, pskid, get_key_ctx);
++	pthread_mutex_unlock(&ttransport->psks_lock);
++	return rc;
++}
++
++/*
++ * The TLS identity ("NVMe<version><type><hash> <hostnqn> <subnqn>") proved who the host is;
++ * the Connect command only claims it. Both must name the same host and subsystem, or a host
++ * with a key for one subsystem could connect to another one under another host's name.
++ */
++static bool
++nvmf_tcp_qpair_host_allowed(struct spdk_nvmf_qpair *qpair,
++			    const struct spdk_nvmf_subsystem *subsystem, const char *hostnqn)
++{
++	struct spdk_nvmf_tcp_qpair *tqpair = SPDK_CONTAINEROF(qpair, struct spdk_nvmf_tcp_qpair, qpair);
++	char want[NVMF_PSK_IDENTITY_LEN];
++	const char *identity, *names;
++	int rc;
++
++	if (tqpair->sock->impl_opts.get_key == NULL) {
++		return true; /* not a TLS connection */
++	}
++	identity = tqpair->sock->impl_opts.psk_identity;
++	names = identity != NULL ? strchr(identity, ' ') : NULL;
++	rc = snprintf(want, sizeof(want), " %s %s", hostnqn, subsystem->subnqn);
++	if (names == NULL || rc < 0 || (size_t)rc >= sizeof(want) || strcmp(names, want) != 0) {
++		SPDK_ERRLOG("Host '%s' does not match TLS identity '%s'\n", hostnqn,
++			    identity != NULL ? identity : "(none)");
++		return false;
++	}
++	return true;
++}
++
+ static int
+ nvmf_tcp_listen(struct spdk_nvmf_transport *transport, const struct spdk_nvme_transport_id *trid,
+ 		struct spdk_nvmf_listen_opts *listen_opts)
+@@ -3888,7 +3933,9 @@ nvmf_tcp_subsystem_add_host(struct spdk_nvmf_transport *transport,
+ 		entry->psk_size = rc;
+ 	}
+ 
++	pthread_mutex_lock(&ttransport->psks_lock);
+ 	TAILQ_INSERT_TAIL(&ttransport->psks, entry, link);
++	pthread_mutex_unlock(&ttransport->psks_lock);
+ 	rc = 0;
+ 
+ end:
+@@ -3915,6 +3962,7 @@ nvmf_tcp_subsystem_remove_host(struct spdk_nvmf_transport *transport,
+ 	assert(subsystem != NULL);
+ 
+ 	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
++	pthread_mutex_lock(&ttransport->psks_lock);
+ 	TAILQ_FOREACH_SAFE(entry, &ttransport->psks, link, tmp) {
+ 		if ((strncmp(entry->hostnqn, hostnqn, SPDK_NVMF_NQN_MAX_LEN)) == 0 &&
+ 		    (strncmp(entry->subnqn, subsystem->subnqn, SPDK_NVMF_NQN_MAX_LEN)) == 0) {
+@@ -3923,6 +3971,7 @@ nvmf_tcp_subsystem_remove_host(struct spdk_nvmf_transport *transport,
+ 			break;
+ 		}
+ 	}
++	pthread_mutex_unlock(&ttransport->psks_lock);
+ }
+ 
+ static void
+@@ -3990,6 +4039,7 @@ const struct spdk_nvmf_transport_ops spdk_nvmf_transport_tcp = {
+ 	.qpair_get_local_trid = nvmf_tcp_qpair_get_local_trid,
+ 	.qpair_get_peer_trid = nvmf_tcp_qpair_get_peer_trid,
+ 	.qpair_get_listen_trid = nvmf_tcp_qpair_get_listen_trid,
++	.qpair_host_allowed = nvmf_tcp_qpair_host_allowed,
+ 	.qpair_abort_request = nvmf_tcp_qpair_abort_request,
+ 	.subsystem_add_host = nvmf_tcp_subsystem_add_host,
+ 	.subsystem_remove_host = nvmf_tcp_subsystem_remove_host,
+diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
+index 3c4cd4e21..b83f7d9bc 100644
+--- a/module/sock/posix/posix.c
++++ b/module/sock/posix/posix.c
+@@ -523,9 +523,23 @@ posix_sock_psk_find_session_server_cb(SSL *ssl, const unsigned char *identity,
+ 	bool found = false;
+ 
+ 	if (impl_opts->get_key) {
+-		rc = impl_opts->get_key(key, sizeof(key), &user_cipher, identity, impl_opts->get_key_ctx);
++		/* The identity is client input and not a string: it points into the ClientHello.
++		 * On an accepted socket impl_opts is the socket's own copy, so keep the identity
++		 * there for the owner of the socket. */
++		free(impl_opts->psk_identity);
++		impl_opts->psk_identity = NULL;
++		if (memchr(identity, '\0', identity_len) != NULL) {
++			SPDK_ERRLOG("Invalid PSK identity\n");
++			return 0;
++		}
++		impl_opts->psk_identity = strndup((const char *)identity, identity_len);
++		if (impl_opts->psk_identity == NULL) {
++			return 0;
++		}
++		rc = impl_opts->get_key(key, sizeof(key), &user_cipher, impl_opts->psk_identity,
++					impl_opts->get_key_ctx);
+ 		if (rc < 0) {
+-			SPDK_ERRLOG("Unable to find PSK for identity: %s\n", identity);
++			SPDK_ERRLOG("Unable to find PSK for identity: %s\n", impl_opts->psk_identity);
+ 			return 0;
+ 		}
+ 		keylen = rc;
+@@ -1236,6 +1250,9 @@ posix_sock_close(struct spdk_sock *_sock)
+ 		close(sock->fd);
+ 	}
+ 
++	if (sock->ssl != NULL && sock->base.impl_opts.get_key != NULL) {
++		free(sock->base.impl_opts.psk_identity); /* set by the server PSK callback */
++	}
+ 	SSL_free(sock->ssl);
+ 	SSL_CTX_free(sock->ssl_ctx);
+ 

@@ -27,10 +27,11 @@ on dev-22 with two full suite runs, and is committed on its own.
 | 3.4 ✅ | **Distributed snapshot hardening**: per-PG snapshot layout taken from the frozen in-sync sets, partial failure gives a degraded snapshot plus cleanup on the failed nodes, owner loss is reaped, a snapshot taken while a PG is rebuilding skips the rebuilding member | 5.10: crash-consistent across all PGs | Go barrier/partial/reaper tests; `scripts/test-snapshot.sh`: writer across a PG boundary, snapshot during rebuild, a stalled member, a lost owner |
 | 3.5 ✅ | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | `scripts/test-nfs.sh`: two clients, gateway failover under a locked writer |
 | 3.6 | **NVMe-oF over RDMA** for Nexus front end and replica paths | low-latency transport | RDMA-capable nodes required (not dev-22 today) |
-| 3.7 | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | e2e with TLS on all paths |
+| 3.7 ✅ | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | `scripts/test-tls.sh`: capture, refused connections, failover, the Linux initiator through CSI |
 | 3.8 | **iSCSI target** | hosts without NVMe/TCP | e2e with an iSCSI initiator |
 | 3.9 | **Async WAL replication** to a second site | 5.11: DR with bounded lag | e2e two-site failover with lag checks |
 | 3.10 ✅ | **Prometheus telemetry** for data plane, agents and Nexus counters; client I/O latency histograms in the Nexus; alert rules | observability | Go exposition and scrape tests; `scripts/test-metrics.sh` with a real Prometheus |
+| 3.11 | **Automatic host reconnect after a failover** (was 5.6): every RWO volume is exported by its Nexus and by a standby on another node, as one NVMe subsystem with ANA states; the CSI node connects to both; failover makes the standby active | an application keeps running, with a pause and no I/O error, when the node serving its volume dies | e2e with the Linux initiator: kill the active node under a verified writer; no error, no lost write, pause measured; the same with TLS on |
 
 ## 3.1 detail: striped volumes
 
@@ -506,6 +507,85 @@ shards <- Nexus -> /dev/nbdN -> ext4 or xfs -> NFS-Ganesha -> Service -> clients
   files and locks, node failure, planned move, NFS-Ganesha crash and data plane crash under
   a locked writer that fsyncs every record, snapshot and restore, clean delete.
 
+## 3.7 detail: TLS 1.3 PSK on NVMe/TCP
+
+Status: implemented. How to use it: [user guide](user-guide.md#tls-on-the-storage-network).
+
+### Paths
+
+| Path | Initiator | Target |
+|---|---|---|
+| Nexus to a remote shard | SPDK initiator (`nexus/remote.c`) | shard subsystem on the member node |
+| Nexus to its own shard for reservations | SPDK initiator | shard subsystem on the same node |
+| Application host to a volume | Linux kernel (`nvme connect --tls`) through the CSI node plugin | volume subsystem on the Nexus node |
+
+The NFS leg of a shared volume (3.5) and etcd traffic are not NVMe/TCP and are outside this step.
+
+### Design
+
+- **One key per host.** The storage nodes share a cluster TLS secret (a file, like the KEK).
+  A host's key is `HKDF(secret, host NQN)`, 32 bytes in the NVMe interchange format
+  (SHA-256, so the cipher is TLS_AES_128_GCM_SHA256, the one the specification requires).
+  SHA-384 keys were tried first: `tlshd` of ktls-utils 0.9 (Ubuntu 24.04) cannot use them.
+  SPDK and the kernel mix the subsystem NQN into each session's key.
+- **Application hosts do not get the cluster secret.** The CSI node plugin reads only its
+  own host's key, which `korsctl` derives for the administrator. Keys never travel in the
+  CSI publish context: Kubernetes stores that in clear in the VolumeAttachment.
+- **Keys stay in memory in the data plane**: a small SPDK keyring module filled over the
+  local RPC socket, as volume keys are today. SPDK's file keyring would put them on disk.
+- **No open exports under TLS.** SPDK refuses a TLS listener on an allow-any-host
+  subsystem. Shard exports list the storage nodes; an unattached volume allows no host.
+- **All or nothing per address.** SPDK gives a listening address one socket type, so a node
+  serves all its subsystems with TLS or none. Each node publishes its mode in etcd and
+  initiators follow the target node's mode, so a cluster can be switched node by node.
+- **The TLS identity must match the Connect command.** In SPDK 26.01 the target picks the
+  key by the TLS identity, but then checks only that the subsystem allows the host NQN
+  named in the Connect command; it did not compare the two. A host with a valid key for
+  one volume could name another host and reach that host's volume. SPDK patch 0001 refuses
+  a mismatch.
+- **The Linux initiator needs SPDK patch 0002**: OpenSSL picks the cipher before it looks at
+  the key and drops a key of another hash, so the target offers only the cipher of our keys;
+  and it sends no session tickets, which the kernel does not accept after the handshake.
+
+### Verification
+
+- Go: key derivation against the values of SPDK's own functions (`nvme gen-tls-key` of
+  nvme-cli 2.8 gives other values, so its `--insert` does not work with an SPDK target);
+  per-node mode, host lists, keys never in the publish context, device lookup.
+- `scripts/test-tls.sh`: TLS switched on node by node under a replicated volume; a packet
+  capture finds the data in clear mode and nothing under TLS; refused: no TLS, a wrong key,
+  another host's key, an unattached host, a valid key with another host's name; failover and
+  rebuild; with `NVX_KERNEL=1` the Linux initiator through the CSI node plugin (format,
+  mount, write, read, detach, node restart, attach again).
+
+Speed on dev-22 (one machine, three nodes on one core each, file-backed disks, loopback with
+a 9000-byte MTU; useful only to compare the two columns). TLS is software only, on the core
+that also does the I/O:
+
+| Workload | Clear | TLS |
+|---|---|---|
+| 128 KiB read, QD 16 | 2464 MiB/s | 557 MiB/s |
+| 128 KiB write, QD 16 | 54 MiB/s (disk limit) | 50 MiB/s |
+| 4 KiB random read, QD 32 | 123,300 IOPS | 18,800 IOPS |
+| 4 KiB random write, QD 32 | 21,600 IOPS | 7,600 IOPS |
+
+### Known limits
+
+- Not tested: the kernel's own reconnect over TLS after its node restarts. The kernel
+  reconnects from the host's network namespace, so the test must run there
+  (`NVX_KERNEL_RECONNECT=1`), not in a pod with its own network.
+- Changing the cluster secret is not possible online.
+- Hosts connected in clear lose the volume when its node switches.
+- The NFS leg of a shared volume and etcd are not covered.
+
+### Fixes found while building 3.7
+
+- A volume without writes never noticed a lost connection to a copy: the copy stayed "in
+  sync" and was not reconnected. It is now taken out, reconnected and caught up
+  (`rv_eject_lost`; `scripts/test-repl.sh` step 6b). Not specific to TLS.
+- The CSI node plugin took the hidden per-path device (`nvme0c0n1`) when the kernel uses
+  native NVMe multipath, so staging failed. Not specific to TLS.
+
 ## 3.10 detail: Prometheus telemetry
 
 - **Agent endpoint.** `korslab-agent --metrics-addr :9470` serves `/metrics` (text format
@@ -538,3 +618,23 @@ shards <- Nexus -> /dev/nbdN -> ext4 or xfs -> NFS-Ganesha -> Service -> clients
   seconds) and cluster series, reporter hand-over, no data plane.
 - `scripts/test-metrics.sh` (`make e2e-metrics`): three nodes, a real Prometheus,
   I/O, a killed member data plane, rejoin, reporter failover and volume delete.
+
+## 3.11 detail: automatic host reconnect after a failover
+
+Status: planned, starts after 3.7. Not designed in detail yet.
+
+Today a failover moves an RWO volume's Nexus to a healthy node, but the host stays connected
+to the old address: the volume has to be detached and attached again. Shared (RWX) volumes
+already go on by themselves through their Kubernetes Service.
+
+- Both nodes present the same subsystem NQN and namespace identity with separate controller
+  ID ranges. The active Nexus reports ANA *optimized*, the standby *inaccessible*. Only one
+  node ever serves I/O; the generation and the NVMe reservations fence the old one as today.
+- The CSI node connects to both addresses with native multipath and a controller-loss timeout
+  longer than a failover, and learns the address of a replaced standby.
+- The pause includes the 15 s liveness lease. The spec's target (13.8) is 3-10 s, so failure
+  detection has to become faster without false failovers.
+- Test needs a real Linux initiator, so a privileged pod.
+- To fix with it: the CSI node plugin formats a device whenever `blkid` finds no filesystem,
+  even if `blkid` failed for another reason. It must format only after a successful read of
+  the device that shows no signature.

@@ -215,12 +215,33 @@ func TestControllerCreatePublishDelete(t *testing.T) {
 	}
 	pc := pub.PublishContext
 	if pc["traddr"] == "" || pc["trsvcid"] != "4420" || pc["subnqn"] != agent.DefaultNQN+":vol-pvc-one" ||
-		pc["hostnqn"] != HostNQN("node-0") {
+		pc["hostnqn"] != HostNQN("node-0") || pc["tls"] != "" {
 		t.Fatalf("publish context: %v", pc)
 	}
 	att, err := c.GetVolume(ctx, "pvc-one")
 	if err != nil || att.AttachedNode != "node-0" || att.AttachedHostNQN != HostNQN("node-0") {
 		t.Fatalf("attach record: %+v, %v", att.Volume, err)
+	}
+	// The Nexus node now serves over TLS: publishing again says so, and says nothing more.
+	nodes, err := c.ListNodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if n.ID != att.NexusNode {
+			continue
+		}
+		if _, err := c.RegisterNode(ctx, schema.Node{ID: n.ID, Rack: n.Rack, WeightTB: 1, Addr: n.Addr, TLS: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub, err = ctrl.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{
+		VolumeId: resp.Volume.VolumeId, NodeId: "node-0",
+		VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}},
+	})
+	if err != nil || pub.PublishContext["tls"] != "true" || len(pub.PublishContext) != len(pc)+1 {
+		t.Fatalf("publish context under TLS: %v, %v", pub, err)
 	}
 	if _, err := ctrl.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{
 		VolumeId: resp.Volume.VolumeId, NodeId: "node-1",

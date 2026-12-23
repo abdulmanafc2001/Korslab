@@ -54,6 +54,21 @@ korsctl --kek-file /path/to/new-kek --old-kek-file /path/to/old-kek key rewrap
 Re-wrapping a data key (re-encrypting all data) is done explicitly by restoring or cloning
 into a new encrypted volume.
 
+## TLS on the storage network
+
+When the storage nodes serve over TLS
+([user guide](../../docs/user-guide.md#tls-on-the-storage-network)), every Kubernetes node
+needs Linux 6.7 or newer, the `nvme-tcp` and `tls` modules, `tlshd` running on the host, and
+its own key:
+
+```sh
+korsctl --tls-secret-file /etc/korslab/tls-secret tls host-key NODE_NAME > tls-host-key
+```
+
+Copy it to `/etc/korslab/tls-host-key` on that node (owner root, mode 0600) and enable the
+lines marked `TLS` in `node.yaml`. The key is a file on the node, not a Secret, so that no
+node can read another node's key. The driver keeps it out of the VolumeAttachment.
+
 ## Install
 
 ```sh

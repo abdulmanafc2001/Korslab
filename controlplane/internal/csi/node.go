@@ -10,13 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"korslab/controlplane/internal/keys"
 )
 
 // Execer runs system commands (nvme, blkid, mount, ...). Tests inject a fake.
@@ -135,6 +136,40 @@ type Node struct {
 	Timeout   time.Duration // wait for the NVMe namespace device (default 30 s)
 	Poll      time.Duration // device polling interval (default 100 ms)
 	Log       *slog.Logger
+	// TLSPSK is this host's NVMe/TCP TLS key in the PSK interchange format (3.7,
+	// korsctl tls host-key); "" = volumes served over TLS cannot be staged here.
+	TLSPSK  string
+	Keyring Keyring // nil = the kernel's .nvme keyring
+}
+
+// Keyring stores a TLS key where the kernel's NVMe/TCP initiator finds it.
+type Keyring interface {
+	AddPSK(identity string, key []byte) error
+}
+
+// pcTLS in the publish context says that the volume's address accepts only TLS.
+const pcTLS = "tls"
+
+// connectTLS makes this host's key for one subsystem known to the kernel and returns the
+// extra nvme connect arguments.
+func (n *Node) connectTLS(hostNQN, subNQN string) ([]string, error) {
+	if n.TLSPSK == "" {
+		return nil, status.Error(codes.FailedPrecondition,
+			"the volume is served over TLS, but this node has no key (--tls-key-file, see korsctl tls host-key)")
+	}
+	identity, key, err := keys.KernelPSK(n.TLSPSK, hostNQN, subNQN)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "TLS key: %v", err)
+	}
+	defer keys.ZeroBytes(key)
+	kr := n.Keyring
+	if kr == nil {
+		kr = kernelKeyring{}
+	}
+	if err := kr.AddPSK(identity, key); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	return []string{"--tls"}, nil
 }
 
 func (n *Node) nodeID() string {
@@ -311,8 +346,15 @@ func (n *Node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequ
 	if err := os.MkdirAll(staging, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create staging path: %v", err)
 	}
-	_, connErr := n.exec().Run(ctx, "nvme", "connect", "-t", "tcp",
-		"-a", pc["traddr"], "-s", pc["trsvcid"], "-n", pc["subnqn"], "-q", hostNQN)
+	args := []string{"connect", "-t", "tcp", "-a", pc["traddr"], "-s", pc["trsvcid"], "-n", pc["subnqn"], "-q", hostNQN}
+	if pc[pcTLS] == "true" {
+		tls, err := n.connectTLS(hostNQN, pc["subnqn"])
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, tls...)
+	}
+	_, connErr := n.exec().Run(ctx, "nvme", args...)
 	device, controller, found := n.waitDevice(ctx, pc["subnqn"])
 	if !found {
 		if connErr != nil {
@@ -422,37 +464,45 @@ func (n *Node) ensureFilesystem(ctx context.Context, device, fsType string) erro
 	return nil
 }
 
-var nvmeBlockRE = regexp.MustCompile(`^(nvme\d+)n\d+$`)
+// With native multipath (the default of most distributions) the kernel shows a namespace
+// twice: nvme<subsystem>n1, the disk to use, and nvme<subsystem>c<controller>n1, one per
+// path, which has no device node.
+var (
+	nvmeBlockRE = regexp.MustCompile(`^(nvme\d+)n\d+$`)
+	nvmePathRE  = regexp.MustCompile(`^nvme\d+c(\d+)n\d+$`)
+)
 
+// findDevice returns the disk of a connected subsystem and a controller to rescan it with.
 func (n *Node) findDevice(subnqn string) (device, controller string, found bool) {
 	root := filepath.Join(n.sysfs(), "block")
-	ents, err := os.ReadDir(root)
+	ents, err := os.ReadDir(root) // sorted by name
 	if err != nil {
 		return "", "", false
 	}
-	var names []string
+	path := ""
 	for _, e := range ents {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for _, name := range names {
+		name := e.Name()
 		b, err := os.ReadFile(filepath.Join(root, name, "device", "subsysnqn"))
 		if err != nil || strings.TrimSpace(string(b)) != subnqn {
 			continue
 		}
-		device = filepath.Join(n.dev(), name)
-		ctrl := ""
-		if m := nvmeBlockRE.FindStringSubmatch(name); m != nil {
-			ctrl = filepath.Join(n.dev(), m[1])
-		} else if link, err := os.Readlink(filepath.Join(root, name, "device")); err == nil {
-			base := filepath.Base(filepath.Clean(link))
-			if strings.HasPrefix(base, "nvme") {
-				ctrl = filepath.Join(n.dev(), base)
+		if m := nvmePathRE.FindStringSubmatch(name); m != nil {
+			if path == "" {
+				path = filepath.Join(n.dev(), "nvme"+m[1])
 			}
+			continue
 		}
-		return device, ctrl, true
+		if m := nvmeBlockRE.FindStringSubmatch(name); m != nil && device == "" {
+			device, controller = filepath.Join(n.dev(), name), filepath.Join(n.dev(), m[1])
+		}
 	}
-	return "", "", false
+	if device == "" {
+		return "", "", false
+	}
+	if path != "" {
+		controller = path // under multipath the disk's number is the subsystem's
+	}
+	return device, controller, true
 }
 
 func (n *Node) waitDevice(ctx context.Context, subnqn string) (string, string, bool) {

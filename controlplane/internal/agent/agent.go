@@ -56,6 +56,9 @@ type Agent struct {
 	Resync     time.Duration // reconcile at least this often (default 5 s)
 	PRDir      string        // where the data plane persists reservations (spec 10.1); "" = not durable
 	Keys       keys.Provider // KEK provider for encrypted volumes; nil = encryption unavailable
+	// TLS is the cluster TLS secret (3.7); nil = this node cannot use TLS. With it the node
+	// connects to TLS nodes; Node.TLS says whether its own exports use TLS too.
+	TLS *keys.TLSSecret
 
 	DownOutInterval time.Duration // M6 grace before replacing a DOWN node (default 10 min)
 	RebuildInbound  int           // per-node inbound PG rebuild limit (default 4)
@@ -292,16 +295,19 @@ func (a *Agent) reconcileFailures(ctx context.Context) error {
 type subsystemInfo struct {
 	AllowAnyHost bool     `json:"allow_any_host"`
 	Hosts        []string // host NQNs, from nvmf_get_subsystems
+	Model        string   // exportModel at creation
 }
 
 // local is the data plane's state, read once per pass.
 type local struct {
-	dp     *dataplane.Client
-	vols   map[string]dataplane.Volume // nvx_vol objects by name
-	subs   map[string]subsystemInfo    // exported subsystem NQNs
-	tcpOK  bool
-	nbds   map[string]string // NBD device by bdev (3.5 gateways)
-	mounts map[string]string // gateway mount point -> source device
+	dp    *dataplane.Client
+	vols  map[string]dataplane.Volume // nvx_vol objects by name
+	subs  map[string]subsystemInfo    // exported subsystem NQNs
+	tcpOK bool
+	// nodeHosts are the host NQNs of every storage node (syncTLS).
+	nodeHosts []string
+	nbds      map[string]string // NBD device by bdev (3.5 gateways)
+	mounts    map[string]string // gateway mount point -> source device
 }
 
 func (l *local) hasVol(name string) bool { _, ok := l.vols[name]; return ok }
@@ -340,6 +346,9 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := a.syncTLS(ctx, l); err != nil {
+		return fmt.Errorf("tls: %w", err)
+	}
 	var errs []error
 	for _, v := range mine {
 		if err := a.reconcileVolume(ctx, l, v); err != nil {
@@ -375,6 +384,7 @@ func (a *Agent) readLocal(dp *dataplane.Client) (*local, error) {
 	var subs []struct {
 		NQN          string `json:"nqn"`
 		AllowAnyHost bool   `json:"allow_any_host"`
+		Model        string `json:"model_number"`
 		Hosts        []struct {
 			NQN string `json:"nqn"`
 		} `json:"hosts"`
@@ -383,7 +393,7 @@ func (a *Agent) readLocal(dp *dataplane.Client) (*local, error) {
 		return nil, err
 	}
 	for _, s := range subs {
-		si := subsystemInfo{AllowAnyHost: s.AllowAnyHost}
+		si := subsystemInfo{AllowAnyHost: s.AllowAnyHost, Model: s.Model}
 		for _, h := range s.Hosts {
 			si.Hosts = append(si.Hosts, h.NQN)
 		}
@@ -533,7 +543,7 @@ func (a *Agent) export(l *local, nqn, bdev string, allowAny bool, hosts []string
 		_ = l.dp.Call("nvmf_delete_subsystem", map[string]any{"nqn": nqn}, nil)
 	}
 	if err := l.dp.Call("nvmf_create_subsystem", map[string]any{"nqn": nqn, "allow_any_host": allowAny,
-		"serial_number": serial, "model_number": "Korslab"}, nil); err != nil {
+		"serial_number": serial, "model_number": a.exportModel()}, nil); err != nil {
 		return fmt.Errorf("nvmf_create_subsystem: %w", err)
 	}
 	if err := l.dp.Call("nvmf_subsystem_add_ns", map[string]any{"nqn": nqn,
@@ -541,19 +551,22 @@ func (a *Agent) export(l *local, nqn, bdev string, allowAny bool, hosts []string
 		cleanup()
 		return fmt.Errorf("nvmf_subsystem_add_ns: %w", err)
 	}
-	if err := l.dp.Call("nvmf_subsystem_add_listener", map[string]any{"nqn": nqn,
-		"listen_address": map[string]any{"trtype": "tcp", "adrfam": "ipv4", "traddr": host, "trsvcid": port}},
-		nil); err != nil {
+	listen := map[string]any{"nqn": nqn,
+		"listen_address": map[string]any{"trtype": "tcp", "adrfam": "ipv4", "traddr": host, "trsvcid": port}}
+	if a.serveTLS() {
+		listen["secure_channel"] = true
+	}
+	if err := l.dp.Call("nvmf_subsystem_add_listener", listen, nil); err != nil {
 		cleanup()
 		return fmt.Errorf("nvmf_subsystem_add_listener: %w", err)
 	}
 	for _, h := range want {
-		if err := l.dp.Call("nvmf_subsystem_add_host", map[string]any{"nqn": nqn, "host": h}, nil); err != nil {
+		if err := a.addHost(l, nqn, h); err != nil {
 			cleanup()
-			return fmt.Errorf("nvmf_subsystem_add_host %s: %w", h, err)
+			return err
 		}
 	}
-	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want}
+	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want, Model: a.exportModel()}
 	return nil
 }
 
@@ -575,8 +588,8 @@ func (a *Agent) syncHosts(l *local, nqn string, info subsystemInfo, allowAny boo
 	have := normalizeHosts(info.Hosts)
 	for _, h := range want {
 		if !slices.Contains(have, h) {
-			if err := l.dp.Call("nvmf_subsystem_add_host", map[string]any{"nqn": nqn, "host": h}, nil); err != nil {
-				return fmt.Errorf("nvmf_subsystem_add_host %s: %w", h, err)
+			if err := a.addHost(l, nqn, h); err != nil {
+				return err
 			}
 			have = normalizeHosts(append(have, h))
 		}
@@ -598,15 +611,16 @@ func (a *Agent) syncHosts(l *local, nqn string, info subsystemInfo, allowAny boo
 		}
 		have = slices.DeleteFunc(have, func(x string) bool { return x == h })
 	}
-	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want}
+	l.subs[nqn] = subsystemInfo{AllowAnyHost: allowAny, Hosts: want, Model: a.exportModel()}
 	return nil
 }
 
 // exportVolume exports a volume's Nexus subsystem, restricting access to the CSI-attached
-// host when the volume is attached, and leaving legacy (unattached) volumes open as M7 did.
+// host when the volume is attached. An unattached volume is open to any host as M7 did, or
+// to none under TLS (attach it with korsctl rvol attach).
 func (a *Agent) exportVolume(l *local, v schema.Volume) error {
 	if v.AttachedNode == "" {
-		return a.export(l, a.VolumeNQN(v.Name), v.Name, true, nil)
+		return a.export(l, a.VolumeNQN(v.Name), v.Name, !a.serveTLS(), nil)
 	}
 	if v.AttachedHostNQN == "" {
 		return fmt.Errorf("volume %s is attached to %s without a host NQN", v.Name, v.AttachedNode)
@@ -692,7 +706,7 @@ func (a *Agent) ensureShard(ctx context.Context, l *local, v schema.Volume, id u
 		a.Log.Info("shard grown", "volume", v.Name, "shard", name, "size_mb", desiredMB)
 	}
 	nqn := a.ShardNQN(v.UUID)
-	if err := a.export(l, nqn, name, true, nil); err != nil {
+	if err := a.exportShard(l, nqn, name); err != nil {
 		return err
 	}
 	trid, err := Trid(a.Node.Addr, nqn)

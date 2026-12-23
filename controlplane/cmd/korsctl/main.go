@@ -34,6 +34,7 @@ global flags:
   --timeout DURATION     dataplane RPC timeout (default 1m)
   --kek-file PATH        KEK file for encryption/rewrap (default $KORSLAB_KEK_FILE)
   --old-kek-file PATH    old KEK file for key rewrap (records wrapped with it are re-wrapped)
+  --tls-secret-file PATH cluster TLS secret, for tls host-key (default $KORSLAB_TLS_SECRET_FILE)
   --json                 print raw JSON for volume, pool and nexus commands
 
 commands:
@@ -71,9 +72,17 @@ commands:
                                crash-consistent snapshot of every PG; waits until ready
   rvol snapshot-delete NAME|UUID
                                delete a snapshot (the agents remove it on every node)
+  rvol attach NAME|UUID HOST [--nqn NQN]
+                               let one host connect to the volume, and no other (the CSI driver
+                               does this itself; needed without it when nodes serve over TLS)
+  rvol detach NAME|UUID HOST   undo rvol attach
   rvol move NAME|UUID --to NODE
                                fail the Nexus over to NODE: new generation; the old Nexus is
                                fenced (etcd refuses its commits, the shards its I/O)
+
+  tls host-key HOST | --nqn NQN
+                               print a host's NVMe/TCP TLS key (needs --tls-secret-file); give
+                               it to that host only, for korslab-csi --tls-key-file
 
   key rewrap                   re-wrap every key record under --kek-file; records wrapped
                                with --old-kek-file are unwrapped first (KEK rotation)
@@ -127,6 +136,7 @@ func main() {
 	rpcTimeout := flag.Duration("timeout", time.Minute, "dataplane RPC timeout")
 	kekFile := flag.String("kek-file", envOr(keys.EnvFile, ""), "KEK file for encrypted volume keys and rewrap")
 	oldKek := flag.String("old-kek-file", "", "old KEK file for key rewrap")
+	tlsFile := flag.String("tls-secret-file", envOr(keys.EnvTLSFile, ""), "cluster TLS secret, for tls host-key")
 	jsonOut := flag.Bool("json", false, "print raw JSON for volume, pool and nexus commands")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
@@ -143,6 +153,15 @@ func main() {
 			}
 			return
 		}
+	case "tls":
+		if len(args) < 2 || args[1] != "host-key" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		if err := tlsHostKey(*tlsFile, args[2:]); err != nil {
+			fail(err)
+		}
+		return
 	case "volume", "pool", "nexus":
 		if err := dataplaneCommand(*rpcSock, *rpcTimeout, *jsonOut, args); err != nil {
 			fail(err)
@@ -215,6 +234,10 @@ func main() {
 		err = rvolSnapshot(ctx, c, *jsonOut, args[2:])
 	case "rvol snapshot-delete":
 		err = rvolSnapshotDelete(ctx, c, args[2:])
+	case "rvol attach":
+		err = rvolAttach(ctx, c, *jsonOut, args[2:])
+	case "rvol detach":
+		err = rvolDetach(ctx, c, args[2:])
 	case "rvol move":
 		err = rvolMove(ctx, c, args[2:])
 	case "key rewrap":
@@ -245,7 +268,7 @@ func nodeList(ctx context.Context, c *cluster.Client) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tRACK\tSTATE\tADMIN\tWEIGHT_TB\tADDR\tVERSION\tUP_SINCE")
+	fmt.Fprintln(w, "ID\tRACK\tSTATE\tADMIN\tWEIGHT_TB\tADDR\tTLS\tVERSION\tUP_SINCE")
 	up := 0
 	for _, n := range nodes {
 		state, since := "DOWN", "-"
@@ -257,8 +280,12 @@ func nodeList(ctx context.Context, c *cluster.Client) error {
 		if n.WeightOverrideTB != nil {
 			weight += fmt.Sprintf(" (set; agent %g)", n.ConfiguredWeightTB)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.ID, n.Rack, state, n.Admin, weight,
-			dash(n.Addr), dash(n.Version), since)
+		tls := "no"
+		if n.TLS {
+			tls = "yes"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.ID, n.Rack, state, n.Admin, weight,
+			dash(n.Addr), tls, dash(n.Version), since)
 	}
 	w.Flush()
 	fmt.Printf("\n%d nodes, %d up\n", len(nodes), up)

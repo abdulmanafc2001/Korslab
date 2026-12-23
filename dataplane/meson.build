@@ -108,6 +108,14 @@ test_crypto = executable('test_crypto', '../tests/unit/test_crypto.c',
   build_rpath : runtime_rpath)
 test('crypto', test_crypto, timeout : 60)
 
+# scripts/test-tls.sh: a host that uses its own TLS key but another host's name (3.7).
+executable('tls_connect_as', '../tests/tls/tls_connect_as.c',
+  include_directories : include_directories('../third_party/spdk/include'),  # spdk_internal/nvme_tcp.h
+  c_args : ['-Wno-pointer-sign', '-Wno-unused-function'],
+  dependencies : spdk + [dependency('spdk_nvme'), dependency('spdk_sock'), dependency('spdk_util'), dependency('spdk_log'),
+    dependency('openssl')],
+  build_rpath : runtime_rpath)
+
 # ---------------------------------------------------------------- crashsim SPDK bdev module
 spdk_bdev_deps = spdk + [dependency('spdk_bdev'), dependency('spdk_rpc'), dependency('spdk_jsonrpc'),
   dependency('spdk_json'), dependency('spdk_thread'), dependency('spdk_util'), dependency('spdk_log')]
@@ -132,7 +140,7 @@ test('crashsim-spdk-detects-tearing', crashsim_stress, timeout : 300, is_paralle
 
 # ---------------------------------------------------------------- pool volumes as SPDK bdevs (Week 13)
 # Remote Nexus members: SPDK NVMe/TCP initiator (Phase 2 M3).
-spdk_nvme_deps = [dependency('spdk_nvme'), dependency('spdk_sock_posix'), dependency('spdk_sock')]
+spdk_nvme_deps = [dependency('spdk_nvme'), dependency('spdk_keyring'), dependency('spdk_sock_posix'), dependency('spdk_sock')]
 nexus_remote_lib = static_library('nvx_nexus_remote',
   'src/nexus/remote.c',
   include_directories : nvx_inc,
@@ -142,7 +150,7 @@ nexus_remote_dep = declare_dependency(link_with : nexus_remote_lib,
 
 bdev_nvxvol_lib = static_library('nvx_bdev_nvxvol',
   'src/bdev_nvxvol/bdev_nvxvol.c', 'src/bdev_nvxvol/bdev_nvxvol_rpc.c', 'src/bdev_nvxvol/rvol.c',
-  'src/bdev_nvxvol/pr.c',
+  'src/bdev_nvxvol/pr.c', 'src/bdev_nvxvol/tls.c',
   include_directories : nvx_inc,
   dependencies : [pool_dep, nexus_dep, nexus_remote_dep, qos_dep, spdk_bdev_deps, abt, dependency('spdk_nvmf')])
 bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,

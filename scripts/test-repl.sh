@@ -14,6 +14,8 @@
 #   6. SIGSTOP C: a write waits for io_timeout (2 s), then C is ejected and the write
 #      completes; while C stays frozen, reconnect attempts must not stall later writes;
 #      SIGCONT C: it reconnects, rejoins and is rebuilt
+#   6b. an unflushed write, kill -9 B and restart it with no write after: B is ejected and
+#      rebuilt all the same
 #   7. kill -9 A (the Nexus) after an unflushed write; restart A with the in-sync sets it
 #      committed: recovery re-syncs the write-intent grains; all shards agree, data intact
 #   8. bdevperf 4 KB QD32 random write and read: rvol1 (3 copies) and a plain volume
@@ -235,6 +237,17 @@ kill -CONT "${PID[c]}"
 wait_in_sync 60
 flush_rvol
 expect_shard c 312
+
+step "6b. idle: unflushed write, kill -9 B, B is back, and no write follows; B still catches up"
+ejections() { info | python3 -c 'import json,sys; print(json.load(sys.stdin)["stats"]["ejections"])'; }
+put d5c 4 304
+e0=$(ejections)
+kill -9 "${PID[b]}"; wait "${PID[b]}" 2>/dev/null || true
+start_node b
+for _ in $(seq 40); do (($(ejections) > e0)) && break; sleep 0.5; done
+(($(ejections) > e0)) || fail "an unreachable copy still counts as in sync on an idle volume"
+wait_in_sync 60
+expect_shard b 312
 
 step "7. kill -9 A (the Nexus) after an unflushed write; restart with the committed in-sync sets"
 put d6 8 312

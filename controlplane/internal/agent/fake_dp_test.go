@@ -20,6 +20,10 @@ type fakeVol struct {
 type fakeSub struct {
 	AllowAnyHost bool
 	Hosts        []string
+	Model        string
+	Secure       bool              // listener with TLS
+	PSK          map[string]string // key name by host
+	listening    bool
 }
 
 type fakeRvol struct {
@@ -52,6 +56,9 @@ type fakeDP struct {
 	nbdNext        int
 	conns          map[net.Conn]bool
 	nbdRefused     map[string]bool // the kernel refuses these
+	tlsKeys        map[string]string
+	tlsPSK         string
+	tlsAddrs       []string
 }
 
 func startFakeDP(t *testing.T) *fakeDP {
@@ -214,7 +221,8 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 			for _, h := range s.Hosts {
 				hosts = append(hosts, map[string]any{"nqn": h})
 			}
-			out = append(out, map[string]any{"nqn": nqn, "allow_any_host": s.AllowAnyHost, "hosts": hosts})
+			out = append(out, map[string]any{"nqn": nqn, "allow_any_host": s.AllowAnyHost, "hosts": hosts,
+				"model_number": s.Model})
 		}
 		return out, nil
 	case "nvmf_create_subsystem":
@@ -222,15 +230,45 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		if _, ok := f.subs[nqn]; ok {
 			return nil, &fakeRPCErr{-17, "File exists"}
 		}
-		f.subs[nqn] = &fakeSub{AllowAnyHost: boolv("allow_any_host")}
+		f.subs[nqn] = &fakeSub{AllowAnyHost: boolv("allow_any_host"), Model: str("model_number"), PSK: map[string]string{}}
 		return true, nil
 	case "nvmf_delete_subsystem":
 		delete(f.subs, str("nqn"))
 		return true, nil
-	case "nvmf_subsystem_add_ns", "nvmf_subsystem_add_listener":
+	case "nvx_tls_set_key":
+		if f.tlsKeys == nil {
+			f.tlsKeys = map[string]string{}
+		}
+		if old, ok := f.tlsKeys[str("name")]; ok && old != str("psk") {
+			return nil, &fakeRPCErr{-17, "File exists"}
+		}
+		f.tlsKeys[str("name")] = str("psk")
+		return true, nil
+	case "nvx_tls_config":
+		f.tlsPSK, f.tlsAddrs = str("psk"), nil
+		for _, x := range p["addrs"].([]any) {
+			f.tlsAddrs = append(f.tlsAddrs, x.(string))
+		}
+		return true, nil
+	case "nvmf_subsystem_add_ns":
 		if _, ok := f.subs[str("nqn")]; !ok {
 			return enoent()
 		}
+		return true, nil
+	case "nvmf_subsystem_add_listener":
+		s, ok := f.subs[str("nqn")]
+		if !ok {
+			return enoent()
+		}
+		if boolv("secure_channel") && s.AllowAnyHost {
+			return nil, &fakeRPCErr{-32602, "Cannot establish secure channel, when 'allow_any_host' is set"}
+		}
+		for nqn, o := range f.subs { // one socket type per address, as in SPDK
+			if nqn != str("nqn") && o.listening && o.Secure != boolv("secure_channel") {
+				return nil, &fakeRPCErr{-32602, "Invalid parameters"}
+			}
+		}
+		s.Secure, s.listening = boolv("secure_channel"), true
 		return true, nil
 	case "nvmf_subsystem_add_host":
 		s, ok := f.subs[str("nqn")]
@@ -241,6 +279,15 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		if !slices.Contains(s.Hosts, h) {
 			s.Hosts = append(s.Hosts, h)
 			slices.Sort(s.Hosts)
+		}
+		if psk := str("psk"); psk != "" {
+			if f.tlsKeys[psk] == "" {
+				return nil, &fakeRPCErr{-32602, "key does not exist"}
+			}
+			if s.PSK == nil {
+				s.PSK = map[string]string{}
+			}
+			s.PSK[h] = psk
 		}
 		return true, nil
 	case "nvmf_subsystem_remove_host":
@@ -432,7 +479,11 @@ func (f *fakeDP) subsystem(nqn string) (fakeSub, bool) {
 	if !ok {
 		return fakeSub{}, false
 	}
-	out := fakeSub{AllowAnyHost: s.AllowAnyHost, Hosts: slices.Clone(s.Hosts)}
+	out := *s
+	out.Hosts, out.PSK = slices.Clone(s.Hosts), map[string]string{}
+	for h, k := range s.PSK {
+		out.PSK[h] = k
+	}
 	return out, true
 }
 

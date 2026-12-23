@@ -7,17 +7,15 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"korslab/controlplane/internal/schema"
 )
 
 // DriverName is the CSI driver name registered with Kubernetes.
 const DriverName = "csi.korslab.io"
 
-// HostNQNPrefix is the stable prefix of every host NQN. The controller and the node
-// plugin both derive the same NQN from the Kubernetes node id.
-const HostNQNPrefix = "nqn.2026-12.io.korslab:host-"
-
 // HostNQN returns the deterministic host NQN for a node id.
-func HostNQN(nodeID string) string { return HostNQNPrefix + nodeID }
+func HostNQN(nodeID string) string { return schema.HostNQN(nodeID) }
 
 // Identity implements the CSI Identity service for both modes.
 type Identity struct {

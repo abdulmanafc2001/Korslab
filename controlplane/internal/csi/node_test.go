@@ -11,6 +11,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"korslab/controlplane/internal/keys"
 )
 
 type fakeExec struct {
@@ -272,5 +274,73 @@ func TestNodeBlockVolumeAndXFSExpand(t *testing.T) {
 	}
 	if !fe2.has("xfs_growfs "+root2) || fe2.has("resize2fs") {
 		t.Fatalf("xfs expand commands: %v", fe2.calls)
+	}
+}
+
+type fakeKeyring struct{ keys map[string]int }
+
+func (f *fakeKeyring) AddPSK(identity string, key []byte) error {
+	f.keys[identity] = len(key)
+	return nil
+}
+
+func TestNodeStageTLS(t *testing.T) {
+	ctx := context.Background()
+	subnqn := "nqn.2026-12.io.korslab:vol-tls"
+	fe := &fakeExec{}
+	n, root, _ := setupNode(t, fe, newFakeMounter(), subnqn)
+	req := stageReq("vol-1", filepath.Join(root, "stage"), subnqn, &csi.VolumeCapability_MountVolume{FsType: "ext4"})
+	req.PublishContext[pcTLS] = "true"
+
+	// Without a key the node must refuse, not connect in clear.
+	if _, err := n.NodeStageVolume(ctx, req); status.Code(err) != codes.FailedPrecondition || fe.has("nvme connect") {
+		t.Fatalf("stage without a key: %v, calls %v", err, fe.calls)
+	}
+	secret := filepath.Join(root, "secret")
+	if err := os.WriteFile(secret, []byte(strings.Repeat("7", 64)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := keys.LoadTLSSecret(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr := &fakeKeyring{keys: map[string]int{}}
+	n.Keyring = kr
+	if n.TLSPSK, err = s.HostPSK(HostNQN("node-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.NodeStageVolume(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if kr.keys["NVMe0R01 "+HostNQN("node-1")+" "+subnqn] != 32 {
+		t.Fatalf("kernel keys: %v", kr.keys)
+	}
+	if args := fe.last("nvme connect"); args[len(args)-1] != "--tls" || strings.Contains(strings.Join(args, " "), "NVMeTLSkey") {
+		t.Fatalf("nvme connect: %v", args)
+	}
+}
+
+// Native multipath: the per-path entry has no device node, and the disk's number is not the
+// controller's.
+func TestFindDeviceMultipath(t *testing.T) {
+	const nqn = "nqn.2026-12.io.korslab:vol-v1"
+	n, root, _ := setupNode(t, &fakeExec{}, &fakeMounter{}, "nqn.other:disk")
+	add := func(name string) {
+		dir := filepath.Join(root, "sys", "block", name, "device")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "subsysnqn"), []byte(nqn+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("nvme1c3n1")
+	if d, _, ok := n.findDevice(nqn); ok {
+		t.Fatalf("a path entry is not a disk: %s", d)
+	}
+	add("nvme1n1")
+	d, c, ok := n.findDevice(nqn)
+	if !ok || filepath.Base(d) != "nvme1n1" || filepath.Base(c) != "nvme3" {
+		t.Fatalf("got %s %s %v, want nvme1n1 nvme3", d, c, ok)
 	}
 }

@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot e2e-metrics e2e-nfs footprint bench clean distclean FORCE
+.PHONY: all fio spdk spdk-patch argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot e2e-metrics e2e-nfs e2e-tls footprint bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -37,7 +37,12 @@ $(SPDK_STAMP): FORCE
 $(SPDK_DIR)/mk/config.mk: $(SPDK_DIR)/configure $(SPDK_STAMP) | $(FIO_DIR)/fio
 	cd $(SPDK_DIR) && $(ENV) ./configure $(SPDK_CONFIGURE)
 
-spdk: $(SPDK_DIR)/mk/config.mk
+# Korslab's changes to SPDK (patches/spdk/README.md) go into the submodule's work tree.
+# dataplane/ does not compile against an unpatched tree.
+spdk-patch:
+	scripts/apply-spdk-patches.sh
+
+spdk: $(SPDK_DIR)/mk/config.mk spdk-patch
 	$(ENV) $(MAKE) -C $(SPDK_DIR) -j$(JOBS)
 
 # Argobots (user-level threads for the Nexus): static, position independent, built out of
@@ -120,6 +125,11 @@ e2e-metrics: dataplane controlplane spdk
 # Phase 3.5: shared (RWX) volumes; needs root and may load the nbd and nfs modules.
 e2e-nfs: dataplane controlplane spdk
 	scripts/test-nfs.sh
+
+# Phase 3.7: TLS on NVMe/TCP. With NVX_KERNEL=1 (root, nvme-tcp module, tlshd) also the
+# Linux kernel's initiator through the CSI node plugin.
+e2e-tls: dataplane controlplane spdk
+	scripts/test-tls.sh
 
 footprint: dataplane spdk
 	scripts/measure-footprint.sh

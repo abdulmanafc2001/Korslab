@@ -10,7 +10,7 @@
  * disconnects never wait for the peer: a frozen node (TCP alive, no replies) must not
  * stall the other members.
  *
- *   - Header and data digests (CRC32C) are on unless opts.no_digest.
+ *   - Header and data digests (CRC32C) are on unless opts.no_digest or TLS is used.
  *   - A command that is not complete after io_timeout_ms fails the connection: the I/O
  *     queue pair is freed (aborting every outstanding command, so no buffer is touched
  *     afterwards) and every command fails with -EIO until nvx_remote_connect() succeeds.
@@ -27,6 +27,7 @@
 #include "korslab/nexus.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct nvx_remote;
@@ -46,6 +47,7 @@ struct nvx_remote_stats {
 	uint64_t conflicts;        /* commands refused: another host holds the reservation */
 	uint64_t pr_acquires;      /* nvx_remote_pr_acquire calls */
 	uint64_t pr_stale;         /* ... that found a newer key holding the namespace */
+	bool tls;                  /* the last connect used TLS */
 };
 
 /*
@@ -84,6 +86,14 @@ void nvx_remote_set_yield(void (*yield)(void *ctx), void *ctx);
  */
 int nvx_remote_set_host_id(const char *uuid);
 void nvx_remote_get_host_id(char out[37]);
+/*
+ * TLS 1.3 (Phase 3 step 3.7). Remotes at one of these addresses ("host:port") connect with
+ * TLS and the keyring key named psk; all others connect in clear. Read at every connect, so
+ * a node that switches is reached on the next reconnect. Digests are off under TLS, whose
+ * AES-GCM already authenticates every byte. psk NULL: connects to these addresses fail.
+ */
+#define NVX_REMOTE_TLS_ADDRS 4096u
+int nvx_remote_set_tls(const char *psk, const char *const *addrs, size_t n);
 /*
  * Make this host, with key `key` (> 0), the Exclusive Access holder of the namespace:
  * register the key (replacing an older one of ours, persist through power loss), then

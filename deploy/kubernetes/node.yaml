@@ -35,6 +35,7 @@ spec:
             - --nqn=nqn.2026-12.io.korslab
             - --state-dir=/var/lib/korslab/csi
             - --timeout=2m
+            # TLS: - --tls-key-file=/etc/korslab/tls-host-key
           env:
             - name: NODE_NAME
               valueFrom:
@@ -57,6 +58,9 @@ spec:
             - name: run-dir
               mountPath: /run
               mountPropagation: HostToContainer
+            # TLS: - name: tls-key
+            # TLS:   mountPath: /etc/korslab/tls-host-key
+            # TLS:   readOnly: true
         - name: node-driver-registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
           args:
@@ -97,3 +101,7 @@ spec:
           hostPath:
             path: /run
             type: Directory
+        # TLS: - name: tls-key
+        # TLS:   hostPath:
+        # TLS:     path: /etc/korslab/tls-host-key
+        # TLS:     type: File

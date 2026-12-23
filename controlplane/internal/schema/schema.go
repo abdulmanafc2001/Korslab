@@ -32,7 +32,16 @@ type Node struct {
 	// WeightOverrideTB (Phase 3.3, korsctl node weight) replaces the agent's configured
 	// weight for placement until it is reset; the rebalancer then moves PGs to match.
 	WeightOverrideTB *float64 `json:"weight_override_tb,omitempty"`
+	// TLS (Phase 3.7): the node's NVMe/TCP address accepts only TLS connections.
+	TLS bool `json:"tls,omitempty"`
 }
+
+// HostNQNPrefix is the stable prefix of an application host's NQN. The controller and the
+// node plugin must agree on it, and the host's TLS key is derived from the whole NQN.
+const HostNQNPrefix = "nqn.2026-12.io.korslab:host-"
+
+// HostNQN is the deterministic host NQN of an application host.
+func HostNQN(hostID string) string { return HostNQNPrefix + hostID }
 
 // EffectiveWeight is the placement weight: the operator's override, else the agent's.
 func (n Node) EffectiveWeight() float64 {

@@ -1,0 +1,30 @@
+Let the Linux NVMe/TCP initiator connect over TLS with SHA-256 PSKs.
+
+diff --git a/lib/nvmf/tcp.c b/lib/nvmf/tcp.c
+--- a/lib/nvmf/tcp.c
++++ b/lib/nvmf/tcp.c
+@@ -1115,7 +1115,10 @@
+ 			impl_opts.tls_version = SPDK_TLS_VERSION_1_3;
+ 			impl_opts.get_key = tcp_sock_get_key;
+ 			impl_opts.get_key_ctx = ttransport;
+-			impl_opts.tls_cipher_suites = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
++			/* OpenSSL picks the suite before it looks at the PSK, and drops a PSK of
++			 * another hash. Offer only the suite of the PSKs in use (SHA-256): the
++			 * Linux initiator lists AES-256 first. */
++			impl_opts.tls_cipher_suites = "TLS_AES_128_GCM_SHA256";
+ 		}
+ 
+ 		opts.impl_opts = &impl_opts;
+diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
+--- a/module/sock/posix/posix.c
++++ b/module/sock/posix/posix.c
+@@ -806,6 +806,9 @@
+ 	}
+ 	SSL_set_fd(ssl, fd);
+ 	SSL_set_accept_state(ssl);
++	/* No session tickets: the Linux initiator fails on a handshake record after the
++	 * handshake, and a resumed session would skip the PSK lookup. */
++	SSL_set_num_tickets(ssl, 0);
+ 	SSL_set_psk_find_session_callback(ssl, posix_sock_psk_find_session_server_cb);
+ 	SPDK_DEBUGLOG(sock_posix, "SSL object creation finished: %p\n", ssl);
+ 	SPDK_DEBUGLOG(sock_posix, "%s = SSL_state_string_long(%p)\n", SSL_state_string_long(ssl), ssl);

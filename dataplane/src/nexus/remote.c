@@ -4,6 +4,7 @@
 #include "korslab/nexus_remote.h"
 
 #include "spdk/env.h"
+#include "spdk/keyring.h"
 #include "spdk/log.h"
 #include "spdk/nvme.h"
 #include "spdk/string.h"
@@ -48,6 +49,7 @@ struct nvx_remote {
 	struct spdk_nvme_ctrlr_opts copts;    /* the probe's cb_ctx: attach_cb finds r from it */
 	struct spdk_nvme_probe_ctx *probe;
 	struct spdk_nvme_ctrlr *attached;
+	struct spdk_key *psk;        /* referenced by copts, or NULL */
 	struct slot slot[NSLOT];
 	uint32_t next;
 	struct nvx_remote_stats st;
@@ -99,6 +101,72 @@ nvx_remote_get_host_id(char out[SPDK_UUID_STRING_LEN])
 		spdk_uuid_fmt_lower(out, SPDK_UUID_STRING_LEN, &g_hostid_tmp);
 	}
 	pthread_mutex_unlock(&g_hostid_lock);
+}
+
+/* TLS (nvx_remote_set_tls), under g_hostid_lock. */
+static char *g_tls_psk;
+static char **g_tls_addr;
+static size_t g_tls_naddr;
+
+static void
+free_strs(char **s, size_t n)
+{
+	for (size_t i = 0; s && i < n; i++) {
+		free(s[i]);
+	}
+	free(s);
+}
+
+int
+nvx_remote_set_tls(const char *psk, const char *const *addrs, size_t n)
+{
+	char *name = psk ? strdup(psk) : NULL, *oldname;
+	char **copy = calloc(n ? n : 1, sizeof(*copy)), **old;
+	size_t oldn;
+
+	if (!copy || (psk && !name)) {
+		free(copy);
+		free(name);
+		return -ENOMEM;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!(copy[i] = strdup(addrs[i]))) {
+			free_strs(copy, n);
+			free(name);
+			return -ENOMEM;
+		}
+	}
+	pthread_mutex_lock(&g_hostid_lock);
+	old = g_tls_addr;
+	oldn = g_tls_naddr;
+	oldname = g_tls_psk;
+	g_tls_addr = copy;
+	g_tls_naddr = n;
+	g_tls_psk = name;
+	pthread_mutex_unlock(&g_hostid_lock);
+	free_strs(old, oldn);
+	free(oldname);
+	return 0;
+}
+
+/* Does this address use TLS, and if so with which key? *key is NULL when it is missing. */
+static bool
+tls_for(const struct spdk_nvme_transport_id *trid, struct spdk_key **key)
+{
+	char addr[SPDK_NVMF_TRADDR_MAX_LEN + SPDK_NVMF_TRSVCID_MAX_LEN + 2];
+	bool tls = false;
+
+	*key = NULL;
+	snprintf(addr, sizeof(addr), "%s:%s", trid->traddr, trid->trsvcid);
+	pthread_mutex_lock(&g_hostid_lock);
+	for (size_t i = 0; i < g_tls_naddr && !tls; i++) {
+		tls = strcmp(g_tls_addr[i], addr) == 0;
+	}
+	if (tls && g_tls_psk) {
+		*key = spdk_keyring_get_key(g_tls_psk);
+	}
+	pthread_mutex_unlock(&g_hostid_lock);
+	return tls;
 }
 
 /* Every remote of the owner thread (one Nexus thread per process). */
@@ -235,7 +303,7 @@ connect_finish(struct nvx_remote *r)
 	r->blocks = spdk_nvme_ns_get_num_sectors(ns);
 	r->last_admin_ms = now_ms();
 	r->st.connects++;
-	SPDK_NOTICELOG("korslab remote %s: connected\n", r->trid_str);
+	SPDK_NOTICELOG("korslab remote %s: connected%s\n", r->trid_str, r->st.tls ? " (TLS)" : "");
 	return 0;
 }
 
@@ -268,8 +336,18 @@ nvx_remote_connect(struct nvx_remote *r)
 	}
 	drop_ctrlr(r);
 	spdk_nvme_ctrlr_get_default_ctrlr_opts(&r->copts, sizeof(r->copts));
-	r->copts.header_digest = r->digest;
-	r->copts.data_digest = r->digest;
+	if (r->psk) {
+		spdk_keyring_put_key(r->psk);
+	}
+	r->st.tls = tls_for(&r->trid, &r->psk);
+	if (r->st.tls && !r->psk) {
+		SPDK_ERRLOG("korslab remote %s: needs TLS, but this node has no key\n", r->trid_str);
+		r->st.connect_failures++;
+		return -ENOKEY;
+	}
+	r->copts.tls_psk = r->psk;
+	r->copts.header_digest = r->digest && !r->st.tls;
+	r->copts.data_digest = r->digest && !r->st.tls;
 	r->copts.keep_alive_timeout_ms = 10000;
 	{
 		char id[SPDK_UUID_STRING_LEN];
@@ -360,6 +438,9 @@ nvx_remote_destroy(struct nvx_remote *r)
 		release_ctrlr(r->attached);
 	}
 	drop_ctrlr(r);
+	if (r->psk) {
+		spdk_keyring_put_key(r->psk);
+	}
 	free(r->trid_str);
 	free(r);
 }

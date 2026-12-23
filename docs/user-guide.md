@@ -75,6 +75,7 @@ connections with deep queues.
 | `make e2e-stripe` (`scripts/test-stripe.sh`) | etcd + five nodes: a 2-copy volume with 8 PGs spreads over at least four nodes (etcd and Nexus agree on each PG's members), data in every segment reads back, online expand keeps 8 PGs, a killed member node is replaced PG by PG, snapshot and restore keep the per-PG layout, delete |
 | `make e2e-rebuild` (`scripts/test-rebuild.sh`) | etcd + six nodes, run twice (`--rebuild-parallel 1`, then 8) with a cap of 8 MB/s per target node and at most 2 rebuilds into one node: a 2-copy volume with 32 PGs and data in every segment, kill the member hosting the most PGs; its PGs rebuild onto at least three nodes, `korsctl rebuild list` shows them (with 8: at least two copying at once), data reads back, records are removed; the parallel run must be at least 1.5x faster and both rates are printed |
 | `scripts/demo-cluster.sh start` | local etcd + 6 agents in 3 racks |
+| `make e2e-tls` (`scripts/test-tls.sh`) | TLS on every NVMe/TCP path: switched on node by node, nothing readable in a packet capture, connections with no key, a wrong key or another host's name refused, failover and rebuild; `NVX_KERNEL=1` adds the Linux initiator through the CSI node plugin (needs root) |
 | `make footprint` (`scripts/measure-footprint.sh`) | node resource footprint: three nodes, 8 replicated volumes (`NVOL`), prints each node's hugepage (DPDK heap) use, resident RAM and RAM outside the heap at start, under 4 KiB random write, 128 KiB sequential write, 4 KiB random read and during a rebuild; `DP_MEM` sets `-s`, `DP_EXTRA_ARGS` passes pool sizes; JSON in `build/footprint/footprint.json` |
 | `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`NVX_BENCH_TOOL=fio`, needs hugepages) |
 
@@ -105,6 +106,63 @@ mount -t nfs4 -o vers=4.1,hard,port=20490 10.0.0.11:/share /mnt/team
   it), `--nfs-ganesha`.
 - The size is fixed; an xfs share needs at least 300 MiB. Snapshots and restores work as
   for other volumes.
+
+## TLS on the storage network
+
+With TLS 1.3, volume data is encrypted between storage nodes and between hosts and storage
+nodes, and every host proves who it is with its own key. It is off by default. Encryption at
+rest is separate and can be used with or without it.
+
+**Needs:** the same secret file on every storage node. Linux hosts need kernel 6.7 or newer
+with the `nvme-tcp` and `tls` modules, `tlshd` (package `ktls-utils`) running, and an
+`nvme-cli` whose `nvme connect` has `--tls`.
+
+### Turn it on in a running cluster
+
+1. Make the secret once and copy it to every storage node, readable by root only:
+
+   ```sh
+   (umask 077; head -c 32 /dev/urandom > /etc/korslab/tls-secret)
+   ```
+
+2. Restart every agent with `--tls-secret-file /etc/korslab/tls-secret --tls-connect-only`.
+   The nodes can now reach TLS nodes but still serve in clear.
+3. Give each application host its own key (never the secret), named after its CSI node id
+   (the Kubernetes node name), and start `korslab-csi --mode node` with `--tls-key-file`:
+
+   ```sh
+   korsctl --tls-secret-file /etc/korslab/tls-secret tls host-key worker-1 > worker-1.key
+   ```
+
+4. One node at a time: move its volumes away (`korsctl rvol move`), restart its agent
+   without `--tls-connect-only`, and wait until its copies are in sync again
+   (`korsctl rvol info`; a lost copy shows after up to 5 seconds). `korsctl node list`
+   shows `yes` under TLS.
+
+A host that is connected without TLS loses the volume when the volume's node switches, or
+when the volume moves to a node that has switched. Detach the volume first and attach it
+again afterwards (in Kubernetes: stop the pod, then start it).
+
+To turn TLS off, go back through the steps in the opposite order. A new cluster can start
+its agents with `--tls-secret-file` alone.
+
+### Hosts without the CSI driver
+
+Under TLS a volume accepts only the host it is attached to:
+
+```sh
+korsctl rvol attach vol1 app-1                       # or: --nqn NQN for the host's own NQN
+korsctl --tls-secret-file FILE tls host-key app-1    # the key for that host; also takes --nqn
+korsctl rvol detach vol1 app-1
+```
+
+### Limits
+
+- A node serves all its volumes over TLS or none.
+- The secret cannot be changed online: stop the hosts' I/O, then restart all agents with the
+  new secret and give every host its new key.
+- Not covered: NFS traffic of shared volumes and etcd traffic. Protect those on the network.
+- Host and volume names are visible in the TLS handshake; data and commands are not.
 
 ## Monitoring
 

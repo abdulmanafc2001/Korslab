@@ -41,6 +41,8 @@ func main() {
 		commit    = flag.String("commit-socket", "/var/tmp/korslab-agent.sock", "socket the Nexus sends in-sync commits to")
 		prDir     = flag.String("pr-dir", "/var/lib/korslab/pr", "directory where the data plane keeps shard reservations across restarts")
 		kekFile   = flag.String("kek-file", os.Getenv(keys.EnvFile), "KEK file for encrypted volume keys (default $KORSLAB_KEK_FILE)")
+		tlsFile   = flag.String("tls-secret-file", os.Getenv(keys.EnvTLSFile), "cluster TLS secret, the same file on every storage node: serve and use NVMe/TCP with TLS 1.3 (default $KORSLAB_TLS_SECRET_FILE; empty: no TLS)")
+		tlsClient = flag.Bool("tls-connect-only", false, "with --tls-secret-file: reach TLS nodes, but serve in clear (first step of turning TLS on in a running cluster)")
 		nqn       = flag.String("nqn", agent.DefaultNQN, "NQN prefix of exported subsystems")
 
 		diskOn    = flag.Bool("disks", false, "discover this node's disks and publish the inventory to etcd (read-only)")
@@ -112,8 +114,8 @@ func main() {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
-			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap, *metricsAt,
+			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight, TLS: *tlsFile != "" && !*tlsClient,
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, *tlsFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap, *metricsAt,
 			nfsConfig{dir: *nfsDir, ganesha: *nfsGanesha, grace: *nfsGrace, bind: *nfsBind})
 		if ctx.Err() != nil {
 			break
@@ -129,7 +131,7 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
-	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
+	rpc, commitSock, nqn, prDir, kekFile, tlsFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
 	rebuildQoS, rebuildPar uint32, noAutoMove, noRebal bool, rebalFrac float64, snapReap time.Duration,
 	metricsAddr string, nfs nfsConfig) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
@@ -145,6 +147,12 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		}
 		defer kp.Close()
 		keyProvider = kp
+	}
+	var tlsSecret *keys.TLSSecret
+	if tlsFile != "" {
+		if tlsSecret, err = keys.LoadTLSSecret(tlsFile); err != nil {
+			return err
+		}
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -173,7 +181,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 			return errors.New("--rpc needs --addr (the NVMe/TCP listen address host:port)")
 		}
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
-			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
+			Keys: keyProvider, TLS: tlsSecret, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
 			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove,
 			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap, Version: version,
 			NFSDir: nfs.dir, Ganesha: nfs.ganesha, NFSGrace: nfs.grace, NFSBind: nfs.bind}
