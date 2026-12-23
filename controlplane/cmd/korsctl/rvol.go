@@ -321,7 +321,7 @@ func rvolExpand(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	return nil
 }
 
-func rvolSnapshot(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
+func rvolSnapshot(_ context.Context, c *cluster.Client, asJSON bool, args []string) error {
 	fs := flag.NewFlagSet("rvol snapshot", flag.ContinueOnError)
 	vol := fs.String("volume", "", "source volume (name or uuid)")
 	name := fs.String("name", "", "snapshot name")
@@ -332,6 +332,10 @@ func rvolSnapshot(ctx context.Context, c *cluster.Client, asJSON bool, args []st
 	if *vol == "" || *name == "" {
 		return fmt.Errorf("rvol snapshot needs --volume and --name")
 	}
+	// The command's usual 10 s deadline would cut --wait short: a snapshot with a stalled
+	// member takes up to the owner's member timeout (45 s) before it is ready, degraded.
+	ctx, cancel := context.WithTimeout(context.Background(), *wait+10*time.Second)
+	defer cancel()
 	snap, err := c.CreateSnapshot(ctx, cluster.CreateSnapshotOpts{Name: *name, SourceRef: *vol})
 	if err != nil {
 		return err
@@ -356,6 +360,13 @@ func rvolSnapshot(ctx context.Context, c *cluster.Client, asJSON bool, args []st
 	}
 	fmt.Printf("snapshot %s (%s) of %s: %s, %d PG(s) over %d member(s)\n", snap.Name, snap.UUID, *vol, snap.State,
 		snap.PGCount, len(snap.Members))
+	if snap.Degraded {
+		var left []string
+		for _, m := range snap.Cleanup {
+			left = append(left, m.Node)
+		}
+		fmt.Printf("  degraded: fewer copies than in sync at the barrier; left out: %s\n", strings.Join(left, ", "))
+	}
 	return nil
 }
 

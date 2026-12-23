@@ -34,6 +34,7 @@ type fakeRvol struct {
 	MaxIOPS        uint64
 	MaxBytesPerSec uint64
 	BurstIOPS      uint64
+	PGs            [][]uint32 // pg_members at create; every member reported in sync
 }
 
 type fakeDP struct {
@@ -242,6 +243,15 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		f.rvols[name] = &fakeRvol{Generation: num("generation"), SizeMB: num("size_mb"), Etcd: true,
 			Encrypted: boolv("encrypted"), KeyID: str("key_id"), DEK: str("dek"),
 			MaxIOPS: num("max_iops"), MaxBytesPerSec: num("max_bytes_per_sec"), BurstIOPS: num("burst_iops")}
+		if pgs, ok := p["pg_members"].([]any); ok {
+			for _, pg := range pgs {
+				var ids []uint32
+				for _, id := range pg.([]any) {
+					ids = append(ids, uint32(id.(float64)))
+				}
+				f.rvols[name].PGs = append(f.rvols[name].PGs, ids)
+			}
+		}
 		return true, nil
 	case "nvx_rvol_info":
 		r, ok := f.rvols[str("name")]
@@ -250,7 +260,7 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		}
 		return map[string]any{"generation": r.Generation, "size_mb": r.SizeMB, "frozen": r.Frozen,
 			"fenced": r.Fenced, "etcd": r.Etcd, "encrypted": r.Encrypted, "key_id": r.KeyID,
-			"pgs": []any{}}, nil
+			"pgs": fakePGInfo(r.PGs)}, nil
 	case "nvx_rvol_qos":
 		r, ok := f.rvols[str("name")]
 		if !ok {
@@ -291,11 +301,23 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		}
 		r.Frozen = false
 		return true, nil
-	case "nvx_rvol_add_member", "nvx_rvol_remove_member", "nvx_rvol_eject_member":
+	case "nvx_rvol_add_member", "nvx_rvol_remove_member", "nvx_rvol_eject_member", "nvx_rvol_retire_member":
 		return true, nil
 	default:
 		return nil, &fakeRPCErr{-38, fmt.Sprintf("unsupported method %s", method)}
 	}
+}
+
+func fakePGInfo(pgs [][]uint32) []any {
+	out := []any{}
+	for _, ids := range pgs {
+		ms := []any{}
+		for _, id := range ids {
+			ms = append(ms, map[string]any{"id": id, "state": "in_sync"})
+		}
+		out = append(out, ms)
+	}
+	return out
 }
 
 func (f *fakeDP) wasDeletedWithKey(name string) bool {

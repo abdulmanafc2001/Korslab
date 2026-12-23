@@ -1778,6 +1778,49 @@ nvx_nexus_remove_member_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 	return 0;
 }
 
+/*
+ * Phase 3.3 make-before-break: drop a member the control plane moved off this PG. An
+ * IN_SYNC member is ejected through the normal in-sync commit, but only while at least
+ * `keep` other members stay in sync (-EBUSY otherwise: the caller retries once the PG is
+ * healthy again); a REBUILDING one (a cancelled move) just stops. Then it is removed. Both
+ * happen under one exclusive section, so the reconnect loop never sees it OUT and lets it
+ * rejoin in between.
+ */
+static int
+nvx_nexus_retire_member_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t keep)
+{
+	struct nx_pg *p;
+	struct nx_member *mem;
+	uint32_t k;
+	int rc;
+
+	if (!n || pg >= n->pg_count) {
+		return -EINVAL;
+	}
+	if (n->fenced) {
+		return -ESTALE;
+	}
+	p = &n->pgs[pg];
+	if (!(mem = find_member(n, pg, id, &k))) {
+		return -ENOENT;
+	}
+	if (mem->state == NVX_NEXUS_IN_SYNC) {
+		if (in_sync_count(p) <= (keep ? keep : 1)) {
+			return -EBUSY;
+		}
+		if ((rc = commit_pg(n, pg, 1u << k, 0))) {
+			return rc;
+		}
+		if ((rc = settle(n))) {
+			return rc;
+		}
+	} else if (mem->state == NVX_NEXUS_REBUILDING) {
+		mem->state = NVX_NEXUS_OUT;
+		mem->fresh = false;
+	}
+	return nvx_nexus_remove_member_impl(n, pg, id);
+}
+
 static int nvx_nexus_rejoin_full_impl(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 
 static int
@@ -3984,6 +4027,20 @@ nvx_nexus_remove_member(struct nvx_nexus *n, uint32_t pg, uint32_t id)
 	}
 	excl_begin(n);
 	rc = nvx_nexus_remove_member_impl(n, pg, id);
+	excl_end(n);
+	return rc;
+}
+
+int
+nvx_nexus_retire_member(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t keep)
+{
+	int rc;
+
+	if (!n) {
+		return -EINVAL;
+	}
+	excl_begin(n);
+	rc = nvx_nexus_retire_member_impl(n, pg, id, keep);
 	excl_end(n);
 	return rc;
 }

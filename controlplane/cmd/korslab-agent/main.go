@@ -59,6 +59,9 @@ func main() {
 		rebuildQoS = flag.Uint("rebuild-qos-mbps", 500, "rebuild bandwidth cap per target node in MB/s (0 = unlimited)")
 		rebuildPar = flag.Uint("rebuild-parallel", 8, "PG rebuilds this node's Nexus volumes copy at once")
 		noAutoMove = flag.Bool("no-auto-failover", false, "do not move a downed Nexus automatically (manual failover only)")
+		noRebal    = flag.Bool("no-rebalance", false, "do not move PGs after a node is added, drained or reweighted")
+		snapReap   = flag.Duration("snapshot-reap-after", agent.DefaultSnapshotReapAfter, "fail a snapshot still being created after this long (its owner went away); more than 45s")
+		rebalFrac  = flag.Float64("rebalance-max-moving", cluster.DefaultMaxMovingFraction, "fraction of all PGs in the cluster that may move at once (at least one)")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *id)
@@ -105,7 +108,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap)
 		if ctx.Err() != nil {
 			break
 		}
@@ -121,7 +124,7 @@ func main() {
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
 	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
-	rebuildQoS, rebuildPar uint32, noAutoMove bool) error {
+	rebuildQoS, rebuildPar uint32, noAutoMove, noRebal bool, rebalFrac float64, snapReap time.Duration) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -163,7 +166,8 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		}
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
 			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
-			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove}
+			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove,
+			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)

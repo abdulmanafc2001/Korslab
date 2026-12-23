@@ -65,6 +65,7 @@ func (c *Client) RegisterNode(ctx context.Context, n schema.Node) (schema.Node, 
 			var old schema.Node
 			if err := json.Unmarshal(get.Kvs[0].Value, &old); err == nil {
 				n.Admin, n.Registered, n.DownSince = old.Admin, old.Registered, old.DownSince
+				n.WeightOverrideTB = old.WeightOverrideTB
 			}
 			cmp = clientv3.Compare(clientv3.ModRevision(key), "=", get.Kvs[0].ModRevision)
 		}
@@ -121,11 +122,14 @@ func (c *Client) Heartbeat(ctx context.Context, id, version string, ttl time.Dur
 }
 
 // NodeStatus joins membership with liveness for display.
+// Node.WeightTB is the effective placement weight (the operator's override when set);
+// ConfiguredWeightTB is the weight the agent registered with.
 type NodeStatus struct {
 	schema.Node
-	Up      bool
-	Version string
-	UpSince time.Time
+	ConfiguredWeightTB float64
+	Up                 bool
+	Version            string
+	UpSince            time.Time
 }
 
 // ListNodes returns all registered nodes, sorted by rack then id.
@@ -153,7 +157,9 @@ func (c *Client) ListNodes(ctx context.Context) ([]NodeStatus, error) {
 			return nil, fmt.Errorf("corrupt record %s: %w", kv.Key, err)
 		}
 		a, up := live[n.ID]
-		out = append(out, NodeStatus{Node: n, Up: up, Version: a.Version, UpSince: a.Since})
+		cfg := n.WeightTB
+		n.WeightTB = n.EffectiveWeight()
+		out = append(out, NodeStatus{Node: n, ConfiguredWeightTB: cfg, Up: up, Version: a.Version, UpSince: a.Since})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Rack != out[j].Rack {
@@ -183,6 +189,40 @@ func (c *Client) SetAdmin(ctx context.Context, id, state string) error {
 			return err
 		}
 		n.Admin = state
+		val, _ := json.Marshal(n)
+		txn, err := c.etcd.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(key), "=", get.Kvs[0].ModRevision)).
+			Then(clientv3.OpPut(key, string(val))).Commit()
+		if err != nil {
+			return err
+		}
+		if txn.Succeeded {
+			return nil
+		}
+	}
+}
+
+// SetWeight sets (or, with nil, resets) the operator's placement weight override of a
+// node (Phase 3.3). The agent's configured weight is kept underneath. The rebalancer
+// moves PGs toward the new HRW placement, a few at a time.
+func (c *Client) SetWeight(ctx context.Context, id string, weightTB *float64) error {
+	if weightTB != nil && (*weightTB < 0 || *weightTB != *weightTB) {
+		return fmt.Errorf("weight must be >= 0")
+	}
+	key := schema.NodeKey(id)
+	for {
+		get, err := c.etcd.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if len(get.Kvs) == 0 {
+			return fmt.Errorf("node %q is not registered", id)
+		}
+		var n schema.Node
+		if err := json.Unmarshal(get.Kvs[0].Value, &n); err != nil {
+			return err
+		}
+		n.WeightOverrideTB = weightTB
 		val, _ := json.Marshal(n)
 		txn, err := c.etcd.Txn(ctx).
 			If(clientv3.Compare(clientv3.ModRevision(key), "=", get.Kvs[0].ModRevision)).

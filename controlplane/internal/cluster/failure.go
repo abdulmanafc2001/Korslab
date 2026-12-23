@@ -411,13 +411,20 @@ func (c *Client) reconcilePGFailures(ctx context.Context, uuid string, pg uint32
 		}
 
 		// 2. Cancel a pending copy when the failed member came back (and the replacement
-		//    is not in sync yet), or when the replacement's target went down.
+		//    is not in sync yet), or when the replacement's target went down. A rebalancer
+		//    move (Phase 3.3) replaces a healthy member, so only its target counts: it is
+		//    cancelled when the target is down, drained or has no weight any more.
 		cancelled := false
 		for i, pm := range s.p.Pending {
 			oldNode := s.v.MemberNode(pm.Replaces)
 			newNode := s.v.MemberNode(pm.ID)
 			oldBack := oldNode != "" && nodes[oldNode].Up
 			newDown := newNode != "" && !nodes[newNode].Up
+			if pm.Move {
+				nn, ok := nodes[newNode]
+				oldBack = false
+				newDown = newNode == "" || !ok || !nn.Up || nn.Admin != schema.AdminIn || nn.WeightTB <= 0
+			}
 			if !oldBack && !newDown {
 				continue
 			}
@@ -522,7 +529,9 @@ func (c *Client) maybeAddReplacement(ctx context.Context, s *pgSnapshot, uuid st
 		}
 		target := ""
 		for {
-			t, err := m.Next(placement.PGKey([]byte(uuid), pg), exclude, usedRacks)
+			// The layout key: a restored volume is placed like its source, whose nodes
+			// hold its cloned data (Phase 3.3 rebalancer uses the same key).
+			t, err := m.Next(placement.PGKey([]byte(s.v.SegmentLayout()), pg), exclude, usedRacks)
 			if err != nil {
 				break
 			}
@@ -540,7 +549,14 @@ func (c *Client) maybeAddReplacement(ctx context.Context, s *pgSnapshot, uuid st
 			return false, err
 		}
 		if added {
-			opts.addPendingLoad(&s.v, &s.p, newID)
+			// Count the slot against the target by name: when the target was not a member
+			// of the volume yet, s.v does not know newID and the slot would be lost, so the
+			// next PG in this pass could pick the same node beyond its inbound limit.
+			nv := s.v
+			if nv.MemberNode(newID) == "" {
+				nv.Members = append(slices.Clone(nv.Members), schema.Member{ID: newID, Node: target})
+			}
+			opts.addPendingLoad(&nv, &s.p, newID)
 			return true, nil
 		}
 		// Lost a race: the outer loop re-reads and decides again.

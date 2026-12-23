@@ -9,7 +9,8 @@
 #      I/O through the surviving members keeps working
 #   5. after down_out_interval the spare node replaces the failed member; the new
 #      member copies the data, reaches in-sync, and the failed member is retired
-#   6. restart the old node: its agent drops the stale shard; all data reads back
+#   6. restart the old node: its stale shard is dropped, never reused; the rebalancer
+#      (Phase 3.3) moves the PG back onto it make-before-break; all data reads back
 #
 # NVX_CORES="a b c d host" (default "1 2 3 4 5").
 #   scripts/test-node-failure.sh [workdir]      default workdir: build/node-failure-test
@@ -79,7 +80,6 @@ victim_retired() { [[ "$(vol_member_nodes)" != *"$VICTIM_NODE"* && "$(vol_member
 shard_gone() { ! rpc "$1" nvx_vol_list | grep -q "s-$2"; }
 state_ready() { ctl rvol list | grep -q ' ready '; }
 three_sync() { [[ "$(vol 'len(v["PGs"][0]["in_sync"])')" == 3 ]]; }
-old_not_member() { [[ "$(vol_member_nodes)" != *"$VICTIM_NODE"* ]]; }
 
 start_dp() {
   local n=$1
@@ -200,14 +200,23 @@ echo "  members now $(vol_member_nodes), in-sync $(in_sync)"
 put d3 32 160
 expect 192
 
-step "6. restart old node: stale shard is dropped; data remains intact"
+step "6. restart old node: its stale shard is never reused; the PG moves back (make-before-break)"
+# Phase 3.3: the old node is back in the HRW placement, so the rebalancer moves the PG
+# onto it again: a new membership (the lowest free id), an empty shard (the stale one is dropped first, either
+# because the node is no longer a member or when it rejoins), a full copy, and only then
+# the spare's member is retired.
 UUID=$(vol 'v["uuid"]')
 start_dp "$VICTIM"
 start_agent "$VICTIM"
 wait_for 30 "node $VICTIM_NODE back up" node_up "$VICTIM_NODE"
-wait_for 60 "stale shard dropped on $VICTIM_NODE" shard_gone "$VICTIM" "$UUID"
-wait_for 10 "old node not in replacement volume's member list" old_not_member
-[[ "$(vol_member_nodes)" == *"$SPARE_NODE"* ]] || fail "spare $SPARE_NODE missing"
+stale_dropped() { grep -qE 'shard deleted|stale shard dropped' "$WORK/agent-$VICTIM.log"; }
+wait_for 60 "stale shard dropped on $VICTIM_NODE" stale_dropped
+balanced() { ctl rebalance status | grep -q '^balanced' && three_sync && no_pending; }
+wait_for 180 "PG back on its HRW placement" balanced
+[[ "$(vol_member_nodes)" == *"$VICTIM_NODE"* ]] || fail "old node $VICTIM_NODE not back in its HRW placement"
+in_sync_ok() { [[ "$(vol 'sorted(v["PGs"][0]["in_sync"]) == sorted(v["PGs"][0]["members"])')" == True ]]; }
+wait_for 30 "in-sync set equals the members" in_sync_ok
+wait_for 60 "displaced spare's shard dropped" shard_gone "${SPARE_NODE#node-}" "$UUID"
 expect 192
 echo "  members=$(vol_member_nodes) in-sync=$(in_sync)"
 

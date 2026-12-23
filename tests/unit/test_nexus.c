@@ -1962,6 +1962,83 @@ test_repl_add_member(void)
 	}
 }
 
+/*
+ * Phase 3.3 make-before-break move: a new member joins and rebuilds while the displaced
+ * one stays in sync; retiring the displaced member commits the in-sync set without it
+ * (never below `keep`) and removes it at once; a rebuilding member (cancelled move) just
+ * stops; later writes no longer reach a retired member.
+ */
+static void
+test_repl_move_member(void)
+{
+	const uint64_t blocks = 2 * SEG_BLOCKS;
+	struct rep r[3];
+	struct nvx_nexus *n;
+	struct nvx_nexus_member m;
+	uint8_t buf[BS], old[BS], got[BS];
+	uint64_t left = 1;
+	uint32_t pgs;
+
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_init(&r[i], i, blocks);
+	}
+	n = repl_nexus(blocks, 2, r, 2);
+	pgs = nvx_nexus_get_pg_count(n);
+	for (uint64_t lba = 0; lba < blocks; lba += 997) {
+		fill_block(buf, lba, 7);
+		CU_ASSERT_EQUAL(nvx_nexus_write(n, lba, 1, buf, 0), 0);
+	}
+	/* Not a member / too few others in sync. */
+	CU_ASSERT_EQUAL(nvx_nexus_retire_member(n, 0, r[2].id, 2), -ENOENT);
+	CU_ASSERT_EQUAL(nvx_nexus_retire_member(n, 0, r[1].id, 2), -EBUSY);
+	CU_ASSERT_EQUAL(state_of(n, 0, r[1].id), NVX_NEXUS_IN_SYNC);
+
+	m = rep_member(&r[2], false);
+	for (uint32_t pg = 0; pg < pgs; pg++) {
+		CU_ASSERT_EQUAL(nvx_nexus_add_member(n, pg, &m), 0);
+		/* The displaced member stays in sync while the copy runs. */
+		CU_ASSERT_EQUAL(state_of(n, pg, r[1].id), NVX_NEXUS_IN_SYNC);
+		while (left) {
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_rebuild(n, pg, r[2].id, 1000, &left), 0);
+		}
+		left = 1;
+		CU_ASSERT_EQUAL(state_of(n, pg, r[2].id), NVX_NEXUS_IN_SYNC);
+		CU_ASSERT_EQUAL(R.cnt[pg], 3);
+	}
+	CU_ASSERT_TRUE(rep_equal(&r[1], &r[2], 0, blocks));
+	for (uint32_t pg = 0; pg < pgs; pg++) {
+		CU_ASSERT_EQUAL(nvx_nexus_retire_member(n, pg, r[1].id, 2), 0);
+		CU_ASSERT_EQUAL((int)state_of(n, pg, r[1].id), -1);
+		CU_ASSERT_EQUAL(R.cnt[pg], 2);
+		for (uint32_t i = 0; i < R.cnt[pg]; i++) {
+			CU_ASSERT_NOT_EQUAL(R.ids[pg][i], r[1].id);
+		}
+		CU_ASSERT_EQUAL(nvx_nexus_retire_member(n, pg, r[1].id, 2), -ENOENT);
+	}
+	/* New writes reach the remaining copies only; reads return them. */
+	rep_get(&r[1], 5, 1, old);
+	fill_block(buf, 5, 8);
+	CU_ASSERT_EQUAL(nvx_nexus_write(n, 5, 1, buf, 0), 0);
+	CU_ASSERT_EQUAL(nvx_nexus_read(n, 5, 1, got), 0);
+	CU_ASSERT_EQUAL(memcmp(got, buf, BS), 0);
+	CU_ASSERT_TRUE(rep_equal(&r[0], &r[2], 0, blocks));
+	rep_get(&r[1], 5, 1, got);
+	CU_ASSERT_EQUAL(memcmp(got, old, BS), 0);
+
+	/* A cancelled move: the copy is still rebuilding when it is retired. */
+	m = rep_member(&r[1], false);
+	CU_ASSERT_EQUAL(nvx_nexus_add_member(n, 0, &m), 0);
+	CU_ASSERT_EQUAL(state_of(n, 0, r[1].id), NVX_NEXUS_REBUILDING);
+	CU_ASSERT_EQUAL(nvx_nexus_retire_member(n, 0, r[1].id, 2), 0);
+	CU_ASSERT_EQUAL((int)state_of(n, 0, r[1].id), -1);
+	CU_ASSERT_EQUAL(R.cnt[0], 2);
+	CU_ASSERT_EQUAL(R.bad_reads, 0);
+	nvx_nexus_destroy(n);
+	for (uint32_t i = 0; i < 3; i++) {
+		rep_fini(&r[i]);
+	}
+}
+
 /* A failed flush may have lost acked writes: the member is ejected and fully rebuilt. */
 static void
 test_repl_flush_failure(void)
@@ -4006,6 +4083,7 @@ main(void)
 	CU_add_test(s, "striping: shared member never keeps stale data", test_repl_shared_member_stale);
 	CU_add_test(s, "striping: a restored volume keeps its source's segment layout", test_repl_restore_layout);
 	CU_add_test(s, "replication: empty member joins and rebuilds", test_repl_add_member);
+	CU_add_test(s, "rebalance: make-before-break move, retire never below keep", test_repl_move_member);
 	CU_add_test(s, "replication: failed flush forces a full rebuild", test_repl_flush_failure);
 	CU_add_test(s, "replication: remote members get writes in parallel", test_repl_async_fanout);
 	CU_add_test(s, "replication: batched writes go out together, in order", test_repl_batch);

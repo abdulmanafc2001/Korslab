@@ -228,6 +228,9 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 		for _, set := range pgSets {
 			replicas = max(replicas, len(set))
 		}
+		// A degraded snapshot (Phase 3.4) holds fewer copies of some PG: the volume keeps
+		// the source's copy count and the rebalancer adds the missing copies.
+		replicas = max(replicas, snap.Replicas)
 	} else {
 		pgCount = placement.PGCount(o.SizeBytes)
 		if o.PGCount != 0 {

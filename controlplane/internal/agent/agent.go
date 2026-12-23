@@ -63,6 +63,12 @@ type Agent struct {
 	RebuildQoSMbps  uint32        // rebuild bandwidth cap per target node in MB/s (0 = unlimited)
 	RebuildParallel uint32        // PG rebuilds a Nexus copies at once (0 = data plane default, 8)
 	NoAutoFailover  bool          // tests/manual failover: do not move a downed Nexus automatically
+	NoRebalance     bool          // Phase 3.3: do not run the make-before-break rebalancer
+	// RebalanceMaxMoving is the fraction of all PGs that may move at once (0 = 5%).
+	RebalanceMaxMoving float64
+	// SnapshotReapAfter fails a snapshot still creating this long (0 = 2 min; more than
+	// the owner's own 45 s timeout).
+	SnapshotReapAfter time.Duration
 
 	QoSLeaseTTL   time.Duration         // rate-lease TTL (default 5 min)
 	QoSLeaseRenew time.Duration         // rate-lease renewal interval (default 30 s)
@@ -211,11 +217,32 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err := a.reconcileFailures(ctx); err != nil {
 			a.Log.Warn("node failure reconcile", "err", err)
 		}
+		if !a.NoRebalance {
+			n, err := a.C.ReconcileRebalance(ctx, cluster.RebalanceOpts{MaxMovingFraction: a.RebalanceMaxMoving,
+				MaxInbound: a.RebuildInbound, MaxOutbound: a.RebuildOutbound})
+			if err != nil {
+				a.Log.Warn("rebalance", "err", err)
+			} else if n > 0 {
+				a.Log.Info("rebalance moves started", "count", n)
+			}
+		}
 		if err := a.Reconcile(ctx); err != nil {
 			a.Log.Warn("reconcile", "err", err)
 		}
+		reap := a.SnapshotReapAfter
+		if reap <= 0 {
+			reap = DefaultSnapshotReapAfter
+		}
+		if err := a.C.ReapSnapshots(ctx, reap); err != nil {
+			a.Log.Warn("snapshot reaper", "err", err)
+		}
 	}
 }
+
+// DefaultSnapshotReapAfter: a snapshot still creating this long lost its owner (the owner
+// gives up after snapshotTimeout, and the data plane's barrier thaws on its own after
+// 60 s), so any agent fails it and the members delete what they took (Phase 3.4).
+const DefaultSnapshotReapAfter = 2 * time.Minute
 
 func (a *Agent) reconcileFailures(ctx context.Context) error {
 	grace := a.DownOutInterval
@@ -559,8 +586,42 @@ func (a *Agent) unexport(l *local, nqn string) error {
 func (a *Agent) ensureShard(ctx context.Context, l *local, v schema.Volume, id uint32) error {
 	name := ShardName(v.UUID)
 	desiredMB := v.SizeBytes>>20 + MetaMB
+	if l.hasVol(name) && v.Initialized {
+		// A shard left from an earlier membership of this node (retired after a failure or
+		// a move; its shard record went with it) must not be reused when the node joins
+		// again under a new member id: the Nexus rebuilds a new member without writing
+		// all-zero grains, so old data would show where the volume now holds zeros.
+		cur, err := a.C.GetVolume(ctx, v.UUID)
+		if err != nil {
+			return err
+		}
+		var rec *schema.Shard
+		for i := range cur.Shards {
+			if cur.Shards[i].Node == a.Node.ID {
+				rec = &cur.Shards[i]
+			}
+		}
+		if rec == nil || rec.ID != id {
+			had := uint32(0)
+			if rec != nil {
+				had = rec.ID
+			}
+			a.Log.Warn("stale shard dropped: node rejoins under a new member id", "volume", v.Name,
+				"member", id, "shard_record_member", had)
+			if err := a.unexport(l, a.ShardNQN(v.UUID)); err != nil {
+				return err
+			}
+			if err := l.dp.Call("nvx_vol_delete", map[string]any{"name": name}, nil); err != nil {
+				return fmt.Errorf("nvx_vol_delete stale %s: %w", name, err)
+			}
+			delete(l.vols, name)
+		}
+	}
 	if !l.hasVol(name) {
-		if v.SourceSnapshot != "" {
+		// Only the restored volume's first members clone their local shard snapshot; a
+		// member added later (failure replacement, rebalancer move) starts empty and the
+		// Nexus copies the whole PG into it. Its node may hold no snapshot at all.
+		if v.SourceSnapshot != "" && !v.Initialized {
 			snapName := schema.SnapshotVolumeName(v.SourceSnapshot)
 			src, ok := l.vols[snapName]
 			if !ok || !src.Snapshot {
@@ -638,12 +699,20 @@ func snapshotHasMember(st schema.Snapshot, node string) bool {
 	return false
 }
 
+// snapshotHolder reports whether node may hold a local snapshot volume of st: a member,
+// or a cleanup member (Phase 3.4).
+func snapshotHolder(st schema.Snapshot, node string) bool {
+	return snapshotHasMember(st, node) || slices.ContainsFunc(st.Cleanup, func(m schema.Member) bool { return m.Node == node })
+}
+
 func (a *Agent) reconcileSnapshot(ctx context.Context, l *local, st schema.Snapshot) error {
 	switch st.State {
 	case schema.SnapshotCreating:
 		return a.reconcileSnapshotCreate(ctx, l, st)
 	case schema.SnapshotFailed, schema.SnapshotDeleting:
 		return a.reconcileSnapshotDelete(ctx, l, st)
+	case schema.SnapshotReady:
+		return a.reconcileSnapshotCleanup(ctx, l, st)
 	default:
 		return nil
 	}
@@ -704,13 +773,34 @@ func (a *Agent) reconcileSnapshotCreate(ctx context.Context, l *local, st schema
 		if err := l.dp.Call("nvx_rvol_freeze", map[string]any{"name": v.Name, "timeout_ms": 60000}, nil); err != nil {
 			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "freeze writes: "+err.Error())
 		}
-		if err := a.C.BeginSnapshotPhase(ctx, st.UUID, a.Node.ID, st.Generation); err != nil {
+		// Phase 3.4: the image is what the Nexus had in sync once no write could start any
+		// more, not what etcd said when the snapshot was requested: a member ejected or a
+		// copy finished in between would otherwise be trusted wrongly, or left out.
+		fri, err := a.rvol(l, v.Name)
+		if err != nil || fri == nil || !fri.Frozen {
 			_ = l.dp.Call("nvx_rvol_thaw", map[string]any{"name": v.Name}, nil)
-			return err
+			if err == nil {
+				err = fmt.Errorf("the Nexus is not frozen after nvx_rvol_freeze")
+			}
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "read in-sync sets at the barrier: "+err.Error())
 		}
-		st.Phase, phase = schema.SnapshotPhaseSnapshotting, schema.SnapshotPhaseSnapshotting
+		sets := make([][]uint32, len(fri.PGs))
+		for pg, ms := range fri.PGs {
+			for _, m := range ms {
+				if m.State == "in_sync" {
+					sets[pg] = append(sets[pg], m.ID)
+				}
+			}
+		}
+		nst, err := a.C.BeginSnapshotPhase(ctx, st.UUID, a.Node.ID, st.Generation, sets, v.Members)
+		if err != nil {
+			_ = l.dp.Call("nvx_rvol_thaw", map[string]any{"name": v.Name}, nil)
+			return a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, false, "record the barrier layout: "+err.Error())
+		}
+		st, phase = nst, nst.Phase
+		member = snapshotHasMember(st, a.Node.ID)
 		a.Log.Info("snapshot write barrier active", "snapshot", st.Name, "volume", v.Name,
-			"application_consistent", st.ApplicationConsistent)
+			"application_consistent", st.ApplicationConsistent, "members", len(st.Members), "pg_in_sync", st.PGInSync)
 	} else if owner {
 		// Re-check the barrier on the owning node; if it was lost (Nexus restarted,
 		// timed out), the snapshot cannot be trusted.
@@ -762,22 +852,34 @@ func (a *Agent) reconcileSnapshotCreate(ctx context.Context, l *local, st schema
 	if st.State != schema.SnapshotCreating {
 		return nil
 	}
-	failed := ""
-	done := 0
+	// Phase 3.4: wait until every member answered (done or error) or its node is down,
+	// or the timeout; then the snapshot keeps the members that are done, as long as every
+	// PG keeps an in-sync copy (cluster.CompleteSnapshot). The results are read before
+	// the barrier is lifted: a member that finishes later is not part of the image.
+	up := map[string]bool{}
+	if nodes, err := a.C.ListNodes(ctx); err == nil {
+		for _, n := range nodes {
+			up[n.ID] = n.Up
+		}
+	} else {
+		return err
+	}
+	var done, failed []string
+	waiting := 0
 	for _, m := range st.Members {
 		n, ok := cur.Nodes[m.Node]
-		if ok && n.Error != "" {
-			failed = m.Node + ": " + n.Error
-			break
-		}
-		if ok && n.Done {
-			done++
+		switch {
+		case ok && n.Done:
+			done = append(done, m.Node)
+		case ok && n.Error != "":
+			failed = append(failed, m.Node+": "+n.Error)
+		case !up[m.Node]:
+			failed = append(failed, m.Node+": node down")
+		default:
+			waiting++
 		}
 	}
-	if failed == "" && done < len(st.Members) && time.Since(st.Created) > snapshotTimeout {
-		failed = "timed out waiting for member snapshots"
-	}
-	if failed == "" && done < len(st.Members) {
+	if waiting > 0 && time.Since(st.Created) <= snapshotTimeout {
 		return nil
 	}
 	v, err := a.C.GetVolume(ctx, st.SourceUUID)
@@ -786,15 +888,44 @@ func (a *Agent) reconcileSnapshotCreate(ctx context.Context, l *local, st schema
 	} else if !errors.Is(err, cluster.ErrNotFound) {
 		return err
 	}
-	if err := a.C.FinishSnapshot(ctx, st.UUID, a.Node.ID, failed == "", failed); err != nil {
+	if waiting > 0 {
+		failed = append(failed, fmt.Sprintf("%d member(s) timed out", waiting))
+	}
+	res, err := a.C.CompleteSnapshot(ctx, st.UUID, a.Node.ID, done)
+	if err != nil {
 		return err
 	}
-	if failed == "" {
-		a.Log.Info("snapshot ready", "snapshot", st.Name, "volume", st.SourceUUID, "members", len(st.Members))
-	} else {
-		a.Log.Warn("snapshot failed", "snapshot", st.Name, "volume", st.SourceUUID, "err", failed)
+	switch {
+	case res.State == schema.SnapshotReady && len(failed) == 0:
+		a.Log.Info("snapshot ready", "snapshot", st.Name, "volume", st.SourceUUID, "members", len(res.Members))
+	case res.State == schema.SnapshotReady:
+		a.Log.Warn("snapshot ready with fewer copies", "snapshot", st.Name, "volume", st.SourceUUID,
+			"members", len(res.Members), "failed", failed)
+	default:
+		a.Log.Warn("snapshot failed", "snapshot", st.Name, "volume", st.SourceUUID, "err", res.Error, "members_failed", failed)
 	}
 	return nil
+}
+
+// reconcileSnapshotCleanup deletes this node's local snapshot of a ready snapshot it is
+// not part of (Phase 3.4: its local snapshot failed or came after the barrier).
+func (a *Agent) reconcileSnapshotCleanup(ctx context.Context, l *local, st schema.Snapshot) error {
+	if !slices.ContainsFunc(st.Cleanup, func(m schema.Member) bool { return m.Node == a.Node.ID }) ||
+		snapshotHasMember(schema.Snapshot{Members: st.Members}, a.Node.ID) {
+		return nil
+	}
+	snapName := schema.SnapshotVolumeName(st.UUID)
+	if l.hasVol(snapName) {
+		if err := l.dp.Call("nvx_vol_delete", map[string]any{"name": snapName}, nil); err != nil {
+			return fmt.Errorf("nvx_vol_delete %s: %w", snapName, err)
+		}
+		delete(l.vols, snapName)
+		a.Log.Info("local shard snapshot outside the image deleted", "snapshot", st.Name, "snapshot_volume", snapName)
+	}
+	if err := a.C.PutSnapshotNode(ctx, st.UUID, a.Node.ID, schema.SnapshotNode{Deleted: true}); err != nil {
+		return err
+	}
+	return a.C.FinishSnapshotCleanup(ctx, st.UUID)
 }
 
 func (a *Agent) snapshotLocalShard(ctx context.Context, l *local, st schema.Snapshot) error {
@@ -832,7 +963,7 @@ func (a *Agent) reconcileSnapshotDelete(ctx context.Context, l *local, st schema
 			return err
 		}
 	}
-	if !snapshotHasMember(st, a.Node.ID) {
+	if !snapshotHolder(st, a.Node.ID) {
 		return nil
 	}
 	rec, ok := cur.Nodes[a.Node.ID]
@@ -1046,9 +1177,19 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 		params["dek"] = hex.EncodeToString(nexusDEK)
 		params["key_id"] = cv.LineageID
 	}
+	// A member moved off a PG (Phase 3.3) stays in its in-sync set until this Nexus
+	// retires it: start it as a member too, so in_sync is a subset of pg_members, and let
+	// syncNexus retire it once the Nexus runs.
 	pgMembers := make([][]uint32, len(s.PGs))
 	for pg := range s.PGs {
 		pgMembers[pg] = slices.Clone(s.PGMembers(&s.PGs[pg]))
+		if cv.Initialized {
+			for _, id := range s.PGs[pg].InSync {
+				if !slices.Contains(pgMembers[pg], id) {
+					pgMembers[pg] = append(pgMembers[pg], id)
+				}
+			}
+		}
 	}
 	params["pg_members"] = pgMembers
 	if v.LayoutUUID != "" {
@@ -1163,12 +1304,28 @@ func (a *Agent) syncNexus(ctx context.Context, l *local, v schema.Volume, s *clu
 			}
 		}
 		for id, state := range have {
-			if slices.Contains(desired, id) || state != "out" {
+			if slices.Contains(desired, id) {
 				continue
 			}
-			err := l.dp.Call("nvx_rvol_remove_member", map[string]any{"name": v.Name, "pg": pg, "id": id}, nil)
-			if err != nil && !isNoEnt(err) {
-				a.Log.Warn("remove retired member", "volume", v.Name, "pg", pg, "member", id, "err", err)
+			if state == "out" {
+				err := l.dp.Call("nvx_rvol_remove_member", map[string]any{"name": v.Name, "pg": pg, "id": id}, nil)
+				if err != nil && !isNoEnt(err) {
+					a.Log.Warn("remove retired member", "volume", v.Name, "pg", pg, "member", id, "err", err)
+				}
+				continue
+			}
+			// Phase 3.3: a member moved off this PG (its new copy is in sync), trimmed, or a
+			// cancelled move's copy. The data plane ejects and removes it in one step, and
+			// only while at least R other members stay in sync (-EBUSY: retried later).
+			err := l.dp.Call("nvx_rvol_retire_member", map[string]any{"name": v.Name, "pg": pg, "id": id,
+				"keep": v.Replicas}, nil)
+			var re *dataplane.RPCError
+			switch {
+			case err == nil:
+				a.Log.Info("member retired from PG", "volume", v.Name, "pg", pg, "member", id, "state", state)
+			case errors.As(err, &re) && re.Code == -16: // -EBUSY: too few others in sync now
+			case !isNoEnt(err):
+				a.Log.Warn("retire moved member", "volume", v.Name, "pg", pg, "member", id, "err", err)
 			}
 		}
 	}

@@ -178,7 +178,7 @@ func TestStripedSnapshotRestore(t *testing.T) {
 			t.Fatalf("snapshot PG %d in-sync %v, want %v", pg, snap.PGInSync[pg], want)
 		}
 	}
-	if err := c.BeginSnapshotPhase(ctx, snap.UUID, s.NexusNode, s.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, snap.UUID, s.NexusNode, s.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range snap.Members {

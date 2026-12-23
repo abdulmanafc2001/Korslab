@@ -124,7 +124,7 @@ func TestSnapshotLifecycleAndRestore(t *testing.T) {
 	if snap.State != schema.SnapshotCreating || len(snap.Members) != 2 || snap.OwnerNode != v.NexusNode {
 		t.Fatalf("snapshot: %+v", snap)
 	}
-	if err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range snap.Members {

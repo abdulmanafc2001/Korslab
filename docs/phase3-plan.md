@@ -22,8 +22,9 @@ on dev-22 with two full suite runs, and is committed on its own.
 | 3.2 ✅ | **Parallel rebuild**: per-node rebuild limits and QoS tuned for many concurrent PG rebuilds; rebuild progress per PG in etcd and `korsctl` | 5.8: a failed node's PGs rebuild onto many nodes at once | node-failure test with several PG targets rebuilding concurrently, throughput reported |
 | 3.2a ✅ | **Node resource footprint**: measure the data plane's real hugepage and RAM use on dev-22 at idle and under load; make the largest pools named, sized settings with smaller defaults; a sizing table in the user guide; correct the spec's "at least 4 GB per node" | a storage node needs far less than the spec's 4 GB: measured about 155 MiB of hugepages at start, 180-250 MiB under load, and about 110-150 MiB of other RAM | `scripts/measure-footprint.sh` (`make footprint`) reports it per node and phase; all suites pass at the new defaults |
 | 3.2b | **Real 3-node benchmark through CSI**: install Korslab with `deploy/kubernetes` on 3 real nodes with dedicated disks (NVMe, SSD or HDD) and real hugepages; provision PVCs from the StorageClass and run fio from application pods (raw block and ext4/xfs) over the kernel NVMe/TCP path; report IOPS, bandwidth and p50/p99 latency for 1 and 3 replicas, striped and not, plus rebuild speed after a node loss; same profiles on the bare disk and on Mayastor on the same hardware | spec 12.1 performance gate: real numbers a user would see, against a known baseline | `scripts/bench-k8s.sh` writes a JSON result and a table; results and hardware recorded in `docs/benchmarks.md` |
-| 3.3 | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; also splits PGs of striped volumes that grew (raises `pg_count` by copying moved segments first) | 5.9: redundancy never drops below R while data moves | Go tests on move plans and throttles; e2e add/drain a node under I/O |
-| 3.4 | **Distributed snapshot hardening**: per-PG snapshot layout, partial failure cleanup across many nodes, snapshot of a striped volume while a PG is rebuilding | 5.10: crash-consistent across all PGs | e2e snapshot under writes on a striped volume with one PG degraded |
+| 3.3 ✅ | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; per-node inbound/outbound limits; `korsctl rebalance status` and `korsctl node weight` | 5.9: redundancy never drops below R while data moves | Go tests on move plans, throttles and move failures; C Nexus retire test; `scripts/test-rebalance.sh` adds, drains and reweights nodes under I/O |
+| 3.3a | **PG split of grown striped volumes**: raise `pg_count` of a volume that grew by copying the segments Jump Hash moves to the new PGs first, then switching the layout | a grown volume spreads over more nodes without a window where a read reaches a node without the data | C Nexus layout-switch tests; e2e expand then split under I/O |
+| 3.4 ✅ | **Distributed snapshot hardening**: per-PG snapshot layout taken from the frozen in-sync sets, partial failure gives a degraded snapshot plus cleanup on the failed nodes, owner loss is reaped, a snapshot taken while a PG is rebuilding skips the rebuilding member | 5.10: crash-consistent across all PGs | Go barrier/partial/reaper tests; `scripts/test-snapshot.sh`: writer across a PG boundary, snapshot during rebuild, a stalled member, a lost owner |
 | 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
 | 3.6 | **NVMe-oF over RDMA** for Nexus front end and replica paths | low-latency transport | RDMA-capable nodes required (not dev-22 today) |
 | 3.7 | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | e2e with TLS on all paths |
@@ -334,3 +335,120 @@ read/write QD1 latency and QD128 IOPS against a Mayastor baseline on identical h
   `docs/benchmarks.md` records hardware, versions and the result table.
 - Check: the script runs end to end twice with results within 10%; findings
   that need code changes become their own steps.
+
+## 3.3 detail: make-before-break rebalancer
+
+### How a move works
+
+- Every agent runs the rebalancer after the failure reconciler, with CAS on the volume
+  and PG records, so any agent may start a move and two agents never start the same one
+  (`--no-rebalance` turns it off on a node).
+- Target layout: `PlaceVolume` over the nodes that are up, admin `in` and have weight
+  above zero, keyed by the volume's segment layout, so a restored volume keeps the
+  layout of the snapshot it was cloned from.
+- Per PG (`planPG`): members on drained or zero-weight nodes go first; a PG with fewer
+  than R members is repaired; a member HRW no longer wants is moved to the node it now
+  wants; extra members beyond R are trimmed.
+- A move adds the target node as a pending member with `move: true` and `replaces` set
+  to the displaced member. The Nexus adds it as a rebuilding member; once the target is
+  in sync, the failure reconciler's finalize step drops the displaced member, and the
+  Nexus retires it with `nvx_rvol_retire_member`, which refuses to drop an in-sync
+  member when that would leave fewer than R in sync (`-EBUSY`, retried next pass).
+- A move is cancelled when its target goes down, is drained or loses its weight. When
+  the displaced member's node fails instead, the move simply continues as the
+  replacement.
+
+### Throttles and waits
+
+- At most 5% of all PGs moving cluster-wide (`--rebalance-max-moving`, at least one),
+  per-node inbound and outbound limits, one move per volume per pass, drain and repair
+  before weight moves.
+- A volume waits while it is not ready, being expanded, being snapshotted, or its
+  Nexus node is down. A PG waits while it has a pending member, its in-sync set differs
+  from its members, a member node is down, or it already has 5 members.
+
+### Drain, weight and status
+
+- `korsctl node drain` moves every PG off the node. When the node holds no PG of a
+  volume any more and the volume is not attached, the Nexus moves to the busiest member;
+  an attached volume is listed under "Nexus on drained nodes" for a manual
+  `korsctl rvol move`.
+- `korsctl node weight <id> <TB|reset>` overrides the disk-derived weight; 0 empties the
+  node. The override survives agent restarts and re-registration.
+- `korsctl rebalance status` shows moving PGs, the cap, and planned moves with reasons
+  (drain, weight, repair, trim, move) and why a move is blocked.
+
+### Known limits
+
+- A displaced member's thin shard keeps the stale data of the PGs that moved away until
+  the node leaves the volume entirely (the Nexus can unmap only for single-member PGs).
+  It is never read: the PG no longer lists that member.
+- PG split of grown striped volumes moved to 3.3a.
+
+### Verification
+
+- Go: node add (4 to 6 nodes, 3 volumes of 32 PGs, R=2, new nodes get their share),
+  drain with Nexus move, weight up, weight 0 and reset, move failures on both sides,
+  waits during snapshot and out-of-sync PGs, `planPG` table, cap math; every simulated
+  pass checks that no PG has fewer than R members in sync.
+- C: `test_repl_move_member` adds a member, rebuilds it and retires the old one, and
+  retire refuses to go below `keep`.
+- `scripts/test-rebalance.sh`: four nodes, a 16-PG volume with R=2; a fifth node joins,
+  a drain of the Nexus node, a weight change and its reset, all while a monitor checks
+  that every PG keeps 2 in-sync copies and no more than the cap moves; data written
+  during the moves is read back; snapshot and restore afterwards.
+- `scripts/test-node-failure.sh` step 6 now expects the rebalancer to move the PGs back
+  to the returning node.
+
+### Fixes found while building 3.3
+
+- Stale data under zeros (data safety): a node that left a volume and later rejoined
+  it under a new member id kept its old shard, and the rebuild skips zero grains, so
+  regions that are zero in the volume could read back the old data. The agent now drops
+  a local shard whose etcd shard record is missing or carries another member id, and
+  creates a fresh one.
+- Restored volumes: a new member of a restored volume was cloned from the snapshot
+  again; it now clones only before the volume is initialized and is rebuilt after.
+- A node that is down for good no longer blocks every move (placement uses only up
+  nodes).
+- Cluster-wide limit raced (found by `test-rebalance.sh`: 4 PGs moving with a limit of
+  2): every agent counted the moving PGs, saw none, and started a move, each under a CAS
+  on only its own volume and PG. A move now also compares and rewrites one cluster-wide
+  token (`/rebalance/token`) read before the count, and the volume must still be at the
+  revision the pass planned from; a racing agent's move fails and is retried next pass
+  (`TestRebalanceConcurrentAgents`).
+- Rebuild inbound limit (a 3.2 bug, seen as a flaky `TestRebuildLimitsManyStripedPGs`): a
+  replacement onto a node that was not yet a member of the volume got a new member id
+  that the reconciler's copy of the volume did not know, so its inbound slot was not
+  counted and the next PG of the same pass could pick that node again beyond the limit.
+  The slot is now counted against the target node (`TestRebuildLimitNewMemberNode`).
+
+## 3.4 detail: distributed snapshot hardening
+
+- Layout from the barrier: after freezing the volume, the owner reads the Nexus's
+  in-sync set of every PG and stores that as the snapshot's layout
+  (`BeginSnapshotPhase`), instead of the PG records, which can lag. A member still
+  rebuilding is therefore never part of a snapshot.
+- Partial failure: the owner waits for every member until done, failed, its node down,
+  or the 45 s timeout. If every PG still has at least one copy, the snapshot is ready
+  and marked degraded; the members that failed go to a cleanup list and delete their
+  local piece when they can. If some PG has no copy, the snapshot fails.
+- Restore keeps the snapshot's replica count, so a degraded snapshot restores with R
+  copies again (the missing ones are rebuilt by the repair path of 3.3).
+- Owner loss: any agent fails a snapshot still creating after `--snapshot-reap-after`
+  (2 min) and cleans up its pieces; the name can be reused. Removed nodes count as
+  cleaned up.
+- `korsctl rvol snapshots` shows degraded snapshots and their pending cleanup nodes.
+- Fix found by `test-snapshot.sh`: `korsctl rvol snapshot --wait` ran under the CLI's
+  10 s deadline, so a snapshot that waits out a stalled member (up to 45 s) made the
+  command fail although the snapshot finished; the wait now has its own deadline.
+
+### Verification
+
+- Go: barrier layout validation, a degraded result with cleanup, restore with 2 copies,
+  the all-copies-failed case, the reaper and removed nodes.
+- `scripts/test-snapshot.sh` on five nodes: an ordered writer crossing a PG boundary,
+  snapshot, then the restored data must be a prefix of the writes (crash consistency
+  across PGs); a snapshot while one member is rebuilding excludes it; a stalled member
+  data plane gives a degraded snapshot, cleanup and a fully repaired restore; a stalled
+  owner agent leads to a reaped snapshot and a reused name.

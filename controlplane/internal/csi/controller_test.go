@@ -147,7 +147,7 @@ func simulateAgents(t *testing.T, ctx context.Context, c *cluster.Client) {
 						continue
 					}
 					if s.Phase == "" {
-						if err := c.BeginSnapshotPhase(ctx, s.UUID, s.OwnerNode, s.Generation); err != nil {
+						if _, err := c.BeginSnapshotPhase(ctx, s.UUID, s.OwnerNode, s.Generation, nil, nil); err != nil {
 							continue
 						}
 					}

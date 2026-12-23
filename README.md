@@ -31,7 +31,7 @@ in the I/O path. The control plane is written in Go and keeps the cluster state 
 > **Status:** Korslab is under active development and not yet production ready.
 > Single-node storage (Phase 1) and replicated block storage with CSI (Phase 2) are
 > complete, so the v1.0 feature set is in place; it has not yet been proven on production
-> hardware and workloads. Phase 3 (distribution and RWX) has started: striped volumes are done.
+> hardware and workloads. Phase 3 (distribution and RWX) has started: striped volumes, parallel rebuild, the make-before-break rebalancer and distributed snapshots are done.
 > See the [roadmap](docs/ROADMAP.md).
 
 ## Key features
@@ -161,7 +161,7 @@ Every command and RPC is described in the [user guide](docs/user-guide.md).
 | 0 | Foundations: tooling, crash simulator, test harness | ✅ Done |
 | 1 | Single-node block storage: journal, volumes, tiers, snapshots and clones, online grow, TRIM | ✅ Done |
 | 2 | Replicated block storage and CSI: replication, etcd control plane, disk lifecycle, fencing, failover, CSI, QoS, encryption and end-to-end CRC with read repair | ✅ Done |
-| 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | Planned |
+| 3 | Distribution: striping, rebalancing, RWX (NFS), RDMA, TLS, iSCSI, async replication | In progress |
 | 4 | Tiering, erasure coding, HDD garbage collection | Planned |
 | 5 | Direct client (vhost/ublk), live migration, ANA standby | Planned |
 

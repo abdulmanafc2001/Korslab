@@ -175,3 +175,64 @@ func TestRebuildLimitsManyStripedPGs(t *testing.T) {
 	t.Logf("victim in %d PGs: up to %d rebuilds at once onto %d nodes (limits %d in, %d out)",
 		affected, maxRunning, len(targets), maxIn, maxOut)
 }
+
+// A replacement onto a node that is not a member of the volume yet takes a new member
+// id; its inbound slot must still count, or the next PG in the same pass picks that node
+// again beyond the limit (found as a flaky TestRebuildLimitsManyStripedPGs).
+func TestRebuildLimitNewMemberNode(t *testing.T) {
+	c, hbs := startFailureNodes(t, 3)
+	ctx := context.Background()
+	v := readyVolume(t, c, CreateVolumeOpts{Name: "nm", SizeBytes: 1 << 30, Replicas: 2, PGCount: 16})
+	victim := ""
+	for _, m := range v.Members {
+		if m.Node != v.NexusNode && (victim == "" || m.Node < victim) {
+			victim = m.Node
+		}
+	}
+	// Three spare nodes on their own racks: none of them holds any PG of the volume.
+	for i := 0; i < 3; i++ {
+		addHeartbeatNode(t, c, fmt.Sprintf("spare-%d", i), fmt.Sprintf("rs%d", i), 1)
+	}
+	hbs[victim].stop()
+	waitFor(t, "victim node down", func() bool {
+		ns, _ := status(t, c, victim)
+		return !ns.Up
+	})
+	for pg := range v.PGs {
+		p := &v.PGs[pg]
+		var keep []uint32
+		for _, id := range p.InSync {
+			if v.MemberNode(id) != victim {
+				keep = append(keep, id)
+			}
+		}
+		if len(keep) != len(p.InSync) {
+			if err := c.CommitInSync(ctx, v.UUID, v.Generation, uint32(pg), keep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := c.ReconcileFailures(ctx, RebuildOpts{Grace: -1, MaxInbound: 1, MaxOutbound: 16}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.GetVolume(ctx, v.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := map[string]int{}
+	started := 0
+	for pg := range s.PGs {
+		for _, pm := range s.PGs[pg].Pending {
+			in[s.MemberNode(pm.ID)]++
+			started++
+		}
+	}
+	for n, k := range in {
+		if k > 1 {
+			t.Fatalf("%d rebuilds into %s, limit 1 (all: %v)", k, n, in)
+		}
+	}
+	if started < 2 {
+		t.Fatalf("only %d rebuilds started: %v", started, in)
+	}
+}

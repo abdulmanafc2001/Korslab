@@ -99,7 +99,7 @@ func TestEncryptedVolumeLifecycle(t *testing.T) {
 	if !snap.Encrypted || snap.LineageID != v.LineageID {
 		t.Fatalf("snapshot encryption: %+v", snap)
 	}
-	if err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range snap.Members {
@@ -135,7 +135,7 @@ func TestEncryptedVolumeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.BeginSnapshotPhase(ctx, psnap.UUID, plain.NexusNode, plain.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, psnap.UUID, plain.NexusNode, plain.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range psnap.Members {
@@ -207,7 +207,7 @@ func TestEncryptionMissingKeyOnRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, snap.UUID, v.NexusNode, v.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range snap.Members {

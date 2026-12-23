@@ -41,6 +41,10 @@ commands:
   node drain <id>              stop placing new data on a node (admin out)
   node undrain <id>            allow placements again (admin in)
   node remove <id>             delete a stopped node's record
+  node weight <id> <TB|reset>  override the node's placement weight (reset: the agent's)
+  rebalance status             PG moves the rebalancer runs or waits for (node added, drained
+    [--max-moving 0.05]        or reweighted), with the reason a waiting move cannot start;
+                               --max-moving: the agents' --rebalance-max-moving
   placement show --size SIZE   show how a volume would be spread (dry run)
            [--replicas N] [--volume UUID]
   rebuild list                 every PG rebuild in the cluster: target node, progress, rate and
@@ -180,6 +184,10 @@ func main() {
 		if err == nil {
 			fmt.Printf("node %s: %s ok\n", args[2], args[1])
 		}
+	case "node weight":
+		err = nodeWeight(ctx, c, args[2:])
+	case "rebalance status":
+		err = rebalanceStatus(ctx, c, *jsonOut, args[2:])
 	case "placement show":
 		err = placementShow(ctx, c, args[2:])
 	case "rebuild list":
@@ -240,7 +248,11 @@ func nodeList(ctx context.Context, c *cluster.Client) error {
 			state, since = "up", n.UpSince.Local().Format("2006-01-02 15:04:05")
 			up++
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%g\t%s\t%s\t%s\n", n.ID, n.Rack, state, n.Admin, n.WeightTB,
+		weight := fmt.Sprintf("%g", n.WeightTB)
+		if n.WeightOverrideTB != nil {
+			weight += fmt.Sprintf(" (set; agent %g)", n.ConfiguredWeightTB)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.ID, n.Rack, state, n.Admin, weight,
 			dash(n.Addr), dash(n.Version), since)
 	}
 	w.Flush()

@@ -2925,19 +2925,24 @@ struct rpc_member_op {
 	char *name;
 	uint32_t pg;
 	uint32_t id;
+	uint32_t keep;
 };
 
 static const struct spdk_json_object_decoder rpc_member_op_dec[] = {
 	{"name", offsetof(struct rpc_member_op, name), spdk_json_decode_string, false},
 	{"pg", offsetof(struct rpc_member_op, pg), spdk_json_decode_uint32, false},
 	{"id", offsetof(struct rpc_member_op, id), spdk_json_decode_uint32, false},
+	{"keep", offsetof(struct rpc_member_op, keep), spdk_json_decode_uint32, true},
 };
+
+enum rv_mop_kind { RV_MOP_REMOVE, RV_MOP_EJECT, RV_MOP_RETIRE };
 
 struct rv_mop {
 	struct spdk_jsonrpc_request *req;
 	uint32_t pg;
 	uint32_t id;
-	bool eject;
+	uint32_t keep;
+	enum rv_mop_kind kind;
 };
 
 static void
@@ -2962,18 +2967,25 @@ rv_mop_run(struct rv_req *r)
 	int rc;
 
 	ABT_mutex_lock(X.vlock);
-	if (o->eject) {
+	switch (o->kind) {
+	case RV_MOP_EJECT:
 		rc = nvx_nexus_eject_member(v->nexus, o->pg, o->id);
-	} else {
+		break;
+	case RV_MOP_RETIRE:
+		/* Phase 3.3: eject (if in sync and enough others are) and remove in one step. */
+		rc = nvx_nexus_retire_member(v->nexus, o->pg, o->id, o->keep);
+		break;
+	default:
 		/* If it is still a member of another PG it stays connected in v->mem. */
 		rc = nvx_nexus_remove_member(v->nexus, o->pg, o->id);
+		break;
 	}
 	ABT_mutex_unlock(X.vlock);
 	r->rc = rc;
 }
 
 static void
-rpc_rvol_member_op(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params, bool eject)
+rpc_rvol_member_op(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params, enum rv_mop_kind kind)
 {
 	struct rpc_member_op p = {};
 	struct rv_vol *v;
@@ -3001,23 +3013,32 @@ rpc_rvol_member_op(struct spdk_jsonrpc_request *req, const struct spdk_json_val 
 	o->req = req;
 	o->pg = p.pg;
 	o->id = p.id;
-	o->eject = eject;
+	o->kind = kind;
+	o->keep = p.keep;
 	rv_submit(r, rv_mop_run, rv_mop_done, v, o);
 }
 
 static void
 rpc_nvx_rvol_remove_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {
-	rpc_rvol_member_op(req, params, false);
+	rpc_rvol_member_op(req, params, RV_MOP_REMOVE);
 }
 SPDK_RPC_REGISTER("nvx_rvol_remove_member", rpc_nvx_rvol_remove_member, SPDK_RPC_RUNTIME)
 
 static void
 rpc_nvx_rvol_eject_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
 {
-	rpc_rvol_member_op(req, params, true);
+	rpc_rvol_member_op(req, params, RV_MOP_EJECT);
 }
 SPDK_RPC_REGISTER("nvx_rvol_eject_member", rpc_nvx_rvol_eject_member, SPDK_RPC_RUNTIME)
+
+/* nvx_rvol_retire_member {name, pg, id, keep}: Phase 3.3 make-before-break removal. */
+static void
+rpc_nvx_rvol_retire_member(struct spdk_jsonrpc_request *req, const struct spdk_json_val *params)
+{
+	rpc_rvol_member_op(req, params, RV_MOP_RETIRE);
+}
+SPDK_RPC_REGISTER("nvx_rvol_retire_member", rpc_nvx_rvol_retire_member, SPDK_RPC_RUNTIME)
 
 /* ---------------------------------------------------------------- module */
 static int

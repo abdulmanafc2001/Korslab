@@ -286,6 +286,13 @@ int nvx_nexus_add_member(struct nvx_nexus *n, uint32_t pg, const struct nvx_nexu
 int nvx_nexus_eject_member(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /* Drop an OUT member from one PG once its replacement is in sync. */
 int nvx_nexus_remove_member(struct nvx_nexus *n, uint32_t pg, uint32_t id);
+/*
+ * Phase 3.3: drop a member the rebalancer moved off the PG (its new copy is in sync). An
+ * IN_SYNC member is ejected through the in-sync commit only while more than `keep`
+ * members (0: 1) are in sync, else -EBUSY; a REBUILDING one stops. Then it is removed,
+ * all in one exclusive section. -ENOENT if it is not a member of the PG.
+ */
+int nvx_nexus_retire_member(struct nvx_nexus *n, uint32_t pg, uint32_t id, uint32_t keep);
 /* An OUT member is reachable again: it becomes REBUILDING and keeps its degraded bitmap. */
 int nvx_nexus_rejoin(struct nvx_nexus *n, uint32_t pg, uint32_t id);
 /*

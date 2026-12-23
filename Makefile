@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild footprint bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot footprint bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -101,6 +101,16 @@ e2e-stripe: dataplane controlplane spdk
 # PGs rebuild onto several nodes at once and the rates of both runs are reported.
 e2e-rebuild: dataplane controlplane spdk
 	scripts/test-rebuild.sh
+
+# Phase 3.3 rebalancer: a node joins, the Nexus node is drained, a node is reweighted;
+# PGs move make-before-break (never below R in-sync copies) and data stays intact.
+e2e-rebalance: dataplane controlplane spdk
+	scripts/test-rebalance.sh
+
+# Phase 3.4 distributed snapshots: a striped volume snapshotted while a PG rebuilds and
+# while writes run, partial member failure and cleanup across nodes.
+e2e-snapshot: dataplane controlplane spdk
+	scripts/test-snapshot.sh
 
 footprint: dataplane spdk
 	scripts/measure-footprint.sh

@@ -29,6 +29,17 @@ type Node struct {
 	// DownSince is set when the node's liveness lease is first seen missing and
 	// cleared when it is back. The rebuild grace period (down_out_interval) runs from it.
 	DownSince time.Time `json:"down_since,omitempty"`
+	// WeightOverrideTB (Phase 3.3, korsctl node weight) replaces the agent's configured
+	// weight for placement until it is reset; the rebalancer then moves PGs to match.
+	WeightOverrideTB *float64 `json:"weight_override_tb,omitempty"`
+}
+
+// EffectiveWeight is the placement weight: the operator's override, else the agent's.
+func (n Node) EffectiveWeight() float64 {
+	if n.WeightOverrideTB != nil {
+		return *n.WeightOverrideTB
+	}
+	return n.WeightTB
 }
 
 // Alive is the liveness record: /korslab/v1/alive/<id>, bound to an etcd lease (TTL).
@@ -161,9 +172,15 @@ func (v *Volume) MemberNode(id uint32) string {
 
 // PendingMember is a replacement member being rebuilt into one PG. Replaces is the
 // failed member it takes over from; it is dropped when the replacement enters in_sync.
+//
+// Move (Phase 3.3) marks a rebalancer move: Replaces is a healthy, in-sync member whose
+// node is no longer in the PG's HRW placement (node added, drained or reweighted), or 0
+// when the PG only lacks a member. Replaces stays in the PG, and in sync, until the new
+// member is in sync (make-before-break); a move is never cancelled because Replaces is up.
 type PendingMember struct {
 	ID       uint32 `json:"id"`
 	Replaces uint32 `json:"replaces,omitempty"`
+	Move     bool   `json:"move,omitempty"`
 }
 
 // PG is /korslab/v1/pgs/<uuid>/<n>: the committed in-sync set (member ids). Members of
@@ -214,6 +231,11 @@ func PGKey(uuid string, pg uint32) string { return fmt.Sprintf("%s%d", PGsPrefix
 func ShardsPrefix(uuid string) string     { return Prefix + "/shards/" + uuid + "/" }
 func ShardKey(uuid, node string) string   { return ShardsPrefix(uuid) + node }
 func LeaseKey(uuid string) string         { return Prefix + "/leases/" + uuid }
+
+// RebalanceTokenKey is rewritten by every rebalancer move: a move commits only if the
+// token is unchanged since its agent counted the PGs moving, so agents racing on the
+// cluster-wide limit cannot all start a move from the same count.
+func RebalanceTokenKey() string { return Prefix + "/rebalance/token" }
 
 // QoSLease is /korslab/v1/qosleases/<uuid>: the rate-limit lease held by the active
 // Nexus node. It is bound to an etcd lease (LeaseID) so a dead node's record disappears
@@ -277,7 +299,10 @@ const SnapshotPhaseFreezing = "freezing"
 const SnapshotPhaseSnapshotting = "snapshotting"
 
 // Snapshot is /korslab/v1/snapshots/<uuid>. Members is the in-sync member layout at
-// snapshot time; restoring clones the local snapshot on each of those nodes.
+// snapshot time; restoring clones the local snapshot on each of those nodes. From Phase
+// 3.4 the owning Nexus agent replaces Members and PGInSync with the Nexus's own in-sync
+// sets once its write barrier is active, so a membership change between the request and
+// the barrier can never make a stale copy part of the image.
 //
 // PGInSync (Phase 3.1) is each PG's in-sync member ids at snapshot time: a member's
 // shard snapshot is trusted only for the PGs it was in sync for. Empty (snapshots from
@@ -291,7 +316,17 @@ type Snapshot struct {
 	PGCount    uint32     `json:"pg_count,omitempty"`
 	PGInSync   [][]uint32 `json:"pg_in_sync,omitempty"`
 	// LayoutUUID is the source's segment -> PG hash key (empty: SourceUUID).
-	LayoutUUID string    `json:"layout_uuid,omitempty"`
+	LayoutUUID string `json:"layout_uuid,omitempty"`
+	// Replicas is the source's copy count (Phase 3.4): a restore keeps it even when the
+	// snapshot holds fewer copies of some PG, and the rebalancer adds the missing ones.
+	Replicas int `json:"replicas,omitempty"`
+	// Degraded (Phase 3.4): some member's local snapshot failed, so some PG has fewer
+	// copies in the snapshot than it had in sync at the barrier (at least one each).
+	Degraded bool `json:"degraded,omitempty"`
+	// Cleanup lists members that are not part of the snapshot image (their local
+	// snapshot failed or came too late) but may hold a local snapshot volume: their
+	// agents delete it, and the entry goes once every one of them reports Deleted.
+	Cleanup    []Member  `json:"cleanup,omitempty"`
 	OwnerNode  string    `json:"owner_node,omitempty"`
 	Generation uint64    `json:"generation,omitempty"`
 	Phase      string    `json:"phase,omitempty"`

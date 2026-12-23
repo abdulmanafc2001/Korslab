@@ -86,7 +86,7 @@ func TestSnapshotFSFreezeHooks(t *testing.T) {
 		t.Fatalf("unstage while frozen: %v", err)
 	}
 
-	if err := c.BeginSnapshotPhase(ctx, snap.UUID, snap.OwnerNode, snap.Generation); err != nil {
+	if _, err := c.BeginSnapshotPhase(ctx, snap.UUID, snap.OwnerNode, snap.Generation, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.FinishSnapshot(ctx, snap.UUID, snap.OwnerNode, true, ""); err != nil {
