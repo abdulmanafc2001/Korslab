@@ -74,6 +74,9 @@ type Agent struct {
 	QoSLeaseRenew time.Duration         // rate-lease renewal interval (default 30 s)
 	qosApplied    map[string]schema.QoS // limits last sent to the data plane, by volume UUID
 	rbPublished   map[string]rbPublish  // rebuild progress last sent to etcd, by volume UUID
+
+	Version string     // agent build, for korslab_agent_info (3.10)
+	stats   agentStats // reconcile loop counters for /metrics (3.10)
 }
 
 type rbPublish struct {
@@ -214,26 +217,38 @@ func (a *Agent) Run(ctx context.Context) error {
 		case <-kick:
 		case <-t.C:
 		}
-		if err := a.reconcileFailures(ctx); err != nil {
+		start := time.Now()
+		err := a.reconcileFailures(ctx)
+		a.timeLoop(loopFailures, start, err)
+		if err != nil {
 			a.Log.Warn("node failure reconcile", "err", err)
 		}
 		if !a.NoRebalance {
+			start = time.Now()
 			n, err := a.C.ReconcileRebalance(ctx, cluster.RebalanceOpts{MaxMovingFraction: a.RebalanceMaxMoving,
 				MaxInbound: a.RebuildInbound, MaxOutbound: a.RebuildOutbound})
+			a.timeLoop(loopRebalance, start, err)
 			if err != nil {
 				a.Log.Warn("rebalance", "err", err)
 			} else if n > 0 {
+				a.stats.moves.Add(uint64(n))
 				a.Log.Info("rebalance moves started", "count", n)
 			}
 		}
-		if err := a.Reconcile(ctx); err != nil {
+		start = time.Now()
+		err = a.Reconcile(ctx)
+		a.timeLoop(loopVolumes, start, err)
+		if err != nil {
 			a.Log.Warn("reconcile", "err", err)
 		}
 		reap := a.SnapshotReapAfter
 		if reap <= 0 {
 			reap = DefaultSnapshotReapAfter
 		}
-		if err := a.C.ReapSnapshots(ctx, reap); err != nil {
+		start = time.Now()
+		err = a.C.ReapSnapshots(ctx, reap)
+		a.timeLoop(loopReaper, start, err)
+		if err != nil {
 			a.Log.Warn("snapshot reaper", "err", err)
 		}
 	}

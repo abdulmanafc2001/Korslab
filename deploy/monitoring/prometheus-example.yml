@@ -1,0 +1,10 @@
+# Minimal Prometheus configuration for Korslab (Phase 3.10). Start every korslab-agent
+# with --metrics-addr :9470 and list the nodes here (or use your service discovery).
+global:
+  scrape_interval: 15s
+rule_files:
+  - korslab-alerts.yml
+scrape_configs:
+  - job_name: korslab
+    static_configs:
+      - targets: ['storage-1:9470', 'storage-2:9470', 'storage-3:9470']

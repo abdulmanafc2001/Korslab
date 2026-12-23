@@ -94,7 +94,7 @@ All Phase 2 milestones (M1–M11) are complete; see [phase2-plan.md](phase2-plan
 
 ### Phase 3: Distribution, RWX (NFS), RDMA and async ⬜
 
-Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3 and 3.4 are done.
+Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3, 3.4 and 3.10 are done.
 
 | Step | What | Status |
 |---|---|---|
@@ -110,7 +110,7 @@ Detailed in [phase3-plan.md](phase3-plan.md); 3.1, 3.2, 3.2a, 3.3 and 3.4 are do
 | 3.7 | TLS 1.3 PSK on NVMe/TCP | ⬜ |
 | 3.8 | iSCSI target | ⬜ |
 | 3.9 | Async WAL replication to a second site | ⬜ |
-| 3.10 | Prometheus telemetry | ⬜ |
+| 3.10 | Prometheus telemetry | ✅ |
 
 ### Phase 4: Tiering, erasure coding, HDD GC, native RWX ⬜
 

@@ -1,0 +1,72 @@
+# Korslab alert rules (Phase 3.10). Load with `rule_files:` in prometheus.yml; the series
+# come from every korslab-agent started with --metrics-addr (see docs/user-guide.md).
+# The korslab_cluster_* series come from one agent at a time, so they are wrapped in max().
+groups:
+  - name: korslab
+    rules:
+      - alert: KorslabAgentDown
+        expr: up{job="korslab"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Korslab agent {{ $labels.instance }} cannot be scraped"
+      - alert: KorslabDataPlaneDown
+        expr: korslab_dataplane_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Data plane on {{ $labels.node }} does not answer"
+      - alert: KorslabNodeDown
+        expr: max by (node) (korslab_cluster_node_up) == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Node {{ $labels.node }} has lost its liveness lease"
+      - alert: KorslabPGsUnavailable
+        expr: max(korslab_cluster_pgs_unavailable) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} PGs have no in-sync copy: their data cannot be read"
+      - alert: KorslabPGsDegraded
+        expr: max(korslab_cluster_pgs_degraded) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} PGs have fewer copies than wanted for 15 minutes"
+      - alert: KorslabNoClusterReporter
+        expr: sum(korslab_cluster_reporter) != 1 or absent(korslab_cluster_reporter)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "No single agent exports the cluster series"
+      - alert: KorslabPoolNearlyFull
+        expr: korslab_pool_used_bytes / korslab_pool_capacity_bytes > 0.85
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Pool on {{ $labels.node }} is {{ $value | humanizePercentage }} full"
+      - alert: KorslabDiskFailed
+        expr: korslab_disk_state{state=~"failed|missing"} == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "Disk {{ $labels.path }} on {{ $labels.node }} is {{ $labels.state }}"
+      - alert: KorslabCRCErrors
+        expr: increase(korslab_pool_crc_errors_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "CRC mismatches found on {{ $labels.node }}"
+      - alert: KorslabWriteLatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum by (volume, le) (rate(korslab_volume_io_latency_seconds_bucket{op="write"}[5m]))) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 write latency of {{ $labels.volume }} is {{ $value | humanizeDuration }}"
+      - alert: KorslabReconcileStuck
+        expr: time() - korslab_agent_reconcile_last_success_timestamp_seconds{loop="volumes"} > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Agent on {{ $labels.node }} has not finished a volume pass in 5 minutes"

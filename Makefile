@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot footprint bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot e2e-metrics footprint bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -111,6 +111,11 @@ e2e-rebalance: dataplane controlplane spdk
 # while writes run, partial member failure and cleanup across nodes.
 e2e-snapshot: dataplane controlplane spdk
 	scripts/test-snapshot.sh
+
+# Phase 3.10 telemetry: every agent's /metrics parses strictly, a real Prometheus scrapes
+# three agents, and the series follow I/O, a member failure, its rejoin and reporter failover.
+e2e-metrics: dataplane controlplane spdk
+	scripts/test-metrics.sh
 
 footprint: dataplane spdk
 	scripts/measure-footprint.sh

@@ -128,6 +128,25 @@ struct rv_member {
 	struct nvx_nexus_target t;
 };
 
+/*
+ * Client I/O latency per volume (Phase 3.10), from bdev submit to completion as the host
+ * sees it (QoS waits included). Fixed buckets so the agent can export a Prometheus
+ * histogram; updated with relaxed atomics because several SPDK threads complete I/O.
+ */
+#define RV_LAT_BUCKETS 16
+static const uint64_t rv_lat_bounds_us[RV_LAT_BUCKETS - 1] = {
+	50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 5000000,
+};
+enum { RV_LAT_READ, RV_LAT_WRITE, RV_LAT_FLUSH, RV_LAT_OPS };
+
+struct rv_lat {
+	uint64_t counts[RV_LAT_BUCKETS]; /* last bucket: above the largest bound */
+	uint64_t sum_us;
+	uint64_t count;
+	uint64_t bytes;
+	uint64_t errors;
+};
+
 struct rv_vol {
 	struct spdk_bdev bdev;
 	char *name;
@@ -149,6 +168,7 @@ struct rv_vol {
 	int rb_refs;                            /* rebuild tasks using this volume (Nexus thread) */
 	bool rb_dead;                           /* torn down: rebuild tasks stop */
 	struct nvx_qos qos;                     /* client I/O token buckets (M9) */
+	struct rv_lat lat[RV_LAT_OPS];          /* client I/O latency (3.10) */
 	bool encrypted;                       /* Nexus encrypts every 4 KiB data unit */
 	uint8_t dek[NVX_XTS_KEY_SIZE];         /* consumed by rv_create_run, then wiped */
 	char *key_id;                         /* lineage id, for nvx_rvol_info only */
@@ -180,6 +200,7 @@ struct rv_req {
 	struct rv_vol *v;
 	void *arg;
 	int rc;
+	uint64_t start_ns;            /* client I/O: bdev submit time (3.10) */
 	TAILQ_ENTRY(rv_req) link;
 };
 TAILQ_HEAD(rv_req_list, rv_req);
@@ -1152,10 +1173,37 @@ rv_io_run(struct rv_req *r)
 }
 
 static void
+rv_lat_record(struct rv_vol *v, struct spdk_bdev_io *io, uint64_t start_ns, int rc)
+{
+	int op = io->type == SPDK_BDEV_IO_TYPE_READ ? RV_LAT_READ :
+		 io->type == SPDK_BDEV_IO_TYPE_WRITE ? RV_LAT_WRITE : RV_LAT_FLUSH;
+	struct rv_lat *l = &v->lat[op];
+	uint64_t now = now_ns(), us = now > start_ns ? (now - start_ns) / 1000 : 0;
+	uint32_t b = 0;
+
+	if (rc) {
+		__atomic_fetch_add(&l->errors, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	while (b < RV_LAT_BUCKETS - 1 && us > rv_lat_bounds_us[b]) {
+		b++;
+	}
+	__atomic_fetch_add(&l->counts[b], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&l->sum_us, us, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&l->count, 1, __ATOMIC_RELAXED);
+	if (op != RV_LAT_FLUSH) {
+		__atomic_fetch_add(&l->bytes, io->u.bdev.num_blocks * io->bdev->blocklen, __ATOMIC_RELAXED);
+	}
+}
+
+static void
 rv_io_done(struct rv_req *r)
 {
 	struct spdk_bdev_io *io = r->arg;
 
+	if (r->rc != -ENOMEM) {
+		rv_lat_record(r->v, io, r->start_ns, r->rc);
+	}
 	if (r->rc == -ENOMEM) {
 		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_NOMEM);
 		return;
@@ -1182,6 +1230,7 @@ static void
 rv_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
 {
 	(void)ch;
+	((struct rv_req *)io->driver_ctx)->start_ns = now_ns();
 	switch (io->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
 		spdk_bdev_io_get_buf(io, rv_read_buf_ready, io->u.bdev.num_blocks * io->bdev->blocklen);
@@ -2259,6 +2308,32 @@ rv_info_run(struct rv_req *r)
 	spdk_json_write_named_uint64(w, "pr_acquires", st.pr_acquires);
 	spdk_json_write_named_uint64(w, "pr_conflicts", st.pr_conflicts);
 	spdk_json_write_object_end(w);
+	{
+		static const char *const op_names[RV_LAT_OPS] = {"read", "write", "flush"};
+
+		spdk_json_write_named_object_begin(w, "latency");
+		spdk_json_write_named_array_begin(w, "bounds_us");
+		for (uint32_t b = 0; b < RV_LAT_BUCKETS - 1; b++) {
+			spdk_json_write_uint64(w, rv_lat_bounds_us[b]);
+		}
+		spdk_json_write_array_end(w);
+		for (int op = 0; op < RV_LAT_OPS; op++) {
+			const struct rv_lat *l = &v->lat[op];
+
+			spdk_json_write_named_object_begin(w, op_names[op]);
+			spdk_json_write_named_array_begin(w, "counts");
+			for (uint32_t b = 0; b < RV_LAT_BUCKETS; b++) {
+				spdk_json_write_uint64(w, __atomic_load_n(&l->counts[b], __ATOMIC_RELAXED));
+			}
+			spdk_json_write_array_end(w);
+			spdk_json_write_named_uint64(w, "sum_us", __atomic_load_n(&l->sum_us, __ATOMIC_RELAXED));
+			spdk_json_write_named_uint64(w, "count", __atomic_load_n(&l->count, __ATOMIC_RELAXED));
+			spdk_json_write_named_uint64(w, "bytes", __atomic_load_n(&l->bytes, __ATOMIC_RELAXED));
+			spdk_json_write_named_uint64(w, "errors", __atomic_load_n(&l->errors, __ATOMIC_RELAXED));
+			spdk_json_write_object_end(w);
+		}
+		spdk_json_write_object_end(w);
+	}
 	{
 		struct nvx_qos_stats qs;
 

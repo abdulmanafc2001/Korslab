@@ -89,6 +89,14 @@ func maxMoving(total int, fraction float64) int {
 	return max(1, int(float64(total)*fraction))
 }
 
+// MaxMoving is maxMoving with the default fraction for fraction <= 0 (metrics).
+func MaxMoving(total int, fraction float64) int {
+	if fraction <= 0 {
+		fraction = DefaultMaxMovingFraction
+	}
+	return maxMoving(total, fraction)
+}
+
 // placementNodes are the nodes PGs should live on: up, admin "in", positive weight. The
 // failure reconciler replaces members by the same rule, so a PG rebuilt after a failure
 // is already on its target. A node that goes down changes only the targets of PGs it is

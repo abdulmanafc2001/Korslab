@@ -68,6 +68,8 @@ connections with deep queues.
 | `build/korslab-agent --snapshot-reap-after 2m` | a snapshot still creating after this long (its owner died) is failed and its pieces cleaned up; the name can be reused |
 | `make e2e-rebalance` (`scripts/test-rebalance.sh`) | five nodes: node add, drain of the Nexus node, weight change and reset under writes, while a monitor checks every PG keeps 2 in-sync copies and the moving cap holds |
 | `make e2e-snapshot` (`scripts/test-snapshot.sh`) | five nodes: crash consistency across a PG boundary, snapshot during a rebuild, a stalled member (degraded snapshot, cleanup, restore repaired to 2 copies), a stalled owner (reaped) |
+| `build/korslab-agent --metrics-addr :9470` | Prometheus metrics at `http://NODE:9470/metrics` (off when empty); see "Monitoring" below |
+| `make e2e-metrics` (`scripts/test-metrics.sh`) | three nodes and a real Prometheus (downloaded once into `.tools/`, or `PROM_BIN`): every agent's exposition parses strictly, I/O shows in byte counters and latency histograms (p99 through `histogram_quantile`), a killed member data plane shows as down with degraded PGs and then rejoins, the cluster reporter fails over, the alert rules pass `promtool` and evaluate |
 | `build/korsctl placement show --size 1TiB [--replicas 3] [--pg-count N]` | dry run of Jump Hash + HRW placement: each PG's nodes and the replicas per node |
 | `build/korsctl rebuild list` | every PG rebuild in the cluster (published by each Nexus node's agent every few seconds): volume, PG, member, target node, copying or queued, percent done, MiB copied, rate and time left; then the total rate and the rebuilds per target node. `rvol info` shows the same for one volume |
 | `make e2e-stripe` (`scripts/test-stripe.sh`) | etcd + five nodes: a 2-copy volume with 8 PGs spreads over at least four nodes (etcd and Nexus agree on each PG's members), data in every segment reads back, online expand keeps 8 PGs, a killed member node is replaced PG by PG, snapshot and restore keep the per-PG layout, delete |
@@ -75,3 +77,30 @@ connections with deep queues.
 | `scripts/demo-cluster.sh start` | local etcd + 6 agents in 3 racks |
 | `make footprint` (`scripts/measure-footprint.sh`) | node resource footprint: three nodes, 8 replicated volumes (`NVOL`), prints each node's hugepage (DPDK heap) use, resident RAM and RAM outside the heap at start, under 4 KiB random write, 128 KiB sequential write, 4 KiB random read and during a rebuild; `DP_MEM` sets `-s`, `DP_EXTRA_ARGS` passes pool sizes; JSON in `build/footprint/footprint.json` |
 | `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`NVX_BENCH_TOOL=fio`, needs hugepages) |
+
+## Monitoring
+
+Start every agent with `--metrics-addr :9470`; Prometheus scrapes `/metrics` (`/healthz`
+answers "ok"). `deploy/monitoring/prometheus-example.yml` is a minimal configuration and
+`deploy/monitoring/korslab-alerts.yml` a set of alert rules (agent or data plane down,
+node down, PGs unavailable or degraded, pool nearly full, failed disk, CRC errors, high
+p99 write latency, a stuck reconcile loop).
+
+| Series | What it tells you |
+|---|---|
+| `korslab_agent_info`, `korslab_agent_etcd_up`, `korslab_dataplane_up` | agent version; whether this scrape could read etcd and the data plane |
+| `korslab_agent_reconcile_{passes,errors}_total`, `..._duration_seconds`, `..._last_success_timestamp_seconds` | per agent loop (`volumes`, `failures`, `rebalance`, `snapshot_reaper`) |
+| `korslab_pool_{capacity,used}_bytes`, `korslab_pool_{reads,writes,crc_errors,...}_total`, `korslab_pool_journal_used_ratio` | the node's pool |
+| `korslab_disk_{capacity,used}_bytes`, `korslab_disk_{read,write}_ios_total`, `korslab_disk_state{state}` | each pool disk |
+| `korslab_local_volume_{size,allocated}_bytes{kind}` | shards, snapshots and plain volumes on the node |
+| `korslab_volume_io_latency_seconds{op}` (histogram), `korslab_volume_io_bytes_total`, `korslab_volume_io_errors_total` | client I/O of each volume whose Nexus runs on the node, as the host sees it (QoS waits included); buckets from 50 us to 5 s |
+| `korslab_volume_member_{writes,ejections,rejoins}_total`, `korslab_volume_rebuild_bytes_total`, `korslab_volume_read_{failovers,repairs}_total`, `korslab_volume_pg_members{state}` | replication health of each Nexus |
+| `korslab_volume_qos_{throttled_ops,wait_seconds}_total`, `korslab_volume_qos_max_*` | QoS limits and how much they delay I/O |
+| `korslab_rebuild_{remaining,total}_bytes`, `korslab_rebuild_bytes_per_second` | each running PG rebuild (volume, PG, member, target) |
+| `korslab_cluster_*` | nodes up and drained, volumes by state, PGs total/degraded/unavailable/rebuilding/moving and the moving limit, snapshots by state; exported by one agent only (the up node with the lowest id, `korslab_cluster_reporter` = 1), so wrap them in `max()` |
+
+Useful queries:
+
+- p99 write latency per volume: `histogram_quantile(0.99, sum by (volume, le) (rate(korslab_volume_io_latency_seconds_bucket{op="write"}[5m])))`
+- write bandwidth per volume: `sum by (volume) (rate(korslab_volume_io_bytes_total{op="write"}[1m]))`
+- rebuild time left: `sum(korslab_rebuild_remaining_bytes) / sum(korslab_rebuild_bytes_per_second)`

@@ -137,6 +137,13 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 	enoent := func() (any, *fakeRPCErr) { return nil, &fakeRPCErr{-2, "No such file or directory"} }
 
 	switch method {
+	case "spdk_get_version":
+		return map[string]any{"version": "fake"}, nil
+	case "nvx_pool_info":
+		return map[string]any{"uuid": "p", "ndisks": 1, "extents_total": 256, "extents_used": 16,
+			"journal_used_blocks": 1, "journal_ring_blocks": 4, "reads": 11, "writes": 22,
+			"disks": []any{map[string]any{"disk_id": 0, "path": "/dev/fake", "tier": "nvme",
+				"extents_total": 256, "extents_used": 16, "state": "active", "read_ios": 5, "write_ios": 6}}}, nil
 	case "nvx_pr_config":
 		return true, nil
 	case "nvx_vol_list":
@@ -260,7 +267,15 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 		}
 		return map[string]any{"generation": r.Generation, "size_mb": r.SizeMB, "frozen": r.Frozen,
 			"fenced": r.Fenced, "etcd": r.Etcd, "encrypted": r.Encrypted, "key_id": r.KeyID,
-			"pgs": fakePGInfo(r.PGs)}, nil
+			"pgs":   fakePGInfo(r.PGs),
+			"stats": map[string]any{"member_writes": 30, "ejections": 1, "rebuild_bytes": 4096},
+			"qos":   map[string]any{"max_iops": r.MaxIOPS, "throttled_ops": 2, "wait_ns": 1500000000},
+			"latency": map[string]any{
+				"bounds_us": []uint64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 5000000},
+				"read":      fakeLat(7, 3),
+				"write":     fakeLat(10, 5),
+				"flush":     fakeLat(1, 0),
+			}}, nil
 	case "nvx_rvol_qos":
 		r, ok := f.rvols[str("name")]
 		if !ok {
@@ -306,6 +321,15 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 	default:
 		return nil, &fakeRPCErr{-38, fmt.Sprintf("unsupported method %s", method)}
 	}
+}
+
+// fakeLat is a latency histogram with n I/Os in the 100-250 us bucket and slow in the
+// above-5 s bucket.
+func fakeLat(n, slow uint64) map[string]any {
+	counts := make([]uint64, 16)
+	counts[2], counts[15] = n, slow
+	return map[string]any{"counts": counts, "sum_us": n*200 + slow*6000000, "count": n + slow,
+		"bytes": (n + slow) * 4096, "errors": 1}
 }
 
 func fakePGInfo(pgs [][]uint32) []any {
@@ -367,4 +391,17 @@ func (f *fakeDP) rvol(name string) (fakeRvol, bool) {
 		return fakeRvol{}, false
 	}
 	return *r, true
+}
+
+// rvolPGMembers lists every member slot of every PG of a running rvol.
+func (f *fakeDP) rvolPGMembers(name string) []uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []uint32
+	if r, ok := f.rvols[name]; ok {
+		for _, ids := range r.PGs {
+			out = append(out, ids...)
+		}
+	}
+	return out
 }

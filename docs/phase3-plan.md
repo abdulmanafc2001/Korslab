@@ -30,7 +30,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 | 3.7 | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | e2e with TLS on all paths |
 | 3.8 | **iSCSI target** | hosts without NVMe/TCP | e2e with an iSCSI initiator |
 | 3.9 | **Async WAL replication** to a second site | 5.11: DR with bounded lag | e2e two-site failover with lag checks |
-| 3.10 | **Prometheus telemetry** for data plane, agents and Nexus counters | observability | scrape tests |
+| 3.10 ✅ | **Prometheus telemetry** for data plane, agents and Nexus counters; client I/O latency histograms in the Nexus; alert rules | observability | Go exposition and scrape tests; `scripts/test-metrics.sh` with a real Prometheus |
 
 ## 3.1 detail: striped volumes
 
@@ -452,3 +452,36 @@ read/write QD1 latency and QD128 IOPS against a Mayastor baseline on identical h
   across PGs); a snapshot while one member is rebuilding excludes it; a stalled member
   data plane gives a degraded snapshot, cleanup and a fully repaired restore; a stalled
   owner agent leads to a reaped snapshot and a reused name.
+
+## 3.10 detail: Prometheus telemetry
+
+- **Agent endpoint.** `korslab-agent --metrics-addr :9470` serves `/metrics` (text format
+  0.0.4) and `/healthz`. No client library: `internal/metrics` builds each scrape from
+  fresh reads, so nothing has to be kept in step with the data plane. Concurrent scrapes
+  within a second share one collection.
+- **Sources.** The agent's own loop counters; `nvx_pool_info` (pool and disks);
+  `nvx_vol_list` (local shards and snapshots, named after their volume); `nvx_rvol_info`
+  for every volume whose Nexus runs on the node (Nexus counters, QoS, member states,
+  rebuild progress); etcd for the cluster view.
+- **Latency.** The Nexus bdev now times every client I/O from submit to completion and
+  keeps a fixed 16-bucket histogram per volume and operation (50 us to 5 s, plus above),
+  with byte and error counters, updated with relaxed atomics because several SPDK threads
+  complete I/O. `nvx_rvol_info` reports them under `latency`.
+- **One cluster reporter.** The `korslab_cluster_*` series are exported only by the up
+  agent with the lowest node id, so they are not multiplied by the number of agents;
+  the others report `korslab_cluster_reporter 0`. When that node goes down the next one
+  takes over within the liveness TTL.
+- **Failure-safe.** A source that cannot be read sets its `*_up` gauge to 0 and its
+  series are left out; a metrics port that cannot be bound is logged and storage keeps
+  running.
+- **Alert rules** in `deploy/monitoring/korslab-alerts.yml`, checked by `promtool` and
+  evaluated by a real Prometheus in the e2e test.
+
+### Verification
+
+- Go: the writer and a strict parser (families together, no duplicates, `_total`
+  counters, cumulative buckets equal to `_count`) and their misuse cases; an agent with a
+  fake data plane served over HTTP: pool, disk, shard, Nexus, latency (cumulative, in
+  seconds) and cluster series, reporter hand-over, no data plane.
+- `scripts/test-metrics.sh` (`make e2e-metrics`): three nodes, a real Prometheus,
+  I/O, a killed member data plane, rejoin, reporter failover and volume delete.

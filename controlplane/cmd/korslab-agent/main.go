@@ -62,6 +62,7 @@ func main() {
 		noRebal    = flag.Bool("no-rebalance", false, "do not move PGs after a node is added, drained or reweighted")
 		snapReap   = flag.Duration("snapshot-reap-after", agent.DefaultSnapshotReapAfter, "fail a snapshot still being created after this long (its owner went away); more than 45s")
 		rebalFrac  = flag.Float64("rebalance-max-moving", cluster.DefaultMaxMovingFraction, "fraction of all PGs in the cluster that may move at once (at least one)")
+		metricsAt  = flag.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. :9470 (empty: off)")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *id)
@@ -108,7 +109,7 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap, *metricsAt)
 		if ctx.Err() != nil {
 			break
 		}
@@ -124,7 +125,8 @@ func main() {
 
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
 	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
-	rebuildQoS, rebuildPar uint32, noAutoMove, noRebal bool, rebalFrac float64, snapReap time.Duration) error {
+	rebuildQoS, rebuildPar uint32, noAutoMove, noRebal bool, rebalFrac float64, snapReap time.Duration,
+	metricsAddr string) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -151,6 +153,7 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 	rctx, rcancel := context.WithCancel(ctx)
 	defer rcancel()
 	errc := make(chan error, 4)
+	var ma *agent.Agent // serves /metrics
 	go func() {
 		err := c.Heartbeat(rctx, n.ID, version, ttl, func() {
 			log.Info("node up", "rack", reg.Rack, "weight_tb", reg.WeightTB, "admin", reg.Admin, "ttl", ttl)
@@ -167,10 +170,22 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
 			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
 			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove,
-			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap}
+			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap, Version: version}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)
+		ma = a
+	}
+	if metricsAddr != "" {
+		if ma == nil { // no --rpc: node and cluster series only
+			ma = &agent.Agent{Node: reg, C: c, Log: log, Version: version, RebalanceMaxMoving: rebalFrac}
+		}
+		// A metrics port that cannot be bound is logged, not fatal: storage keeps running.
+		go func() {
+			if err := ma.ServeMetrics(rctx, metricsAddr); err != nil {
+				log.Error("metrics server", "addr", metricsAddr, "err", err)
+			}
+		}()
 	}
 	if inv != nil {
 		i := *inv
