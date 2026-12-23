@@ -15,6 +15,7 @@ import (
 
 	"korslab/controlplane/internal/agent"
 	"korslab/controlplane/internal/cluster"
+	"korslab/controlplane/internal/kube"
 	"korslab/controlplane/internal/placement"
 	"korslab/controlplane/internal/schema"
 )
@@ -28,6 +29,9 @@ type Controller struct {
 	Timeout      time.Duration // how long create/expand/snapshot waits for agents (default 2 min)
 	Poll         time.Duration // polling interval (default 200 ms)
 	MaxSizeBytes uint64        // optional cap; 0 = no cap beyond data plane
+	// Kube manages the Service of each shared (NFS) volume (Phase 3.5); nil: no
+	// Kubernetes, nodes mount the gateway address from etcd.
+	Kube *kube.Client
 }
 
 func (c *Controller) nqn() string {
@@ -169,6 +173,9 @@ func snapshotFsfreeze(params map[string]string) (bool, error) {
 func csiVolume(v schema.Volume, source *csi.VolumeContentSource) *csi.Volume {
 	out := &csi.Volume{VolumeId: v.UUID, CapacityBytes: int64(v.SizeBytes),
 		VolumeContext: map[string]string{"name": v.Name}}
+	if v.NFS != nil {
+		out.VolumeContext["nfs"] = "true"
+	}
 	if source != nil {
 		out.ContentSource = source
 	} else if v.SourceSnapshot != "" {
@@ -203,6 +210,10 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		return nil, err
 	}
 	pgCount, err := pgCountParam(req.GetParameters())
+	if err != nil {
+		return nil, err
+	}
+	shared, sharedFS, err := sharedRequest(req.GetVolumeCapabilities(), req.GetParameters())
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +255,7 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		}
 	}
 	if existing, err := c.C.GetVolume(ctx, req.GetName()); err == nil {
-		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, req.GetVolumeContentSource())
+		return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, shared, req.GetVolumeContentSource())
 	} else if !errors.Is(err, cluster.ErrNotFound) {
 		return nil, mapErr(err, "get volume")
 	}
@@ -255,17 +266,24 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// A StorageClass serves every size: its pg_count is a minimum, never below the default.
 		pgCount = max(pgCount, placement.PGCount(size))
 	}
-	v, err := c.C.CreateVolume(ctx, cluster.CreateVolumeOpts{
+	if shared && sharedFS == schema.FSXFS && size < cluster.MinXFSBytes {
+		return nil, status.Error(codes.OutOfRange, "an xfs shared volume needs at least 300 MiB")
+	}
+	opts := cluster.CreateVolumeOpts{
 		Name: req.GetName(), SizeBytes: size, Replicas: replicas, SourceSnapshot: srcSnapUUID, QoS: qos,
 		Encrypted: wantEncrypted, PGCount: pgCount,
-	})
+	}
+	if shared {
+		opts.NFS = &cluster.NFSOpts{FSType: sharedFS}
+	}
+	v, err := c.C.CreateVolume(ctx, opts)
 	if err != nil {
 		if errors.Is(err, cluster.ErrExists) {
 			existing, gerr := c.C.GetVolume(ctx, req.GetName())
 			if gerr != nil {
 				return nil, mapErr(gerr, "get volume")
 			}
-			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, req.GetVolumeContentSource())
+			return c.existingCreateVolume(ctx, existing, size, srcSnapUUID, qos, wantEncrypted, shared, req.GetVolumeContentSource())
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
@@ -276,13 +294,19 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if err != nil {
 		return nil, err
 	}
+	if _, err := c.ensureService(ctx, v); err != nil {
+		return nil, err
+	}
 	c.log().Info("CSI volume created", "volume", v.Name, "uuid", v.UUID, "size_bytes", v.SizeBytes,
 		"replicas", v.Replicas, "snapshot", srcSnapUUID, "encrypted", v.Encrypted)
 	return &csi.CreateVolumeResponse{Volume: csiVolume(v, req.GetVolumeContentSource())}, nil
 }
 
 func (c *Controller) existingCreateVolume(ctx context.Context, st cluster.VolumeState, size uint64, srcSnapUUID string,
-	qos schema.QoS, encrypted bool, source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
+	qos schema.QoS, encrypted, shared bool, source *csi.VolumeContentSource) (*csi.CreateVolumeResponse, error) {
+	if (st.NFS != nil) != shared {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with a different access type (shared: %t)", st.Name, st.NFS != nil)
+	}
 	if st.SizeBytes != size {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with size %d (requested %d)", st.Name, st.SizeBytes, size)
 	}
@@ -300,6 +324,9 @@ func (c *Controller) existingCreateVolume(ctx context.Context, st cluster.Volume
 	}
 	v, err := c.waitVolumeReady(ctx, st.UUID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := c.ensureService(ctx, v); err != nil {
 		return nil, err
 	}
 	if source == nil && v.SourceSnapshot != "" {
@@ -320,7 +347,14 @@ func (c *Controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 		}
 		return nil, mapErr(err, "get volume")
 	}
-	if _, err := c.C.DeleteVolume(ctx, req.GetVolumeId()); err != nil {
+	v, err := c.C.DeleteVolume(ctx, req.GetVolumeId())
+	if err == nil && v.NFS != nil && c.Kube != nil {
+		if kerr := c.Kube.Delete(ctx, v.UUID); kerr != nil {
+			// The endpoint sync removes it later; the volume is going away either way.
+			c.log().Warn("delete the Service of a shared volume", "volume", v.Name, "err", kerr)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, cluster.ErrNotFound) {
 			return &csi.DeleteVolumeResponse{}, nil
 		}
@@ -341,18 +375,21 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if vc == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume_capability is required")
 	}
-	if err := validateAccessMode(vc); err != nil {
-		return nil, err
-	}
 	st, err := c.C.GetVolume(ctx, req.GetVolumeId())
 	if err != nil {
 		return nil, mapErr(err, "get volume")
+	}
+	if err := validateAccess(vc, st.NFS != nil); err != nil {
+		return nil, err
 	}
 	if st.State == schema.VolDeleting {
 		return nil, status.Error(codes.FailedPrecondition, "volume is being deleted")
 	}
 	if st.State != schema.VolReady || !st.Initialized {
 		return nil, status.Error(codes.FailedPrecondition, "volume is not ready")
+	}
+	if st.NFS != nil {
+		return c.nfsPublish(ctx, st, req.GetNodeId())
 	}
 	hostNQN := HostNQN(req.GetNodeId())
 	v, err := c.C.AttachVolume(ctx, st.UUID, req.GetNodeId(), hostNQN)
@@ -390,10 +427,38 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	return &csi.ControllerPublishVolumeResponse{PublishContext: pc}, nil
 }
 
-func validateAccessMode(vc *csi.VolumeCapability) error {
+func validateAccessMode(vc *csi.VolumeCapability) error { return validateAccess(vc, false) }
+
+// multiNode reports whether an access mode lets several nodes use the volume (RWX/ROX):
+// only shared (NFS) volumes serve those (Phase 3.5).
+func multiNode(vc *csi.VolumeCapability) bool {
+	switch vc.GetAccessMode().GetMode() {
+	case csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER:
+		return true
+	}
+	return false
+}
+
+// validateAccess checks a capability for a block (shared false) or shared NFS volume.
+// A shared volume serves every access mode, as a file system only.
+func validateAccess(vc *csi.VolumeCapability, shared bool) error {
 	am := vc.GetAccessMode()
 	if am == nil {
 		return status.Error(codes.InvalidArgument, "volume_capability.access_mode is required")
+	}
+	if shared {
+		if vc.GetBlock() != nil {
+			return status.Error(codes.InvalidArgument, "a shared (NFS) volume is a file system: block access is not supported")
+		}
+		if vc.GetMount() == nil {
+			return status.Error(codes.InvalidArgument, "volume_capability needs mount access")
+		}
+		if am.Mode == csi.VolumeCapability_AccessMode_UNKNOWN {
+			return status.Error(codes.InvalidArgument, "access mode is unknown")
+		}
+		return nil
 	}
 	switch am.Mode {
 	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
@@ -402,7 +467,7 @@ func validateAccessMode(vc *csi.VolumeCapability) error {
 		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
 		return nil
 	default:
-		return status.Errorf(codes.InvalidArgument, "access mode %v is not supported (RWO only)", am.Mode)
+		return status.Errorf(codes.InvalidArgument, "access mode %v needs a shared volume (RWX: mount access, served over NFS)", am.Mode)
 	}
 }
 
@@ -437,6 +502,9 @@ func (c *Controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 	}
 	if size < st.SizeBytes {
 		return nil, status.Errorf(codes.InvalidArgument, "shrinking volume %s from %d to %d is not supported", st.Name, st.SizeBytes, size)
+	}
+	if st.NFS != nil && size != st.SizeBytes {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s: %v", st.Name, cluster.ErrNFSExpand)
 	}
 	if size == st.SizeBytes && (st.AppliedSizeBytes == 0 || st.AppliedSizeBytes >= size) {
 		return &csi.ControllerExpandVolumeResponse{CapacityBytes: int64(st.SizeBytes), NodeExpansionRequired: true}, nil
@@ -664,17 +732,22 @@ func (c *Controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	if _, err := c.C.GetVolume(ctx, req.GetVolumeId()); err != nil {
+	st, err := c.C.GetVolume(ctx, req.GetVolumeId())
+	if err != nil {
 		return nil, mapErr(err, "get volume")
 	}
 	var conf []*csi.VolumeCapability
 	for _, vc := range req.GetVolumeCapabilities() {
-		if validateAccessMode(vc) == nil {
+		if validateAccess(vc, st.NFS != nil) == nil {
 			conf = append(conf, vc)
 		}
 	}
 	if len(conf) == 0 {
-		return &csi.ValidateVolumeCapabilitiesResponse{Message: "only RWO access modes are supported"}, nil
+		msg := "only RWO access modes are supported by a block volume"
+		if st.NFS != nil {
+			msg = "a shared volume supports mount access only"
+		}
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: msg}, nil
 	}
 	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
 		VolumeContext:      req.GetVolumeContext(),
@@ -724,7 +797,7 @@ func mapErr(err error, what string) error {
 		return status.Errorf(codes.NotFound, "%s: %v", what, err)
 	case errors.Is(err, cluster.ErrExists):
 		return status.Errorf(codes.AlreadyExists, "%s: %v", what, err)
-	case errors.Is(err, cluster.ErrAttached):
+	case errors.Is(err, cluster.ErrAttached), errors.Is(err, cluster.ErrNFSExpand), errors.Is(err, cluster.ErrNFSAttach):
 		return status.Errorf(codes.FailedPrecondition, "%s: %v", what, err)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return status.FromContextError(err).Err()

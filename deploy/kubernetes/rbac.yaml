@@ -49,3 +49,35 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: korslab-csi-controller
+---
+# Shared (RWX) volumes: one Service and EndpointSlice each, in this namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: korslab-csi-controller-nfs
+  namespace: korslab-system
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # Endpoints that are not pods need this on some distributions (OpenShift).
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices/restricted"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: korslab-csi-controller-nfs
+  namespace: korslab-system
+subjects:
+  - kind: ServiceAccount
+    name: korslab-csi-controller
+    namespace: korslab-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: korslab-csi-controller-nfs

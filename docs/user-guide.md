@@ -78,6 +78,34 @@ connections with deep queues.
 | `make footprint` (`scripts/measure-footprint.sh`) | node resource footprint: three nodes, 8 replicated volumes (`NVOL`), prints each node's hugepage (DPDK heap) use, resident RAM and RAM outside the heap at start, under 4 KiB random write, 128 KiB sequential write, 4 KiB random read and during a rebuild; `DP_MEM` sets `-s`, `DP_EXTRA_ARGS` passes pool sizes; JSON in `build/footprint/footprint.json` |
 | `scripts/bench.sh` | benchmarks: bdevperf (dev) or fio (`NVX_BENCH_TOOL=fio`, needs hugepages) |
 
+## Shared volumes (RWX)
+
+A shared volume is a file system that many hosts mount at once over NFSv4.1. The storage
+node that runs the volume also runs its NFS server; if that node fails, another one takes
+over and the clients continue.
+
+Storage nodes need the `nbd` kernel module (`modprobe nbd nbds_max=256`), the packages
+`nfs-ganesha`, `nfs-ganesha-vfs`, `e2fsprogs` and `xfsprogs`, `korslab-agent` running as
+root, and TCP ports 20490-29999 reachable from the clients.
+
+In Kubernetes, use a `ReadWriteMany` claim
+([example](../deploy/kubernetes/README.md#shared-volumes-readwritemany)). Without it:
+
+```sh
+korsctl rvol create --name team --size 100GiB --nfs            # --fs xfs for xfs
+korsctl nfs list                                               # gateway address and state
+mount -t nfs4 -o vers=4.1,hard,port=20490 10.0.0.11:/share /mnt/team
+```
+
+- After a failover the address in `korsctl nfs list` is another node's: mount that one, or
+  put a virtual IP or TCP proxy in front. In Kubernetes this is automatic.
+- `korsctl rvol move NAME --to NODE` moves the server for maintenance.
+- Agent flags: `--nfs-dir` (mounts, configs and logs, `/var/lib/korslab/nfs`), `--nfs-bind`,
+  `--nfs-grace` (how long clients may reclaim locks after a failover; new opens wait for
+  it), `--nfs-ganesha`.
+- The size is fixed; an xfs share needs at least 300 MiB. Snapshots and restores work as
+  for other volumes.
+
 ## Monitoring
 
 Start every agent with `--metrics-addr :9470`; Prometheus scrapes `/metrics` (`/healthz`

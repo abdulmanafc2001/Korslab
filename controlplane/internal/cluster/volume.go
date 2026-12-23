@@ -102,6 +102,9 @@ type CreateVolumeOpts struct {
 	// count up to 256. More PGs stripe a small volume over more nodes. 0: the default.
 	// Not allowed with SourceSnapshot (a restore keeps the snapshot's layout).
 	PGCount uint32
+	// NFS makes a shared (RWX) volume served by an NFS gateway (Phase 3.5). A restore
+	// from a snapshot is marked formatted: it is never formatted over.
+	NFS *NFSOpts
 }
 
 // NewUUID returns a random RFC 4122 version 4 UUID.
@@ -131,6 +134,14 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	}
 	if err := o.QoS.Validate(); err != nil {
 		return schema.Volume{}, err
+	}
+	var nfsType string
+	if o.NFS != nil {
+		t, err := o.NFS.fsType(o.SizeBytes)
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		nfsType = t
 	}
 	if o.UUID == "" {
 		o.UUID = NewUUID()
@@ -318,14 +329,49 @@ func (c *Client) CreateVolume(ctx context.Context, o CreateVolumeOpts) (schema.V
 	} else if encrypted {
 		cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(schema.KeyRecordKey(lineageID)), ">", 0))
 	}
-	txn, err := c.etcd.Txn(ctx).If(cmps...).Then(ops...).Commit()
+	if o.NFS == nil {
+		txn, err := c.etcd.Txn(ctx).If(cmps...).Then(ops...).Commit()
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		if !txn.Succeeded {
+			return schema.Volume{}, fmt.Errorf("%q: %w", v.Name, ErrExists)
+		}
+		return v, nil
+	}
+	// A shared volume reserves its gateway port in the same transaction; a port taken by
+	// a racing create fails only the port compare, and the next free port is tried.
+	used, err := c.usedNFSPorts(ctx)
 	if err != nil {
 		return schema.Volume{}, err
 	}
-	if !txn.Succeeded {
-		return schema.Volume{}, fmt.Errorf("%q: %w", v.Name, ErrExists)
+	skip := map[int]bool{}
+	for {
+		port, err := freeNFSPort(used, skip)
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		v.NFS = &schema.NFSShare{FSType: nfsType, Port: port, Formatted: snap != nil}
+		vops := slices.Clone(ops)
+		vops[1] = clientv3.OpPut(schema.VolumeKey(v.UUID), mustJSON(v))
+		vops = append(vops, clientv3.OpPut(schema.NFSPortKey(port), v.UUID))
+		pcmp := clientv3.Compare(clientv3.CreateRevision(schema.NFSPortKey(port)), "=", 0)
+		txn, err := c.etcd.Txn(ctx).If(append(slices.Clone(cmps), pcmp)...).Then(vops...).Commit()
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		if txn.Succeeded {
+			return v, nil
+		}
+		n, err := c.etcd.Get(ctx, schema.NameKey(v.Name), clientv3.WithCountOnly())
+		if err != nil {
+			return schema.Volume{}, err
+		}
+		if n.Count > 0 {
+			return schema.Volume{}, fmt.Errorf("%q: %w", v.Name, ErrExists)
+		}
+		skip[port] = true
 	}
-	return v, nil
 }
 
 // VolumeState is a volume with its PG and shard records, read at one revision.
@@ -514,6 +560,9 @@ func (c *Client) AttachVolume(ctx context.Context, ref, node, hostNQN string) (s
 		if v.State != schema.VolReady || !v.Initialized {
 			return fmt.Errorf("volume %s is not ready", v.Name)
 		}
+		if v.NFS != nil {
+			return fmt.Errorf("volume %s: %w", v.Name, ErrNFSAttach)
+		}
 		if v.AttachedNode != "" && v.AttachedNode != node {
 			return fmt.Errorf("volume %s is attached to %s: %w", v.Name, v.AttachedNode, ErrAttached)
 		}
@@ -558,6 +607,9 @@ func (c *Client) ExpandVolume(ctx context.Context, ref string, size uint64) (sch
 	}
 	if size == s.SizeBytes {
 		return s.Volume, nil
+	}
+	if s.NFS != nil {
+		return schema.Volume{}, fmt.Errorf("volume %s: %w", s.Name, ErrNFSExpand)
 	}
 	return c.expandVolume(ctx, s.UUID, size)
 }
@@ -809,6 +861,8 @@ func (c *Client) finishDelete(ctx context.Context, uuid string) error {
 		clientv3.OpDelete(schema.PGsPrefix(uuid), clientv3.WithPrefix()),
 		clientv3.OpDelete(schema.QoSLeaseKey(uuid)),
 		clientv3.OpDelete(schema.VolumeRebuildsPrefix(uuid), clientv3.WithPrefix()),
+		clientv3.OpDelete(schema.NFSKey(uuid)),
+		nfsPortDelete(&v),
 	).Commit()
 	if err != nil || !txn.Succeeded {
 		return err
@@ -858,4 +912,12 @@ func mustJSON(v any) string {
 		panic(err)
 	}
 	return string(b)
+}
+
+// nfsPortDelete frees a shared volume's gateway port (a no-op delete for other volumes).
+func nfsPortDelete(v *schema.Volume) clientv3.Op {
+	if v.NFS == nil || v.NFS.Port == 0 {
+		return clientv3.OpDelete(schema.NFSPortKey(0))
+	}
+	return clientv3.OpDelete(schema.NFSPortKey(v.NFS.Port))
 }

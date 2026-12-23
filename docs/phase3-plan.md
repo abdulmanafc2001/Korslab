@@ -25,7 +25,7 @@ on dev-22 with two full suite runs, and is committed on its own.
 | 3.3 ✅ | **Make-before-break rebalancer**: on node add, drain and weight change, recompute HRW, add the new member as pending, rebuild, enter in-sync, then drop the displaced member; at most 5% of PGs moving cluster-wide; per-node inbound/outbound limits; `korsctl rebalance status` and `korsctl node weight` | 5.9: redundancy never drops below R while data moves | Go tests on move plans, throttles and move failures; C Nexus retire test; `scripts/test-rebalance.sh` adds, drains and reweights nodes under I/O |
 | 3.3a | **PG split of grown striped volumes**: raise `pg_count` of a volume that grew by copying the segments Jump Hash moves to the new PGs first, then switching the layout | a grown volume spreads over more nodes without a window where a read reaches a node without the data | C Nexus layout-switch tests; e2e expand then split under I/O |
 | 3.4 ✅ | **Distributed snapshot hardening**: per-PG snapshot layout taken from the frozen in-sync sets, partial failure gives a degraded snapshot plus cleanup on the failed nodes, owner loss is reaped, a snapshot taken while a PG is rebuilding skips the rebuilding member | 5.10: crash-consistent across all PGs | Go barrier/partial/reaper tests; `scripts/test-snapshot.sh`: writer across a PG boundary, snapshot during rebuild, a stalled member, a lost owner |
-| 3.5 | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | e2e: two clients, gateway failover |
+| 3.5 ✅ | **HA NFS-Ganesha gateway (RWX)**: active-passive NFSv4.1/4.2 over a replicated block volume, CSI RWX | shared file access with failover | `scripts/test-nfs.sh`: two clients, gateway failover under a locked writer |
 | 3.6 | **NVMe-oF over RDMA** for Nexus front end and replica paths | low-latency transport | RDMA-capable nodes required (not dev-22 today) |
 | 3.7 | **TLS 1.3 PSK on NVMe/TCP** | encrypted transport, per-host keys | e2e with TLS on all paths |
 | 3.8 | **iSCSI target** | hosts without NVMe/TCP | e2e with an iSCSI initiator |
@@ -452,6 +452,59 @@ read/write QD1 latency and QD128 IOPS against a Mayastor baseline on identical h
   across PGs); a snapshot while one member is rebuilding excludes it; a stalled member
   data plane gives a degraded snapshot, cleanup and a fully repaired restore; a stalled
   owner agent leads to a reaped snapshot and a reused name.
+
+## 3.5 detail: shared (RWX) volumes over NFS
+
+A shared volume is an ordinary replicated volume whose Nexus node also serves it:
+
+```
+shards <- Nexus -> /dev/nbdN -> ext4 or xfs -> NFS-Ganesha -> Service -> clients (NFSv4.1)
+```
+
+- **The gateway follows the Nexus.** There is no second election: the agent of the Nexus
+  node starts the block device (SPDK NBD, no network hop), makes the file system once,
+  mounts it and runs one NFS-Ganesha per volume on a port reserved for the volume in the
+  whole cluster (20490-29999). Failover, planned moves and fencing are those of the Nexus:
+  an old gateway that lives on cannot write, its reservations are gone.
+- **Never formatted twice.** The volume record remembers that the file system exists. Before
+  the only `mkfs`, `blkid -p` must find nothing at all on the device; any other signature
+  stops the gateway with an error.
+- **Client state moves with the data.** Ganesha's recovery records are on the volume, so
+  the next gateway knows the clients and lets them reclaim opens and locks in its grace
+  period (`--nfs-grace`, 30 s).
+- **A fixed address in Kubernetes.** Each shared volume has a Service without a selector;
+  the CSI controller keeps its EndpointSlice on the gateway published in etcd (written in a
+  transaction that checks the Nexus node and generation, so a stale gateway cannot publish).
+  Clients use hard mounts: they wait during a failover and go on.
+- **Planned moves wait for the old gateway.** The new Nexus node starts only after the old
+  node's agent has stopped NFS-Ganesha, unmounted and removed its record (at most 40 s, and
+  not at all when the old node is down). Starting earlier would fence a gateway that still
+  answers clients, and they would see I/O errors.
+- **The data plane dies alone:** the agent holds a connection to it and kills NFS-Ganesha
+  the moment it ends, so that clients wait instead of getting errors from a dead disk.
+
+### Known limits
+
+- One gateway serves a volume (active-passive); throughput is that of one node.
+- The size of a shared volume is fixed; `nfs` volumes refuse expansion.
+- An I/O error can still reach an application if the data plane dies while NFS-Ganesha is
+  in the middle of a write; data it was told is safe is safe.
+- Without Kubernetes clients mount the gateway address itself (`korsctl nfs list`) and must
+  mount the new one after a failover, unless a virtual IP or proxy is put in front.
+- If a volume's record disappears while an agent is down, that node's stale mount has to be
+  removed by hand.
+- The Service and EndpointSlice handling is tested against a fake API server, not yet a
+  real cluster; that is part of 3.2b.
+
+### Verification
+
+- Go: port reservation under racing creates, stale gateway records, format-once and foreign
+  signatures, teardown order, remount after a data plane restart, Services, endpoints and
+  their clean-up, and the CSI node's mounts.
+- `scripts/test-nfs.sh` (`make e2e-nfs`; needs root and the `nbd` module): two CSI node
+  plugins as NFS clients through a proxy that acts like kube-proxy, ext4 and xfs: shared
+  files and locks, node failure, planned move, NFS-Ganesha crash and data plane crash under
+  a locked writer that fsyncs every record, snapshot and restore, clean delete.
 
 ## 3.10 detail: Prometheus telemetry
 

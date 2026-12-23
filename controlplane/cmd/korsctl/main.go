@@ -52,11 +52,14 @@ commands:
 
   rvol create --name NAME --size SIZE [--replicas N] [--nexus NODE] [--pg-count N]
               [--encrypted] [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
-              [--snapshot SNAP]
+              [--snapshot SNAP] [--nfs [--fs ext4|xfs]]
                                create a replicated volume in etcd: each PG placed on its own
                                nodes with HRW (one per rack, striped over up to 16 nodes);
                                --snapshot restores a snapshot's layout and data. The agents
-                               build shards and start the Nexus
+                               build shards and start the Nexus. --nfs: a shared (RWX)
+                               volume served over NFSv4.1 by a gateway on its Nexus node
+  nfs list                     shared volumes: gateway node, address, state; clients mount
+                               <address>:/share (NFSv4.1, port from the address)
   rvol list                    replicated volumes: state, generation, nexus node, in sync
   rvol info NAME|UUID          members, shards and per-PG in-sync sets
   rvol qos NAME|UUID [--max-iops N] [--max-bw-mbps N] [--burst-iops N]
@@ -190,6 +193,8 @@ func main() {
 		err = rebalanceStatus(ctx, c, *jsonOut, args[2:])
 	case "placement show":
 		err = placementShow(ctx, c, args[2:])
+	case "nfs list":
+		err = nfsList(ctx, c, *jsonOut)
 	case "rebuild list":
 		err = rebuildList(ctx, c, *jsonOut)
 	case "rvol create":

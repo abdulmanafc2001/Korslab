@@ -77,6 +77,15 @@ type Agent struct {
 
 	Version string     // agent build, for korslab_agent_info (3.10)
 	stats   agentStats // reconcile loop counters for /metrics (3.10)
+
+	// NFS gateways of shared volumes (3.5).
+	NFSDir      string        // mount points, Ganesha configs and pid files (default /var/lib/korslab/nfs)
+	Ganesha     string        // NFS-Ganesha binary (default ganesha.nfsd)
+	NFSGrace    time.Duration // NFSv4 grace period after a gateway (re)start (default 30 s)
+	NFSBind     string        // address gateways serve on (default: the host of Node.Addr)
+	Host        Host          // host commands; nil = the real host
+	gwPublished map[string]schema.NFSGateway
+	handoff     map[string]time.Time // shared volumes waiting for their old gateway, since when
 }
 
 type rbPublish struct {
@@ -202,6 +211,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		})
 	}()
+	go a.guardGateways(wctx)
 	every := a.Resync
 	if every <= 0 {
 		every = 5 * time.Second
@@ -241,6 +251,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err != nil {
 			a.Log.Warn("reconcile", "err", err)
 		}
+		if a.gatewayStarting() { // look again soon: clients wait for it
+			time.AfterFunc(500*time.Millisecond, func() {
+				select {
+				case kick <- struct{}{}:
+				default:
+				}
+			})
+		}
 		reap := a.SnapshotReapAfter
 		if reap <= 0 {
 			reap = DefaultSnapshotReapAfter
@@ -278,10 +296,12 @@ type subsystemInfo struct {
 
 // local is the data plane's state, read once per pass.
 type local struct {
-	dp    *dataplane.Client
-	vols  map[string]dataplane.Volume // nvx_vol objects by name
-	subs  map[string]subsystemInfo    // exported subsystem NQNs
-	tcpOK bool
+	dp     *dataplane.Client
+	vols   map[string]dataplane.Volume // nvx_vol objects by name
+	subs   map[string]subsystemInfo    // exported subsystem NQNs
+	tcpOK  bool
+	nbds   map[string]string // NBD device by bdev (3.5 gateways)
+	mounts map[string]string // gateway mount point -> source device
 }
 
 func (l *local) hasVol(name string) bool { _, ok := l.vols[name]; return ok }
@@ -378,6 +398,7 @@ func (a *Agent) readLocal(dp *dataplane.Client) (*local, error) {
 	for _, t := range tr {
 		l.tcpOK = l.tcpOK || strings.EqualFold(t.Trtype, "TCP")
 	}
+	a.readGatewayLocal(l)
 	return l, nil
 }
 
@@ -405,6 +426,12 @@ func (a *Agent) reconcileVolume(ctx context.Context, l *local, v schema.Volume) 
 		// shards are reserved by the new one, so it cannot do harm; free it.
 		if err := a.stopNexus(l, v); err != nil {
 			return fmt.Errorf("stale nexus: %w", err)
+		}
+		if v.NFS != nil {
+			delete(a.handoff, v.UUID)
+			if err := a.C.ReleaseNFSGateway(ctx, v.UUID, a.Node.ID); err != nil {
+				return fmt.Errorf("release nfs gateway: %w", err)
+			}
 		}
 		a.qosForget(v.UUID)
 	}
@@ -1041,6 +1068,12 @@ func (a *Agent) rvol(l *local, name string) (*rvolInfo, error) {
 }
 
 func (a *Agent) stopNexus(l *local, v schema.Volume) error {
+	if v.NFS != nil {
+		// The gateway uses the Nexus: tear it down first (3.5).
+		if err := a.stopGateway(l, v); err != nil {
+			return fmt.Errorf("nfs gateway: %w", err)
+		}
+	}
 	if err := a.unexport(l, a.VolumeNQN(v.Name)); err != nil {
 		return err
 	}
@@ -1087,6 +1120,14 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			}
 			if err := a.publishRebuilds(ctx, v, &s, ri); err != nil {
 				a.Log.Warn("publish rebuild progress", "volume", v.Name, "err", err)
+			}
+			if v.NFS != nil {
+				// A shared volume is never exported as a block device: its file system is
+				// mounted by the gateway, and a second writer would corrupt it.
+				if err := a.unexport(l, a.VolumeNQN(v.Name)); err != nil {
+					return err
+				}
+				return a.ensureGateway(ctx, l, v)
 			}
 			if err := a.exportVolume(l, v); err != nil {
 				return err
@@ -1146,6 +1187,11 @@ func (a *Agent) ensureNexus(ctx context.Context, l *local, v schema.Volume) erro
 			return fmt.Errorf("member %d on %s: %w", m.ID, m.Node, err)
 		}
 		members = append(members, map[string]any{"id": m.ID, "trid": trid})
+	}
+	if v.NFS != nil {
+		if wait, err := a.awaitHandoff(ctx, v, nodes); err != nil || wait {
+			return err
+		}
 	}
 	cv, err := a.C.ClaimNexus(ctx, v.UUID, a.Node.ID)
 	if err != nil {

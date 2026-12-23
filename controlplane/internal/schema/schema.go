@@ -115,7 +115,61 @@ type Volume struct {
 	// every snapshot taken from them and every volume restored from those snapshots.
 	Encrypted bool   `json:"encrypted,omitempty"`
 	LineageID string `json:"lineage_id,omitempty"`
+
+	// NFS (Phase 3.5) makes this a shared (RWX) volume: the node running its Nexus also
+	// runs its NFS gateway (a file system on the volume, exported by NFS-Ganesha).
+	NFS *NFSShare `json:"nfs,omitempty"`
 }
+
+// NFS file systems a shared volume can be formatted with.
+const (
+	FSExt4 = "ext4"
+	FSXFS  = "xfs"
+)
+
+// NFSShare is a shared volume's gateway configuration.
+type NFSShare struct {
+	FSType string `json:"fs_type"` // ext4 or xfs
+	// Port is the gateway's NFS port, unique in the cluster (reserved by NFSPortKey), so
+	// any node can serve any share without a clash.
+	Port int `json:"port"`
+	// Formatted is set once the file system exists (or the volume was restored from a
+	// snapshot of a shared volume): a gateway never formats a volume marked formatted.
+	Formatted bool `json:"formatted,omitempty"`
+}
+
+// NFS gateway states.
+const (
+	NFSStarting = "starting" // attaching, mounting, starting NFS-Ganesha
+	NFSServing  = "serving"  // the export answers on Addr
+	NFSFailed   = "failed"   // the last start failed; Error says why, the agent retries
+)
+
+// NFSGateway is /korslab/v1/nfs/<uuid>: where a shared volume is served now, written by
+// the agent of its Nexus node. Clients (and the CSI controller's Service endpoints)
+// follow Addr.
+type NFSGateway struct {
+	Node       string    `json:"node"`
+	Addr       string    `json:"addr"` // host:port of the NFS server
+	Generation uint64    `json:"generation"`
+	State      string    `json:"state"`
+	Error      string    `json:"error,omitempty"`
+	Since      time.Time `json:"since"`
+}
+
+func NFSPrefix() string          { return Prefix + "/nfs/" }
+func NFSKey(uuid string) string  { return NFSPrefix() + uuid }
+func NFSPortsPrefix() string     { return Prefix + "/nfsports/" }
+func NFSPortKey(port int) string { return fmt.Sprintf("%s%d", NFSPortsPrefix(), port) }
+
+// NFSPseudoPath is the path clients mount from a gateway: <addr>:/share.
+const NFSPseudoPath = "/share"
+
+// NFS port range for gateways: a new share takes the first free port.
+const (
+	NFSPortMin = 20490
+	NFSPortMax = 29999
+)
 
 // QoS is the rate-limit configuration of a volume.
 type QoS struct {

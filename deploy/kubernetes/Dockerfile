@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/korslab-csi ./cmd/
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates e2fsprogs nvme-cli util-linux xfsprogs \
+        ca-certificates e2fsprogs nfs-common nvme-cli util-linux xfsprogs \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/korslab-csi /usr/local/bin/korslab-csi
 ENTRYPOINT ["/usr/local/bin/korslab-csi"]

@@ -194,8 +194,9 @@ type nodeState struct {
 	SubNQN      string `json:"subnqn"`
 	HostNQN     string `json:"hostnqn"`
 	StagingPath string `json:"staging_path"`
-	Mode        string `json:"mode"` // filesystem or block
+	Mode        string `json:"mode"` // filesystem, block or nfs
 	FSType      string `json:"fs_type,omitempty"`
+	NFSSource   string `json:"nfs_source,omitempty"` // server:/share (mode nfs)
 }
 
 func (n *Node) statePath(volumeID string) string {
@@ -267,6 +268,9 @@ func (n *Node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequ
 		return nil, status.Error(codes.InvalidArgument, "volume_id and staging_target_path are required")
 	}
 	pc := req.GetPublishContext()
+	if pc[pcNFSServer] != "" {
+		return n.nfsStage(ctx, req)
+	}
 	if pc["traddr"] == "" || pc["trsvcid"] == "" || pc["subnqn"] == "" {
 		return nil, status.Error(codes.InvalidArgument, "publish_context needs traddr, trsvcid and subnqn")
 	}
@@ -484,19 +488,22 @@ func (n *Node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolume
 	if vc == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume_capability is required")
 	}
-	if err := validateAccessMode(vc); err != nil {
-		return nil, err
-	}
-	mode, _, _, err := capabilityFormat(vc)
-	if err != nil {
-		return nil, err
-	}
 	st, err := n.readState(req.GetVolumeId())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "read node state: %v", err)
 	}
 	if st == nil {
 		return nil, status.Error(codes.FailedPrecondition, "volume is not staged")
+	}
+	if err := validateAccess(vc, st.Mode == "nfs"); err != nil {
+		return nil, err
+	}
+	mode, _, _, err := capabilityFormat(vc)
+	if err != nil && st.Mode != "nfs" {
+		return nil, err
+	}
+	if st.Mode == "nfs" {
+		mode = "nfs" // a file system mount of the share: bind the staging mount
 	}
 	if st.Mode != mode {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume is staged as %s, request wants %s", st.Mode, mode)
@@ -584,7 +591,7 @@ func (n *Node) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolume
 		}
 		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
-	if st.Mode == "filesystem" {
+	if st.Mode == "filesystem" || st.Mode == "nfs" {
 		if err := n.mounter().Unmount(ctx, st.StagingPath); err != nil {
 			return nil, status.Errorf(codes.Internal, "unmount %s: %v", st.StagingPath, err)
 		}
@@ -618,6 +625,9 @@ func (n *Node) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRe
 	}
 	if st == nil {
 		return nil, status.Error(codes.FailedPrecondition, "volume is not staged")
+	}
+	if st.Mode == "nfs" {
+		return &csi.NodeExpandVolumeResponse{}, nil // nothing to grow on a client
 	}
 	rescan := st.Controller
 	if rescan == "" {

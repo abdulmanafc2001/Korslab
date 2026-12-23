@@ -28,6 +28,8 @@ func parseRvolCreate(args []string) (cluster.CreateVolumeOpts, error) {
 	encrypted := fs.Bool("encrypted", false, "encrypt data at rest (requires --kek-file on create)")
 	snapshot := fs.String("snapshot", "", "restore this snapshot (name or uuid)")
 	pgCount := fs.Uint("pg-count", 0, "placement groups, striped over the nodes (default: 1 per 64 GiB; up to 256)")
+	nfs := fs.Bool("nfs", false, "shared (RWX) volume served over NFS by a gateway on its Nexus node")
+	fsType := fs.String("fs", "", "file system of a shared volume: ext4 (default) or xfs")
 	if err := fs.Parse(args); err != nil {
 		return cluster.CreateVolumeOpts{}, err
 	}
@@ -42,9 +44,16 @@ func parseRvolCreate(args []string) (cluster.CreateVolumeOpts, error) {
 	if err != nil {
 		return cluster.CreateVolumeOpts{}, err
 	}
-	return cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
+	o := cluster.CreateVolumeOpts{Name: *name, SizeBytes: bytes, Replicas: *replicas,
 		NexusNode: *nexus, QoS: schema.QoS{MaxIOPS: *maxIOPS, MaxBytesPerSec: bps, BurstIOPS: *burst},
-		Encrypted: *encrypted, PGCount: uint32(*pgCount), SourceSnapshot: *snapshot}, nil
+		Encrypted: *encrypted, PGCount: uint32(*pgCount), SourceSnapshot: *snapshot}
+	if *fsType != "" && !*nfs {
+		return cluster.CreateVolumeOpts{}, fmt.Errorf("--fs needs --nfs")
+	}
+	if *nfs {
+		o.NFS = &cluster.NFSOpts{FSType: *fsType}
+	}
+	return o, nil
 }
 
 func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []string) error {
@@ -72,6 +81,10 @@ func rvolCreate(ctx context.Context, c *cluster.Client, asJSON bool, args []stri
 	}
 	if v.Degraded {
 		fmt.Println("  PLACEMENT_DEGRADED: fewer racks than replicas")
+	}
+	if v.NFS != nil {
+		fmt.Printf("  shared over NFS: %s, port %d; the gateway starts on %s (korsctl nfs list)\n",
+			v.NFS.FSType, v.NFS.Port, v.NexusNode)
 	}
 	return nil
 }
@@ -221,6 +234,16 @@ func rvolInfo(ctx context.Context, c *cluster.Client, asJSON bool, args []string
 		fmt.Printf("  encrypted: lineage %s\n", s.LineageID)
 	} else {
 		fmt.Println("  encryption: none")
+	}
+	if s.NFS != nil {
+		fmt.Printf("  shared over NFS: %s, port %d, formatted %t\n", s.NFS.FSType, s.NFS.Port, s.NFS.Formatted)
+		if g, ok, err := c.GetNFSGateway(ctx, s.UUID); err == nil && ok {
+			fmt.Printf("  gateway: %s on %s (generation %d) since %s%s\n", g.State, g.Node, g.Generation,
+				g.Since.Format(time.RFC3339), gwErr(g))
+			fmt.Printf("  clients mount %s:%s (NFSv4.1)\n", g.Addr, schema.NFSPseudoPath)
+		} else {
+			fmt.Println("  gateway: not started yet")
+		}
 	}
 	shard := map[uint32]schema.Shard{}
 	for _, sh := range s.Shards {
@@ -380,4 +403,67 @@ func rvolSnapshotDelete(ctx context.Context, c *cluster.Client, args []string) e
 	}
 	fmt.Printf("snapshot %s (%s) %s\n", snap.Name, snap.UUID, snap.State)
 	return nil
+}
+
+func gwErr(g schema.NFSGateway) string {
+	if g.Error == "" {
+		return ""
+	}
+	return ": " + g.Error
+}
+
+// nfsRow is one shared volume in `korsctl nfs list`.
+type nfsRow struct {
+	Volume    string             `json:"volume"`
+	UUID      string             `json:"uuid"`
+	FSType    string             `json:"fs_type"`
+	Port      int                `json:"port"`
+	Formatted bool               `json:"formatted"`
+	NexusNode string             `json:"nexus_node"`
+	Gateway   *schema.NFSGateway `json:"gateway,omitempty"`
+}
+
+func nfsList(ctx context.Context, c *cluster.Client, asJSON bool) error {
+	vols, err := c.ListVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	gws, err := c.ListNFSGateways(ctx)
+	if err != nil {
+		return err
+	}
+	rows := []nfsRow{}
+	for _, v := range vols {
+		if v.NFS == nil {
+			continue
+		}
+		r := nfsRow{Volume: v.Name, UUID: v.UUID, FSType: v.NFS.FSType, Port: v.NFS.Port,
+			Formatted: v.NFS.Formatted, NexusNode: v.NexusNode}
+		if g, ok := gws[v.UUID]; ok {
+			r.Gateway = &g
+		}
+		rows = append(rows, r)
+	}
+	if asJSON {
+		return printJSON(rows)
+	}
+	if len(rows) == 0 {
+		fmt.Println("no shared volumes")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "VOLUME\tFS\tGATEWAY\tSTATE\tADDRESS\tSINCE")
+	defer fmt.Printf("clients mount <ADDRESS>%s over NFSv4.1 (the port is part of ADDRESS)\n", schema.NFSPseudoPath)
+	for _, r := range rows {
+		node, state, addr, since := r.NexusNode, "not started", "-", "-"
+		if g := r.Gateway; g != nil {
+			node, state, addr, since = g.Node, g.State, g.Addr, g.Since.Format(time.RFC3339)
+			if g.Node != r.NexusNode {
+				state = "moving to " + r.NexusNode
+			}
+			state += gwErr(*g)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Volume, r.FSType, node, state, addr, since)
+	}
+	return tw.Flush()
 }

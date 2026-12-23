@@ -21,6 +21,23 @@ reclaimPolicy: Delete
 allowVolumeExpansion: true
 volumeBindingMode: WaitForFirstConsumer
 ---
+# Shared volumes (ReadWriteMany): many pods on many nodes mount the same file system over
+# NFSv4.1, through a Service that follows the volume's gateway. Their size is fixed.
+# Any StorageClass gives a shared volume for a ReadWriteMany claim; nfs: "true" also makes
+# ReadWriteOnce claims shared.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: korslab-shared
+provisioner: csi.korslab.io
+parameters:
+  replicas: "3"
+  nfs: "true"
+  csi.storage.k8s.io/fstype: ext4 # or xfs
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+volumeBindingMode: Immediate
+---
 # Encrypted volumes: the driver wraps a per-lineage AES-256-XTS key with the KEK
 # mounted by the controller (Secret korslab-kek). Snapshots and restores inherit the
 # lineage and its key. A restore may specify encrypted: "true" (it must agree with the

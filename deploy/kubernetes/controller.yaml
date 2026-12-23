@@ -30,6 +30,7 @@ spec:
             - --nqn=nqn.2026-12.io.korslab
             - --kek-file=/etc/korslab/kek/kek
             - --timeout=2m
+            - --nfs-services # a Service per shared (RWX) volume, in this namespace
           env:
             - name: ETCD_ENDPOINTS
               value: "http://etcd.korslab-system.svc.cluster.local:2379" # CHANGE ME

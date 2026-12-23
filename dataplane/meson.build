@@ -152,8 +152,12 @@ bdev_nvxvol_dep = declare_dependency(link_whole : bdev_nvxvol_lib,
 # NVMe-oF target (TCP) + POSIX sockets: volumes are exported with the nvmf_* RPCs.
 spdk_nvmf_deps = [dependency('spdk_event_nvmf'), dependency('spdk_nvmf'), dependency('spdk_sock_posix'),
   dependency('spdk_event_sock'), dependency('spdk_sock')]
+# Phase 3.5: nbd_start_disk/nbd_stop_disk give the NFS gateway a local block device for
+# a volume's Nexus (no network hop, independent of the network namespace).
+spdk_nbd_deps = [dependency('spdk_event_nbd'), dependency('spdk_nbd')]
+
 executable('korslab-dataplane', 'app/korslab-dataplane.c',
-  dependencies : [bdev_crashsim_dep, bdev_nvxvol_dep, spdk_nvmf_deps],
+  dependencies : [bdev_crashsim_dep, bdev_nvxvol_dep, spdk_nvmf_deps, spdk_nbd_deps],
   build_rpath : runtime_rpath)
 
 executable('korslab-disk', 'app/korslab-disk.c',

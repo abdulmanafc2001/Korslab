@@ -63,6 +63,10 @@ func main() {
 		snapReap   = flag.Duration("snapshot-reap-after", agent.DefaultSnapshotReapAfter, "fail a snapshot still being created after this long (its owner went away); more than 45s")
 		rebalFrac  = flag.Float64("rebalance-max-moving", cluster.DefaultMaxMovingFraction, "fraction of all PGs in the cluster that may move at once (at least one)")
 		metricsAt  = flag.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. :9470 (empty: off)")
+		nfsDir     = flag.String("nfs-dir", agent.DefaultNFSDir, "NFS gateways: mount points, NFS-Ganesha configs and pid files")
+		nfsGanesha = flag.String("nfs-ganesha", agent.DefaultGanesha, "NFS-Ganesha binary of the NFS gateways")
+		nfsGrace   = flag.Duration("nfs-grace", agent.DefaultNFSGrace, "NFSv4 grace period after a gateway starts (clients reclaim state)")
+		nfsBind    = flag.String("nfs-bind", "", "address NFS gateways serve on (default: the host of --addr)")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("node", *id)
@@ -109,7 +113,8 @@ func main() {
 	for ctx.Err() == nil {
 		err := run(ctx, log, strings.Split(*endpoints, ","), schema.Node{
 			ID: *id, Addr: *addr, Rack: *rack, WeightTB: *weight,
-		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap, *metricsAt)
+		}, *ttl, *rpc, *commit, *nqn, *prDir, *kekFile, inv, *downOut, *rebuildIn, *rebuildOut, uint32(*rebuildQoS), uint32(*rebuildPar), *noAutoMove, *noRebal, *rebalFrac, *snapReap, *metricsAt,
+			nfsConfig{dir: *nfsDir, ganesha: *nfsGanesha, grace: *nfsGrace, bind: *nfsBind})
 		if ctx.Err() != nil {
 			break
 		}
@@ -126,7 +131,7 @@ func main() {
 func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Node, ttl time.Duration,
 	rpc, commitSock, nqn, prDir, kekFile string, inv *agent.Inventory, downOut time.Duration, rebuildIn, rebuildOut int,
 	rebuildQoS, rebuildPar uint32, noAutoMove, noRebal bool, rebalFrac float64, snapReap time.Duration,
-	metricsAddr string) error {
+	metricsAddr string, nfs nfsConfig) error {
 	c, err := cluster.Dial(endpoints, 5*time.Second)
 	if err != nil {
 		return err
@@ -170,7 +175,8 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		a := &agent.Agent{Node: reg, C: c, RPC: rpc, CommitSock: commitSock, NQN: nqn, Log: log, PRDir: prDir,
 			Keys: keyProvider, DownOutInterval: downOut, RebuildInbound: rebuildIn, RebuildOutbound: rebuildOut,
 			RebuildQoSMbps: rebuildQoS, RebuildParallel: rebuildPar, NoAutoFailover: noAutoMove,
-			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap, Version: version}
+			NoRebalance: noRebal, RebalanceMaxMoving: rebalFrac, SnapshotReapAfter: snapReap, Version: version,
+			NFSDir: nfs.dir, Ganesha: nfs.ganesha, NFSGrace: nfs.grace, NFSBind: nfs.bind}
 		go func() { errc <- wrap("commit server", a.ServeCommits(rctx)) }()
 		go func() { errc <- wrap("volumes", a.Run(rctx)) }()
 		log.Info("volume agent on", "rpc", rpc, "commit_socket", commitSock)
@@ -200,6 +206,12 @@ func run(ctx context.Context, log *slog.Logger, endpoints []string, n schema.Nod
 		err = errors.New("stopped")
 	}
 	return err
+}
+
+// nfsConfig holds the NFS gateway flags (Phase 3.5).
+type nfsConfig struct {
+	dir, ganesha, bind string
+	grace              time.Duration
 }
 
 func wrap(what string, err error) error {

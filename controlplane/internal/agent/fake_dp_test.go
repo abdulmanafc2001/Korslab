@@ -48,6 +48,10 @@ type fakeDP struct {
 	calls          []string
 	closed         bool
 	deletedWithKey map[string]bool
+	nbds           map[string]string // device -> bdev (3.5)
+	nbdNext        int
+	conns          map[net.Conn]bool
+	nbdRefused     map[string]bool // the kernel refuses these
 }
 
 func startFakeDP(t *testing.T) *fakeDP {
@@ -81,8 +85,28 @@ func (f *fakeDP) serve() {
 	}
 }
 
+// dropConns ends every open connection: the data plane's process ended.
+func (f *fakeDP) dropConns() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for c := range f.conns {
+		c.Close()
+	}
+}
+
 func (f *fakeDP) handle(conn net.Conn) {
-	defer conn.Close()
+	f.mu.Lock()
+	if f.conns == nil {
+		f.conns = map[net.Conn]bool{}
+	}
+	f.conns[conn] = true
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.conns, conn)
+		f.mu.Unlock()
+		conn.Close()
+	}()
 	for {
 		line, err := bufio.NewReader(conn).ReadBytes('\n')
 		if err != nil {
@@ -137,6 +161,35 @@ func (f *fakeDP) call(method string, raw json.RawMessage) (any, *fakeRPCErr) {
 	enoent := func() (any, *fakeRPCErr) { return nil, &fakeRPCErr{-2, "No such file or directory"} }
 
 	switch method {
+	case "nbd_start_disk":
+		if _, ok := f.rvols[str("bdev_name")]; !ok {
+			return enoent()
+		}
+		if f.nbds == nil {
+			f.nbds = map[string]string{}
+		}
+		dev := str("nbd_device")
+		if dev == "" {
+			dev = fmt.Sprintf("/dev/nbd%d", f.nbdNext)
+		}
+		if f.nbdRefused[dev] || f.nbds[dev] != "" {
+			return nil, &fakeRPCErr{-22, "Invalid argument"}
+		}
+		f.nbdNext = max(f.nbdNext, int(dev[len(dev)-1]-'0')+1)
+		f.nbds[dev] = str("bdev_name")
+		return dev, nil
+	case "nbd_get_disks":
+		out := []map[string]any{}
+		for dev, b := range f.nbds {
+			out = append(out, map[string]any{"nbd_device": dev, "bdev_name": b})
+		}
+		return out, nil
+	case "nbd_stop_disk":
+		if _, ok := f.nbds[str("nbd_device")]; !ok {
+			return enoent()
+		}
+		delete(f.nbds, str("nbd_device"))
+		return true, nil
 	case "spdk_get_version":
 		return map[string]any{"version": "fake"}, nil
 	case "nvx_pool_info":
@@ -404,4 +457,29 @@ func (f *fakeDP) rvolPGMembers(name string) []uint32 {
 		}
 	}
 	return out
+}
+
+// restartNBD forgets every NBD device, as a data plane restart does; the kernel refuses
+// them from then on, although the data plane picks the first one again.
+func (f *fakeDP) restartNBD() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nbdRefused = map[string]bool{}
+	for dev := range f.nbds {
+		f.nbdRefused[dev] = true
+	}
+	f.nbds, f.nbdNext = nil, 0
+}
+
+// note appends an event of another fake (the host) to the call log, for ordering checks.
+func (f *fakeDP) note(ev string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, ev)
+}
+
+func (f *fakeDP) callLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }

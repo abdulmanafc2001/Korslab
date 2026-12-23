@@ -24,6 +24,7 @@ import (
 	"korslab/controlplane/internal/cluster"
 	csidriver "korslab/controlplane/internal/csi"
 	"korslab/controlplane/internal/keys"
+	"korslab/controlplane/internal/kube"
 )
 
 var version = "dev"
@@ -43,6 +44,8 @@ func main() {
 		sysfs    = flag.String("sysfs-root", "", "testing: sysfs root (default /sys)")
 		devRoot  = flag.String("dev-root", "", "testing: /dev root")
 		showVer  = flag.Bool("version", false, "print version and exit")
+		nfsSvc   = flag.Bool("nfs-services", false, "controller mode in Kubernetes: give each shared (RWX) volume a Service that follows its NFS gateway")
+		nfsNS    = flag.String("nfs-namespace", "", "namespace of the shared volumes' Services (default: this pod's)")
 	)
 	flag.Parse()
 	if *showVer {
@@ -81,8 +84,17 @@ func main() {
 			c.SetKeyProvider(kp)
 		}
 		ctrl := &csidriver.Controller{C: c, NQN: *nqn, Log: log, Timeout: *timeout, Poll: *poll}
+		if *nfsSvc {
+			kc, err := kube.InCluster(*nfsNS)
+			if err != nil {
+				log.Error("--nfs-services needs the Kubernetes API", "err", err)
+				os.Exit(1)
+			}
+			ctrl.Kube = kc
+			go func() { _ = ctrl.RunNFSEndpoints(ctx, 10*time.Second) }()
+		}
 		csi.RegisterControllerServer(server, ctrl)
-		log.Info("CSI controller serving", "endpoint", *endpoint, "nqn", *nqn)
+		log.Info("CSI controller serving", "endpoint", *endpoint, "nqn", *nqn, "nfs_services", *nfsSvc)
 	case "node":
 		if err := csidriver.ValidateID(*nodeID); err != nil {
 			log.Error("invalid node id", "err", err)

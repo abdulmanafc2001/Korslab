@@ -1,7 +1,7 @@
 # Kubernetes deployment for the Korslab CSI driver (Phase 2 M8)
 
 These manifests install the Korslab CSI controller and node plugin (RWO replicated
-volumes over NVMe/TCP) in the `korslab-system` namespace. They assume Kubernetes 1.28+
+volumes over NVMe/TCP, and shared RWX volumes over NFSv4.1) in the `korslab-system` namespace. They assume Kubernetes 1.28+
 and the external snapshot CRDs/controller when snapshots are used.
 
 ## Build the image
@@ -13,7 +13,7 @@ docker build -f deploy/kubernetes/Dockerfile -t registry.example/korslab-csi:dev
 docker push registry.example/korslab-csi:dev
 ```
 
-The image contains `korslab-csi`, `nvme-cli`, `fsfreeze`, `mount`, `ext4` and `xfs`
+The image contains `korslab-csi`, `nvme-cli`, `nfs-common`, `fsfreeze`, `mount`, `ext4` and `xfs`
 tools. Replace `korslab/korslab-csi:latest` in `controller.yaml` and `node.yaml` with
 your image.
 
@@ -67,6 +67,7 @@ This creates:
   optional `pg_count`: the minimum number of placement groups a volume is striped over,
   raised to the default of one per 64 GiB for large volumes)
   and `korslab-replicated-encrypted` (`encrypted: "true"`).
+- `StorageClass korslab-shared` for ReadWriteMany claims.
 - `VolumeSnapshotClass korslab-csi-snapshots`.
 - Controller Deployment with `csi-provisioner`, `csi-attacher`, `csi-resizer` and `csi-snapshotter`.
 - Node DaemonSet with the privileged node plugin and `node-driver-registrar`.
@@ -80,6 +81,33 @@ The node plugin uses host networking, the host `/var/lib/kubelet` mount with
 bidirectional propagation, and host `/dev`, `/sys` and `/run` so `nvme connect`, sysfs
 lookup and mounts are visible to the kubelet. It derives the host NQN deterministically
 from the Kubernetes node name (`nqn.2026-12.io.korslab:host-<node-name>`).
+
+## Shared volumes (ReadWriteMany)
+
+A claim with `accessModes: [ReadWriteMany]` (file system mode) becomes a shared volume:
+the storage node that runs the volume also runs an NFS server for it, and pods on any
+number of nodes mount it at once.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-data
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: korslab-shared
+  resources:
+    requests:
+      storage: 10Gi
+```
+
+- The controller (`--nfs-services`) creates a Service `korslab-nfs-<volume uuid>` in
+  `korslab-system` and keeps its EndpointSlice on the current gateway node. When that node
+  fails, the gateway starts on another one; pods wait and continue without a remount.
+- The Kubernetes nodes need the `nfs` and `nfsv4` kernel modules. The storage nodes need
+  the `nbd` kernel module (`modprobe nbd nbds_max=256`), the packages `nfs-ganesha` and
+  `nfs-ganesha-vfs`, and TCP ports 20490-29999 reachable from the Kubernetes nodes.
+- The size of a shared volume is fixed.
 
 ## Snapshots
 

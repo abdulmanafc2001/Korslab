@@ -18,7 +18,7 @@ SPDK_ARCH ?= x86-64-v3
 SPDK_CONFIGURE := --with-shared --disable-tests --disable-unit-tests \
                   --with-fio=$(FIO_DIR) --without-crypto --target-arch=$(SPDK_ARCH)
 
-.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot e2e-metrics footprint bench clean distclean FORCE
+.PHONY: all fio spdk argobots dataplane controlplane smoke test e2e e2e-repl e2e-cluster e2e-disks e2e-jepsen e2e-csi e2e-stripe e2e-rebuild e2e-rebalance e2e-snapshot e2e-metrics e2e-nfs footprint bench clean distclean FORCE
 all: dataplane controlplane
 
 # fio: built from source (pinned submodule); SPDK's fio plugin compiles against it
@@ -116,6 +116,10 @@ e2e-snapshot: dataplane controlplane spdk
 # three agents, and the series follow I/O, a member failure, its rejoin and reporter failover.
 e2e-metrics: dataplane controlplane spdk
 	scripts/test-metrics.sh
+
+# Phase 3.5: shared (RWX) volumes; needs root and may load the nbd and nfs modules.
+e2e-nfs: dataplane controlplane spdk
+	scripts/test-nfs.sh
 
 footprint: dataplane spdk
 	scripts/measure-footprint.sh

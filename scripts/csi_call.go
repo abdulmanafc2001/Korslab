@@ -42,6 +42,8 @@ func main() {
 		mib := fs.Int64("size-mib", 0, "size in MiB")
 		replicas := fs.Int("replicas", 3, "replica count")
 		snap := fs.String("snapshot", "", "source snapshot id")
+		rwx := fs.Bool("rwx", false, "shared (ReadWriteMany) volume")
+		fsType := fs.String("fs", "", "file system of a shared volume (ext4, xfs)")
 		encrypted := fs.String("encrypted", "", "encrypted parameter (true/false; empty: absent)")
 		_ = fs.Parse(args)
 		params := map[string]string{"replicas": strconv.Itoa(*replicas)}
@@ -51,6 +53,9 @@ func main() {
 		req := &csi.CreateVolumeRequest{Name: *name,
 			CapacityRange: &csi.CapacityRange{RequiredBytes: *mib << 20},
 			Parameters:    params}
+		if *rwx {
+			req.VolumeCapabilities = []*csi.VolumeCapability{rwxCap(*fsType)}
+		}
 		if *snap != "" {
 			req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
 				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: *snap}}}
@@ -67,11 +72,22 @@ func main() {
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		id := fs.String("volume", "", "volume id")
 		node := fs.String("node", "", "Kubernetes node id")
+		rwx := fs.Bool("rwx", false, "shared (ReadWriteMany) volume")
 		_ = fs.Parse(args)
+		vc := rwo()
+		if *rwx {
+			vc = rwxCap("")
+		}
 		resp, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{
-			VolumeId: *id, NodeId: *node, VolumeCapability: rwo()})
+			VolumeId: *id, NodeId: *node, VolumeCapability: vc})
 		if err != nil {
 			fail("publish: %v", err)
+		}
+		if *rwx {
+			for _, k := range []string{"nfs_server", "nfs_port", "nfs_path"} {
+				fmt.Printf("%s=%s\n", k, resp.GetPublishContext()[k])
+			}
+			return
 		}
 		for _, k := range []string{"traddr", "trsvcid", "subnqn", "hostnqn"} {
 			fmt.Printf("%s=%s\n", k, resp.GetPublishContext()[k])
@@ -107,6 +123,30 @@ func main() {
 		_ = fs.Parse(args)
 		_, err := c.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: *id})
 		ok("deleted", err)
+	case "node-stage", "node-publish", "node-unpublish", "node-unstage":
+		// Shared volumes only: the node plugin's side with a real mount.
+		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+		id := fs.String("volume", "", "volume id")
+		staging := fs.String("staging", "", "staging path")
+		target := fs.String("target", "", "target path")
+		server := fs.String("nfs-server", "", "publish context nfs_server")
+		port := fs.String("nfs-port", "", "publish context nfs_port")
+		_ = fs.Parse(args)
+		n := csi.NewNodeClient(conn)
+		var err error
+		switch cmd {
+		case "node-stage":
+			_, err = n.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: *id, StagingTargetPath: *staging,
+				VolumeCapability: rwxCap(""), PublishContext: map[string]string{"nfs_server": *server, "nfs_port": *port, "nfs_path": "/share"}})
+		case "node-publish":
+			_, err = n.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: *id, StagingTargetPath: *staging,
+				TargetPath: *target, VolumeCapability: rwxCap("")})
+		case "node-unpublish":
+			_, err = n.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: *id, TargetPath: *target})
+		case "node-unstage":
+			_, err = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: *id, StagingTargetPath: *staging})
+		}
+		ok(cmd, err)
 	default:
 		fail("unknown command %q", cmd)
 	}
@@ -116,6 +156,13 @@ func rwo() *csi.VolumeCapability {
 	return &csi.VolumeCapability{
 		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+	}
+}
+
+func rwxCap(fsType string) *csi.VolumeCapability {
+	return &csi.VolumeCapability{
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: fsType}},
 	}
 }
 
