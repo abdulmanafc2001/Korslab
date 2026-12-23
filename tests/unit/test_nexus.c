@@ -4055,6 +4055,103 @@ test_rebuild_range_lock(void)
 	free(ver);
 }
 
+/*
+ * Two volumes on one thread flush at once: each must wait for its own members' commands.
+ * (The list of targets was once shared by every volume of a thread, so the second flush
+ * overwrote the first one's: a wrong result, -EINVAL or a flush reported too early.)
+ */
+struct vfl {
+	uint64_t gen, open_tag;       /* the command in flight, 0 = none */
+	uint32_t delay;               /* yields until it completes */
+	int rc;                       /* its result */
+	uint32_t waited, bad;
+};
+
+struct vfl_job {
+	struct nvx_nexus *n;
+	int rc;
+	bool done;
+};
+
+static int
+vfl_start(void *ctx, uint64_t *tag)
+{
+	struct vfl *t = ctx;
+
+	t->bad += t->open_tag != 0;
+	*tag = t->open_tag = ++t->gen;
+	return 0;
+}
+
+static int
+vfl_wait(void *ctx, uint64_t tag)
+{
+	struct vfl *t = ctx;
+
+	if (!t->open_tag || tag != t->open_tag) {
+		t->bad++;
+		return -EINVAL;
+	}
+	for (uint32_t i = 0; i < t->delay; i++) {
+		ABT_thread_yield();
+	}
+	t->open_tag = 0;
+	t->waited++;
+	return t->rc;
+}
+
+static void
+vfl_run(void *arg)
+{
+	struct vfl_job *j = arg;
+
+	j->rc = nvx_nexus_flush(j->n);
+	j->done = true;
+}
+
+static void
+test_two_volume_flush(void)
+{
+	/* Two volumes with two targets each; the second volume's first target fails. */
+	struct vfl t[2][2] = { { { .delay = 5 }, { .delay = 5 } }, { { .delay = 2, .rc = -EIO }, { .delay = 9 } } };
+	struct vfl_job j[2];
+	ABT_pool pool;
+
+	prb_abt_begin(&pool);
+	for (uint32_t i = 0; i < 2; i++) {
+		struct nvx_nexus_opts o = { .size_blocks = 8 * SEG_BLOCKS, .pg_count = 2, .yield = t_yield,
+					    .self = t_self };
+
+		memcpy(o.volume_uuid, g_uuid, 16);
+		o.volume_uuid[0] ^= (uint8_t)i;
+		j[i] = (struct vfl_job){ 0 };
+		CU_ASSERT_EQUAL_FATAL(nvx_nexus_create(&j[i].n, &o), 0);
+		for (uint32_t pg = 0; pg < 2; pg++) {
+			struct nvx_nexus_target tg = { .ctx = &t[i][pg], .start_flush = vfl_start,
+						       .wait = vfl_wait };
+
+			CU_ASSERT_EQUAL_FATAL(nvx_nexus_set_target(j[i].n, pg, &tg), 0);
+		}
+	}
+	for (uint32_t i = 0; i < 2; i++) {
+		CU_ASSERT_EQUAL_FATAL(ABT_thread_create(pool, vfl_run, &j[i], g_pc_attr, NULL), ABT_SUCCESS);
+	}
+	while (!j[0].done || !j[1].done) {
+		ABT_thread_yield();
+	}
+	CU_ASSERT_EQUAL(j[0].rc, 0);
+	CU_ASSERT_EQUAL(j[1].rc, -EIO);         /* its own member's failure, not the other's */
+	for (uint32_t i = 0; i < 2; i++) {
+		for (uint32_t pg = 0; pg < 2; pg++) {
+			CU_ASSERT_EQUAL(t[i][pg].bad, 0);
+			CU_ASSERT_EQUAL(t[i][pg].waited, 1);
+			CU_ASSERT_EQUAL(t[i][pg].open_tag, 0);
+		}
+		nvx_nexus_destroy(j[i].n);
+	}
+	prb_abt_end();
+}
+
 int
 main(void)
 {
@@ -4101,6 +4198,7 @@ main(void)
 	CU_add_test(s, "fencing: failover by reservation, stale Nexus refused", test_pr_failover);
 	CU_add_test(s, "fencing: no key, no reservations", test_pr_off);
 	CU_add_test(s, "persist: concurrent crash model (Argobots ULTs)", test_persist_conc);
+	CU_add_test(s, "flush: two volumes at once keep their own results", test_two_volume_flush);
 	CU_add_test(s, "parallel rebuild: two PGs at once beside client writes", test_parallel_rebuild);
 	CU_add_test(s, "parallel rebuild: a copy locks only its grain's range", test_rebuild_range_lock);
 	CU_basic_set_mode(CU_BRM_VERBOSE);

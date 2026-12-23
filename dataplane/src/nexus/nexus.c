@@ -80,6 +80,10 @@ typedef struct __attribute__((packed)) {
 } meta_blk_t;
 _Static_assert(sizeof(meta_blk_t) == NVX_BLOCK_SIZE, "bitmap block is one block");
 
+#define FLUSH_MAX ((size_t)NVX_NEXUS_MAX_PGS * NVX_NEXUS_MAX_MEMBERS)
+
+struct fan;
+
 struct nx_member {
 	struct nvx_nexus_member m;
 	enum nvx_nexus_member_state state;
@@ -142,6 +146,7 @@ struct nvx_nexus {
 	uint64_t now_ms;
 	uint32_t bad;        /* tracks whose metadata write failed: eject everywhere */
 	void *mbuf;          /* one block, metadata I/O */
+	struct fan *flush_fan; /* do_flush: up to FLUSH_MAX distinct targets */
 	/* concurrency (opts.yield): see "callers" below */
 	void (*yield)(void *ctx);
 	void *(*self)(void *ctx);
@@ -1551,6 +1556,11 @@ nvx_nexus_create(struct nvx_nexus **out, const struct nvx_nexus_opts *opts)
 	if (!n) {
 		return -ENOMEM;
 	}
+	n->flush_fan = calloc(FLUSH_MAX, sizeof(*n->flush_fan));
+	if (!n->flush_fan) {
+		free(n);
+		return -ENOMEM;
+	}
 	memcpy(n->uuid, opts->volume_uuid, sizeof(n->uuid));
 	{
 		static const uint8_t zero[16];
@@ -1627,6 +1637,7 @@ nvx_nexus_destroy(struct nvx_nexus *n)
 	free(n->ihold);
 	free(n->rng);
 	free(n->mbuf);
+	free(n->flush_fan);
 	nvx_xts_wipe(&n->xts);
 	free(n);
 }
@@ -2797,13 +2808,10 @@ nvx_nexus_prepare_write(struct nvx_nexus *n, uint64_t lba, uint32_t nblocks)
 static int
 do_flush(struct nvx_nexus *n)
 {
-	enum { MAXT = NVX_NEXUS_MAX_PGS * NVX_NEXUS_MAX_MEMBERS };
-	static __thread const struct nvx_nexus_target *seen[MAXT];
-	static __thread int seen_rc[MAXT];
+	/* Per volume (under ctl), not per thread: other volumes flush while this one waits. */
+	struct fan *f = n->flush_fan;
 	size_t nseen = 0;
 	int ret = 0;
-
-	static __thread struct fan f[MAXT];
 
 	n->st.flushes++;
 	/* Every distinct target once, all in parallel. */
@@ -2815,18 +2823,14 @@ do_flush(struct nvx_nexus *n)
 			if (n->pgs[pg].mem[k].state == NVX_NEXUS_OUT) {
 				continue;
 			}
-			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
+			for (i = 0; i < nseen && !same_target(f[i].t, t); i++) {
 			}
 			if (i == nseen) {
-				seen[nseen] = t;
 				f[nseen++].t = t;
 			}
 		}
 	}
 	fan_run(n, f, (uint32_t)nseen, true, 0, 0, NULL, 0);
-	for (size_t i = 0; i < nseen; i++) {
-		seen_rc[i] = f[i].rc;
-	}
 	for (uint32_t pg = 0; pg < n->pg_count; pg++) {
 		struct nx_pg *p = &n->pgs[pg];
 		uint32_t failed = 0, ok = 0;
@@ -2841,9 +2845,9 @@ do_flush(struct nvx_nexus *n)
 			if (mem->state == NVX_NEXUS_OUT) {
 				continue;
 			}
-			for (i = 0; i < nseen && !same_target(seen[i], t); i++) {
+			for (i = 0; i < nseen && !same_target(f[i].t, t); i++) {
 			}
-			rc = seen_rc[i];
+			rc = f[i].rc;
 			if (rc == 0) {
 				ok += mem->state == NVX_NEXUS_IN_SYNC;
 				continue;
